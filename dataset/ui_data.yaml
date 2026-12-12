@@ -1,0 +1,17 @@
+path: dataset/ui
+train: images/train
+val: images/val
+
+names:
+  0: banner_mode_keyboard
+  1: banner_mode_mouse
+  2: menu_npc_trade
+  3: dialog_ok_btn
+  4: btn_confirm_yes
+  5: btn_repair_all
+  6: tab_tunic
+  7: item_gold_coin_1b
+  8: box_gold_amount
+  9: menu_teleport_dest
+  10: tooltip_durability_red
+  11: notice_gold_overflow

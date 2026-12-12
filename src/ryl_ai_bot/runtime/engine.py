@@ -1,0 +1,205 @@
+"""Adaptive-FPS runtime engine connecting 800x600 capture, OpenVINO perception, HFSM, and AHK."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+import time
+
+import numpy as np
+
+from ryl_ai_bot.brain.combat_mouse import FarmPhase
+from ryl_ai_bot.brain.hfsm import BotHFSM
+from ryl_ai_bot.config import BotConfig
+from ryl_ai_bot.db.database import BotDatabase
+from ryl_ai_bot.input.ahk_client import AhkBridgeClient, InputDriver, MockInputDriver
+from ryl_ai_bot.models import BotState, PerceptionFrame
+from ryl_ai_bot.perception.capture import FrameCapture, WindowGuard
+from ryl_ai_bot.perception.pipeline import PerceptionPipeline
+from ryl_ai_bot.runtime.safety import HotkeyPoller, beep_cue
+
+logger = logging.getLogger(__name__)
+
+
+class BotRuntimeEngine:
+    """Runs adaptive-FPS tick loop inside Guest VM 800x600."""
+
+    def __init__(
+        self,
+        cfg: BotConfig,
+        db: BotDatabase | None = None,
+        driver: InputDriver | None = None,
+        live: bool = False,
+    ) -> None:
+        self.cfg = cfg
+        self.db = db or BotDatabase(cfg.database["path"])
+        self.live = live
+        self.driver: InputDriver = driver or (AhkBridgeClient(cfg) if live else MockInputDriver(cfg))
+        self.capture = FrameCapture(
+            width=int(cfg.vm_display.get("width", 800)),
+            height=int(cfg.vm_display.get("height", 600)),
+        )
+        self.window_guard = WindowGuard(
+            process_aliases=list(cfg.vm_display.get("process_aliases", [])),
+            title_aliases=list(cfg.vm_display.get("title_aliases", [])),
+        )
+        self.perception = PerceptionPipeline(cfg)
+        self.hfsm = BotHFSM(cfg, self.db)
+        self.hotkeys = HotkeyPoller(
+            {
+                "kill": str(cfg.safety.get("kill_switch", "F10")),
+                "pause": str(cfg.safety.get("pause_toggle", "F9")),
+                "capture": str(cfg.safety.get("capture_key", "F8")),
+                "force_maint": str(cfg.safety.get("force_maintenance_key", "F7")),
+            }
+        )
+        self._running = False
+        self._black_frames = 0
+        self._last_hard_neg_ts = -999.0
+
+    def target_tick_hz(self) -> float:
+        fps_cfg = self.cfg.vm_display.get("adaptive_fps", {})
+        s = self.hfsm.state
+        if s == BotState.FARM_MOUSE:
+            return float(fps_cfg.get("farming_hz", 12.0))
+        if s in (BotState.TRAVEL_WASD_TO_SPOT, BotState.LEASH_RETURN_WASD, BotState.MAINTENANCE_WALK_MERCHANT):
+            return float(fps_cfg.get("travel_hz", 8.0))
+        if s in (
+            BotState.MAINTENANCE_OPEN_MERCHANT,
+            BotState.MAINTENANCE_REPAIR_ALL,
+            BotState.MAINTENANCE_BUY_GOLD_1B,
+            BotState.TELEPORT_ADDON_KEEP,
+        ):
+            return float(fps_cfg.get("town_ui_hz", 5.0))
+        return float(fps_cfg.get("wait_hz", 2.0))
+
+    def _save_hard_negative(
+        self,
+        bgr: np.ndarray,
+        frame: PerceptionFrame,
+        failure_type: str,
+        top_conf: float,
+    ) -> None:
+        if (frame.timestamp - self._last_hard_neg_ts) < 5.0:
+            return
+        import cv2
+
+        self._last_hard_neg_ts = frame.timestamp
+        out_dir = Path(self.cfg.database.get("hard_negative_dir", "dataset/hard_negatives"))
+        out_dir.mkdir(parents=True, exist_ok=True)
+        fname = f"hn_{int(frame.timestamp * 1000)}_{self.hfsm.state.value}_{failure_type}.png"
+        fpath = out_dir / fname
+        cv2.imwrite(str(fpath), bgr)
+        self.db.record_hard_negative(
+            session_id=self.hfsm.session_id,
+            timestamp=frame.timestamp,
+            state_name=self.hfsm.state.value,
+            failure_type=failure_type,
+            top_confidence=top_conf,
+            png_rel_path=str(fpath),
+        )
+
+    def _check_and_log_hard_negatives(self, bgr: np.ndarray, frame: PerceptionFrame) -> None:
+        if frame.coords is None and self.hfsm.state in (
+            BotState.FARM_MOUSE,
+            BotState.TRAVEL_WASD_TO_SPOT,
+            BotState.LEASH_RETURN_WASD,
+        ):
+            self._save_hard_negative(bgr, frame, "coords_unread", 0.0)
+            return
+
+        uncertain = [d for d in frame.world_detections if 0.18 <= d.confidence <= 0.40]
+        if uncertain:
+            top = max(uncertain, key=lambda d: d.confidence)
+            self._save_hard_negative(bgr, frame, f"low_conf_{top.label}", top.confidence)
+
+    def step_once(self, bgr: np.ndarray, now: float) -> list:
+        want_zoom = (
+            self.hfsm.state == BotState.FARM_MOUSE
+            and self.hfsm.farm.phase == FarmPhase.LOOT_E
+        )
+        frame = self.perception.process(
+            bgr=bgr,
+            now=now,
+            state=self.hfsm.state,
+            want_zoom_loot=want_zoom,
+        )
+        black_thr = float(self.cfg.safety.get("black_frame_luma_threshold", 2.0))
+        if frame.mean_luma < black_thr:
+            self._black_frames += 1
+            if self._black_frames >= int(self.cfg.safety.get("black_frame_limit", 15)):
+                logger.warning("Black screen detected (%d frames); releasing inputs.", self._black_frames)
+                self.driver.release_all()
+                return []
+        else:
+            self._black_frames = 0
+
+        self._check_and_log_hard_negatives(bgr, frame)
+        intents = self.hfsm.step(frame)
+        for intent in intents:
+            self.driver.execute(intent)
+        return intents
+
+    def run(self, max_ticks: int | None = None) -> None:
+        if self.live and isinstance(self.driver, AhkBridgeClient):
+            self.driver.start()
+        self._running = True
+        ticks = 0
+        logger.info("BotRuntimeEngine started (live=%s, session=%s)", self.live, self.hfsm.session_id)
+        try:
+            while self._running:
+                if max_ticks is not None and ticks >= max_ticks:
+                    break
+                t0 = time.monotonic()
+                now = time.time()
+
+                triggers = self.hotkeys.poll_triggered()
+                if "kill" in triggers:
+                    logger.warning("Kill switch pressed! Stopping bot cleanly.")
+                    beep_cue(440, 180)
+                    break
+                if "pause" in triggers:
+                    self.hfsm.paused = not self.hfsm.paused
+                    self.driver.release_all()
+                    beep_cue(660 if self.hfsm.paused else 990, 90)
+                    logger.info("Bot paused=%s", self.hfsm.paused)
+                if "force_maint" in triggers:
+                    self.hfsm.force_maintenance_requested = True
+                    beep_cue(1100, 100)
+                    logger.info("F7 Force 3h Maintenance queued.")
+
+                require_focus = bool(self.cfg.vm_display.get("require_focus", True))
+                if self.live and require_focus and not self.window_guard.is_game_focused():
+                    time.sleep(0.25)
+                    continue
+
+                img = self.capture.grab_region(0, 0)
+                if "capture" in triggers:
+                    snap_dir = Path("dataset/manual_f8")
+                    snap_dir.mkdir(parents=True, exist_ok=True)
+                    import cv2
+
+                    out = snap_dir / f"vm800_{int(now * 1000)}.png"
+                    cv2.imwrite(str(out), img.bgr)
+                    beep_cue(1320, 70)
+                    logger.info("Saved 800x600 snapshot: %s", out)
+
+                self.step_once(img.bgr, now)
+                ticks += 1
+
+                period = 1.0 / max(1.0, self.target_tick_hz())
+                elapsed = time.monotonic() - t0
+                if elapsed < period:
+                    time.sleep(period - elapsed)
+        finally:
+            self._running = False
+            self.driver.release_all()
+            self.driver.close()
+            self.capture.close()
+            self.db.end_session(
+                session_id=self.hfsm.session_id,
+                total_kills=self.hfsm.farm.total_kills,
+                total_loot_presses=self.hfsm.farm.total_loot_presses,
+                leash_recoveries=self.hfsm.leash_recoveries,
+            )
+            self.db.close()

@@ -1,0 +1,149 @@
+"""State-aware PerceptionPipeline routing OpenVINO models to minimize 3-vCPU load."""
+
+from __future__ import annotations
+
+import numpy as np
+
+from ryl_ai_bot.config import BotConfig
+from ryl_ai_bot.models import BotState, Detection, PerceptionFrame, POVClass, UIClass, WorldClass
+from ryl_ai_bot.perception.bytetrack import ByteTracker
+from ryl_ai_bot.perception.capture import compute_mean_luma
+from ryl_ai_bot.perception.hud_reader import OpenVinoHudOcr
+from ryl_ai_bot.perception.openvino_yolo import UI_CLASSES, WORLD_CLASSES, OpenVinoYoloDetector
+from ryl_ai_bot.perception.pov_classifier import OpenVinoPovClassifier
+
+WORLD_ACTIVE_STATES: set[BotState] = {
+    BotState.BOOT_CALIBRATE,
+    BotState.FARM_MOUSE,
+    BotState.LEASH_RETURN_WASD,
+    BotState.TRAVEL_WASD_TO_SPOT,
+    BotState.MAINTENANCE_WALK_MERCHANT,
+    BotState.MAINTENANCE_OPEN_MERCHANT,
+    BotState.TELEPORT_ADDON_KEEP,
+    BotState.DEAD_RESPAWN,
+}
+
+UI_ACTIVE_STATES: set[BotState] = {
+    BotState.BOOT_CALIBRATE,
+    BotState.MAINTENANCE_OPEN_MERCHANT,
+    BotState.MAINTENANCE_REPAIR_ALL,
+    BotState.MAINTENANCE_BUY_GOLD_1B,
+    BotState.TELEPORT_ADDON_KEEP,
+    BotState.FARM_MOUSE,
+    BotState.TRAVEL_WASD_TO_SPOT,
+    BotState.LEASH_RETURN_WASD,
+}
+
+
+class PerceptionPipeline:
+    """Runs only the models required by the current HFSM state."""
+
+    def __init__(self, cfg: BotConfig) -> None:
+        self.cfg = cfg
+        m = cfg.models
+        yw = m["yolo_world"]
+        self.yolo_world = OpenVinoYoloDetector(
+            model_path=yw["path"],
+            class_names=WORLD_CLASSES,
+            imgsz_hw=tuple(yw["imgsz"]),
+            conf_threshold=float(yw["conf_threshold"]),
+            iou_threshold=float(yw["iou_threshold"]),
+            threads=int(yw["threads"]),
+            class_thresholds={
+                WorldClass.GOLD_BAG.value: float(yw.get("gold_bag_conf", 0.25)),
+                WorldClass.MOB_HP_BAR.value: float(yw.get("mob_hp_bar_conf", 0.30)),
+                WorldClass.PLAYER.value: float(yw.get("player_conf", 0.50)),
+                WorldClass.NPC_MERCHANT.value: float(yw.get("npc_conf", 0.45)),
+                WorldClass.NPC_TELEPORTER.value: float(yw.get("npc_conf", 0.45)),
+            },
+        )
+        yui = m["yolo_ui"]
+        self.yolo_ui = OpenVinoYoloDetector(
+            model_path=yui["path"],
+            class_names=UI_CLASSES,
+            imgsz_hw=tuple(yui["imgsz"]),
+            conf_threshold=float(yui["conf_threshold"]),
+            iou_threshold=float(yui["iou_threshold"]),
+            threads=int(yui["threads"]),
+        )
+        pov_cfg = m["pov_pitch_cnn"]
+        self.pov_classifier = OpenVinoPovClassifier(
+            model_path=pov_cfg["path"],
+            imgsz_hw=tuple(pov_cfg["imgsz"]),
+            conf_threshold=float(pov_cfg["conf_threshold"]),
+            threads=int(pov_cfg["threads"]),
+        )
+        ocr_cfg = m["hud_ocr_ai"]
+        self.hud_ocr = OpenVinoHudOcr(
+            model_path=ocr_cfg["path"],
+            coords_roi=tuple(ocr_cfg["coords_roi"]),
+            gold_fallback_roi=tuple(ocr_cfg["gold_fallback_roi"]),
+            upscale_factor=int(ocr_cfg["upscale_factor"]),
+            min_confidence=float(ocr_cfg["min_confidence"]),
+            threads=int(ocr_cfg["threads"]),
+        )
+        self.tracker = ByteTracker()
+        self._last_pov_check_ts = -999.0
+        self._cached_pov: tuple[POVClass, float] = (POVClass.UNKNOWN, 0.0)
+
+    def process(
+        self,
+        bgr: np.ndarray,
+        now: float,
+        state: BotState,
+        want_zoom_loot: bool = False,
+        want_gold_ocr: bool = False,
+    ) -> PerceptionFrame:
+        fh, fw = bgr.shape[:2]
+        luma = compute_mean_luma(bgr)
+        coords = self.hud_ocr.read_coords(bgr, now)
+
+        world_dets: list[Detection] = []
+        if state in WORLD_ACTIVE_STATES:
+            raw_world = self.yolo_world.detect(bgr)
+            if want_zoom_loot:
+                yw_cfg = self.cfg.models["yolo_world"]
+                p_center = tuple(self.cfg.farming.get("player_center", [400, 312]))
+                crop_hw = tuple(yw_cfg.get("zoom_crop_size", [300, 400]))
+                zoom_bags = self.yolo_world.detect_zoom_crop(
+                    bgr,
+                    center_xy=(int(p_center[0]), int(p_center[1])),
+                    crop_hw=(int(crop_hw[0]), int(crop_hw[1])),
+                    target_labels={WorldClass.GOLD_BAG.value},
+                )
+                raw_world = raw_world + zoom_bags
+            world_dets = self.tracker.update(raw_world, now)
+
+        ui_dets: list[Detection] = []
+        if state in UI_ACTIVE_STATES:
+            ui_dets = self.yolo_ui.detect(bgr)
+
+        pov = POVClass.UNKNOWN
+        pov_conf = 0.0
+        if state == BotState.FARM_MOUSE:
+            pov_interval = float(self.cfg.farming.get("pov_check_interval_sec", 1.5))
+            if (now - self._last_pov_check_ts) >= pov_interval:
+                self._cached_pov = self.pov_classifier.classify(bgr)
+                self._last_pov_check_ts = now
+            pov, pov_conf = self._cached_pov
+
+        gold = None
+        if want_gold_ocr or state == BotState.MAINTENANCE_BUY_GOLD_1B:
+            gold_box_det = next(
+                (d for d in ui_dets if d.label == UIClass.BOX_GOLD_AMOUNT.value),
+                None,
+            )
+            gold = self.hud_ocr.read_gold(bgr, gold_box_det.bbox if gold_box_det else None)
+
+        return PerceptionFrame(
+            timestamp=now,
+            frame_width=fw,
+            frame_height=fh,
+            mean_luma=luma,
+            coords=coords,
+            gold=gold,
+            pov=pov,
+            pov_confidence=pov_conf,
+            world_detections=world_dets,
+            ui_detections=ui_dets,
+        )

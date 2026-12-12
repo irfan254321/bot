@@ -3,25 +3,33 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "vikings-bot"
-version = "0.2.0"
-description = "Vikings Bot v2 — Pure OpenCV CPU + AutoHotkey v2 farming bot for Vikings Online (RYL) in Mouse Mode"
-requires-python = ">=3.11"
+name = "ryl-ai-bot"
+version = "0.1.0"
+description = "Full-AI (YOLO11n + OpenVINO) 800x600 VM Auto-Farming, Auto-Repair & Gold Coin 1B Bot"
+readme = "README.md"
+requires-python = ">=3.10"
 dependencies = [
-    "opencv-python-headless>=4.9",
-    "numpy>=1.26",
-    "mss>=9.0",
-    "PyYAML>=6.0",
-    "pywin32>=306",
-    "pillow>=10.0",
-    "psutil>=5.9",
+    "openvino>=2024.4.0",
+    "mss>=9.0.1",
+    "opencv-python-headless>=4.9.0",
+    "numpy>=1.26.0",
+    "pyyaml>=6.0.1",
+    "pywin32>=306; platform_system == 'Windows'",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+train = [
+    "ultralytics>=8.3.0",
+    "nncf>=2.11.0",
+    "onnx>=1.16.0",
+    "pytest>=8.0.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
 
 [project.scripts]
-vikings-bot = "vikings_bot.cli:main"
+ryl-bot = "ryl_ai_bot.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

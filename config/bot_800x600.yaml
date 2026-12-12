@@ -1,0 +1,148 @@
+# Full-AI Bot Configuration (Native Guest VM 800x600)
+# Zero PyTorch runtime: OpenVINO CPU + SQLite WAL + AutoHotkey v2 Bridge
+
+vm_display:
+  width: 800
+  height: 600
+  process_aliases: ["Minia.exe", "Login.exe", "Client.exe", "RYL.exe"]
+  title_aliases: ["Vikings", "RYL", "Risk Your Life", "Minia"]
+  require_focus: true
+  safe_horizon_min_y: 145
+  # Exclusion rectangles [x1, y1, x2, y2] in 800x600 so clicks never land on HUD/Chat/Minimap
+  hud_exclusion_masks:
+    minimap_and_bars: [0, 0, 238, 156]
+    chat_box: [235, 458, 800, 600]
+    bottom_right_counts: [725, 360, 800, 420]
+  adaptive_fps:
+    farming_hz: 12.0
+    travel_hz: 8.0
+    town_ui_hz: 5.0
+    wait_hz: 2.0
+
+models:
+  yolo_world:
+    path: "models/openvino/yolo_world_fp16.xml"
+    imgsz: [608, 800]   # [H, W] stride-32 aligned 1:1 native 800x600
+    conf_threshold: 0.40
+    gold_bag_conf: 0.25
+    mob_hp_bar_conf: 0.30
+    player_conf: 0.50
+    npc_conf: 0.45
+    iou_threshold: 0.45
+    threads: 1
+    zoom_crop_size: [300, 400]  # [H, W] center crop zoom for small gold_bag
+  yolo_ui:
+    path: "models/openvino/yolo_ui_int8.xml"
+    imgsz: [480, 640]   # [H, W] 4:3 aligned
+    conf_threshold: 0.45
+    iou_threshold: 0.45
+    threads: 1
+  pov_pitch_cnn:
+    path: "models/openvino/pov_pitch_int8.xml"
+    imgsz: [120, 160]   # [H, W]
+    conf_threshold: 0.60
+    threads: 1
+  hud_ocr_ai:
+    path: "models/openvino/hud_ocr_fp16.xml"
+    coords_roi: [4, 134, 96, 156]      # [x1, y1, x2, y2] below minimap on 800x600
+    gold_fallback_roi: [460, 480, 650, 520]
+    upscale_factor: 3
+    min_confidence: 0.55
+    threads: 1
+
+database:
+  path: "data/bot_state.sqlite3"
+  hard_negative_dir: "dataset/hard_negatives"
+  max_hard_negatives: 500
+
+maintenance:
+  interval_hours: 3.0
+  gold_coin_price: 1100000000
+  gold_reserve_buffer: 50000000
+  gold_cap_emergency: 3850000000
+  suicide_command: "/kill"
+  suicide_wait_sec: 16.0
+  suicide_retry_sec: 22.0
+  check_durability_key: "i"
+  npc_click_timeout_sec: 1.3
+  max_npc_click_retries: 6
+  gold_coin_buy_action: "right"   # right-click yellow Gold Coin (1 Billion) in Tunic tab
+
+pk_guard:
+  max_pk_deaths: 3
+  pk_window_minutes: 30.0
+  town_cooldown_minutes: 10.0
+
+navigation:
+  city_spawn: [1075.0, 2631.0]
+  city_radius: 55.0
+  general_merchant: [1094.0, 2644.0]
+  merchant_arrival_radius: 4.5
+  addon_keep_teleporter: [1061.0, 2625.0]
+  teleporter_arrival_radius: 4.0
+  addon_keep_gate: [1409.0, 1773.0]
+  addon_keep_radius: 75.0
+  spot_center: [625.0, 1789.0]
+  leash_radius: 35.0
+  travel_arrival_radius: 12.0
+  stuck_timeout_sec: 1.15
+  stuck_min_move_units: 1.8
+  yaw_px_per_deg: 2.2
+  max_turn_px: 120
+  travel_waypoints:
+    - name: ardun_gate
+      x: 1409.0
+      y: 1773.0
+    - name: ardun_west_1
+      x: 1320.0
+      y: 1775.0
+    - name: ardun_west_2
+      x: 1160.0
+      y: 1768.0
+    - name: ardun_west_3
+      x: 980.0
+      y: 1765.0
+    - name: river_crossing
+      x: 820.0
+      y: 1778.0
+    - name: spot_approach
+      x: 690.0
+      y: 1785.0
+    - name: spot_center
+      x: 625.0
+      y: 1789.0
+
+farming:
+  auto_potion: false
+  single_click_lock: true
+  player_center: [400, 312]   # [x, y] on 800x600
+  self_ignore_radius_px: 58.0
+  anti_ks_player_radius_px: 135.0
+  anti_ks_approach_cos: 0.72
+  anti_ks_min_untouched_hp: 0.94
+  combat_engage_confirm_sec: 3.5
+  combat_max_lock_sec: 22.0
+  combat_post_kill_wait_sec: 0.35
+  loot_press_e_duration_sec: 2.0
+  loot_e_interval_sec: 0.28
+  pov_check_interval_sec: 1.5
+  pov_pitch_step_dy: 45
+  yaw_sweep_dx: 135
+  yaw_sweep_interval_sec: 1.25
+  max_idle_sweeps_before_recenter: 4
+
+ahk:
+  script_path: "ahk/vm_input_bridge.ahk"
+  exe_path: null
+  npc_hover_settle_ms: 85
+  npc_click_hold_ms: 95
+  mob_click_hold_ms: 80
+  right_click_hold_ms: 85
+
+safety:
+  kill_switch: "F10"
+  pause_toggle: "F9"
+  capture_key: "F8"
+  force_maintenance_key: "F7"
+  black_frame_luma_threshold: 2.0
+  black_frame_limit: 15

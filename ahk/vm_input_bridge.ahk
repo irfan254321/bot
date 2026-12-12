@@ -1,0 +1,315 @@
+#Requires AutoHotkey v2.0
+#SingleInstance Off
+Persistent
+SetWorkingDir A_ScriptDir
+CoordMode "Mouse", "Screen"
+SendMode "Event"
+SetKeyDelay 15, 25
+SetMouseDelay 8
+SetControlDelay -1
+SetWinDelay -1
+
+; =============================================================================
+; RYL Full-AI Bot - Persistent AutoHotkey v2 Input Bridge (800x600 Guest VM)
+; =============================================================================
+; Protocol (1 line per command via stdin, 1 line reply via stdout):
+;   PING
+;   MOVE|<x>|<y>
+;   NPC_CLICK|<x>|<y>|<hover_ms>|<hold_ms>
+;   CLICK|<x>|<y>|<button>|<hold_ms>
+;   DOUBLE_CLICK|<x>|<y>|<hold_ms>
+;   MMB_YAW|<sx>|<sy>|<dx>|<steps>
+;   MMB_PITCH|<sx>|<sy>|<dy>|<steps>
+;   KEY_TAP|<key>|<hold_ms>
+;   KEY_DOWN|<key>
+;   KEY_UP|<key>
+;   UNSTICK_STRAFE_JUMP|<strafe_key>|<hold_ms>
+;   CHAT_CMD|<text>
+;   RELEASE_ALL
+;   QUIT
+; =============================================================================
+
+global gHeldKeys := Map()
+global gHeldButtons := Map()
+global gStdIn := FileOpen("*", "r", "UTF-8")
+global gStdOut := FileOpen("*", "w", "UTF-8")
+
+OnExit(CleanupAllInputs)
+WriteReply("READY|AHK_V2")
+
+while true {
+    rawLine := ""
+    try {
+        rawLine := gStdIn.ReadLine()
+    } catch {
+        break
+    }
+    if (rawLine = "") {
+        if gStdIn.AtEOF {
+            break
+        }
+        Sleep 10
+        continue
+    }
+    line := Trim(rawLine, "`r`n `t")
+    if (line = "") {
+        continue
+    }
+    if (line = "QUIT") {
+        CleanupAllInputs()
+        WriteReply("OK|QUIT")
+        break
+    }
+    try {
+        resp := HandleCommand(line)
+        WriteReply(resp)
+    } catch as err {
+        WriteReply("ERR|" . StrReplace(err.Message, "`n", " "))
+    }
+}
+ExitApp 0
+
+WriteReply(msg) {
+    global gStdOut
+    gStdOut.WriteLine(msg)
+    try DllCall("FlushFileBuffers", "Ptr", gStdOut.Handle)
+}
+
+MapKeyName(k) {
+    lk := StrLower(Trim(k))
+    switch lk {
+        case "esc", "escape": return "Escape"
+        case "enter", "return": return "Enter"
+        case "space": return "Space"
+        case "tab": return "Tab"
+        case "shift": return "LShift"
+        case "ctrl": return "LCtrl"
+        case "alt": return "LAlt"
+        case "slash", "/": return "/"
+        default: return lk
+    }
+}
+
+MapButtonName(btn) {
+    lb := StrLower(Trim(btn))
+    switch lb {
+        case "right", "r": return "Right"
+        case "middle", "m", "mmb": return "Middle"
+        default: return "Left"
+    }
+}
+
+ReleaseHeldKeys() {
+    global gHeldKeys
+    for key, _ in gHeldKeys {
+        try SendEvent("{" . key . " up}")
+    }
+    gHeldKeys.Clear()
+}
+
+DoRelativeDrag(sx, sy, dx, dy, steps) {
+    global gHeldButtons
+    DllCall("SetCursorPos", "Int", sx, "Int", sy)
+    Sleep 15
+    Click("Middle Down")
+    gHeldButtons["Middle"] := true
+    Sleep 22
+    prevX := 0
+    prevY := 0
+    Loop steps {
+        curX := Round((dx * A_Index) / steps)
+        curY := Round((dy * A_Index) / steps)
+        stepX := curX - prevX
+        stepY := curY - prevY
+        prevX := curX
+        prevY := curY
+        if (stepX != 0 || stepY != 0) {
+            DllCall("mouse_event", "UInt", 0x0001, "Int", stepX, "Int", stepY, "UInt", 0, "UPtr", 0)
+        }
+        Sleep 12
+    }
+    Sleep 18
+    Click("Middle Up")
+    if gHeldButtons.Has("Middle") {
+        gHeldButtons.Delete("Middle")
+    }
+}
+
+HandleCommand(line) {
+    global gHeldKeys, gHeldButtons
+    parts := StrSplit(line, "|")
+    cmd := StrUpper(parts[1])
+
+    if (cmd = "PING") {
+        return "PONG"
+    }
+
+    if (cmd = "RELEASE_ALL") {
+        CleanupAllInputs()
+        return "OK|RELEASE_ALL"
+    }
+
+    if (cmd = "MOVE" && parts.Length >= 3) {
+        x := Integer(parts[2])
+        y := Integer(parts[3])
+        DllCall("SetCursorPos", "Int", x, "Int", y)
+        return "OK|MOVE"
+    }
+
+    ; Hover-Settle Click for 3D DirectX NPCs:
+    ; Move -> micro-wiggle (+2px/-2px via mouse_event) -> wait 85ms for raycast hover -> click
+    if (cmd = "NPC_CLICK" && parts.Length >= 5) {
+        x := Integer(parts[2])
+        y := Integer(parts[3])
+        hoverMs := Max(40, Integer(parts[4]))
+        holdMs := Max(25, Integer(parts[5]))
+
+        ReleaseHeldKeys()
+        Sleep 40
+        DllCall("SetCursorPos", "Int", x, "Int", y)
+        Sleep 16
+        DllCall("mouse_event", "UInt", 0x0001, "Int", 2, "Int", 0, "UInt", 0, "UPtr", 0)
+        Sleep 16
+        DllCall("mouse_event", "UInt", 0x0001, "Int", -2, "Int", 0, "UInt", 0, "UPtr", 0)
+        Sleep hoverMs
+
+        Click("Left Down")
+        gHeldButtons["Left"] := true
+        Sleep holdMs
+        Click("Left Up")
+        if gHeldButtons.Has("Left") {
+            gHeldButtons.Delete("Left")
+        }
+        return "OK|NPC_CLICK"
+    }
+
+    if (cmd = "CLICK" && parts.Length >= 5) {
+        x := Integer(parts[2])
+        y := Integer(parts[3])
+        btn := MapButtonName(parts[4])
+        holdMs := Max(15, Integer(parts[5]))
+
+        MouseMove(x, y, 0)
+        Sleep 45
+        Click(btn . " Down")
+        gHeldButtons[btn] := true
+        Sleep holdMs
+        Click(btn . " Up")
+        if gHeldButtons.Has(btn) {
+            gHeldButtons.Delete(btn)
+        }
+        return "OK|CLICK"
+    }
+
+    if (cmd = "DOUBLE_CLICK" && parts.Length >= 4) {
+        x := Integer(parts[2])
+        y := Integer(parts[3])
+        holdMs := Max(15, Integer(parts[4]))
+
+        ReleaseHeldKeys()
+        MouseMove(x, y, 0)
+        Sleep 45
+        Loop 2 {
+            Click("Left Down")
+            gHeldButtons["Left"] := true
+            Sleep holdMs
+            Click("Left Up")
+            if gHeldButtons.Has("Left") {
+                gHeldButtons.Delete("Left")
+            }
+            if (A_Index = 1) {
+                Sleep 95
+            }
+        }
+        return "OK|DOUBLE_CLICK"
+    }
+
+    ; Strict horizontal camera yaw (dy is locked to 0 so camera never tilts into sky/ground)
+    if (cmd = "MMB_YAW" && parts.Length >= 5) {
+        sx := Integer(parts[2])
+        sy := Integer(parts[3])
+        dx := Integer(parts[4])
+        steps := Max(2, Integer(parts[5]))
+        DoRelativeDrag(sx, sy, dx, 0, steps)
+        return "OK|MMB_YAW"
+    }
+
+    ; Strict vertical camera pitch correction (dx is locked to 0)
+    if (cmd = "MMB_PITCH" && parts.Length >= 5) {
+        sx := Integer(parts[2])
+        sy := Integer(parts[3])
+        dy := Integer(parts[4])
+        steps := Max(2, Integer(parts[5]))
+        DoRelativeDrag(sx, sy, 0, dy, steps)
+        return "OK|MMB_PITCH"
+    }
+
+    if (cmd = "KEY_TAP" && parts.Length >= 3) {
+        key := MapKeyName(parts[2])
+        holdMs := Max(15, Integer(parts[3]))
+        SendEvent("{" . key . " down}")
+        Sleep holdMs
+        SendEvent("{" . key . " up}")
+        return "OK|KEY_TAP"
+    }
+
+    if (cmd = "KEY_DOWN" && parts.Length >= 2) {
+        key := MapKeyName(parts[2])
+        SendEvent("{" . key . " down}")
+        gHeldKeys[key] := true
+        return "OK|KEY_DOWN"
+    }
+
+    if (cmd = "KEY_UP" && parts.Length >= 2) {
+        key := MapKeyName(parts[2])
+        SendEvent("{" . key . " up}")
+        if gHeldKeys.Has(key) {
+            gHeldKeys.Delete(key)
+        }
+        return "OK|KEY_UP"
+    }
+
+    ; Hold W + strafe (A or D) + Space jump to clear small trees/rocks
+    if (cmd = "UNSTICK_STRAFE_JUMP" && parts.Length >= 3) {
+        strafeKey := MapKeyName(parts[2])
+        holdMs := Max(150, Integer(parts[3]))
+        SendEvent("{w down}")
+        SendEvent("{" . strafeKey . " down}")
+        Sleep 60
+        SendEvent("{Space down}")
+        Sleep 45
+        SendEvent("{Space up}")
+        Sleep holdMs
+        SendEvent("{Space down}")
+        Sleep 45
+        SendEvent("{Space up}")
+        Sleep 80
+        SendEvent("{" . strafeKey . " up}")
+        SendEvent("{w up}")
+        return "OK|UNSTICK_STRAFE_JUMP"
+    }
+
+    if (cmd = "CHAT_CMD" && parts.Length >= 2) {
+        text := parts[2]
+        ReleaseHeldKeys()
+        Sleep 250
+        Send "{Enter}"
+        Sleep 85
+        SendText(text)
+        Sleep 60
+        Send "{Enter}"
+        Sleep 80
+        return "OK|CHAT_CMD"
+    }
+
+    return "ERR|UNKNOWN_CMD:" . cmd
+}
+
+CleanupAllInputs(reason := "", code := 0) {
+    global gHeldKeys, gHeldButtons
+    ReleaseHeldKeys()
+    for btn, _ in gHeldButtons {
+        try Click(btn . " Up")
+    }
+    gHeldButtons.Clear()
+}

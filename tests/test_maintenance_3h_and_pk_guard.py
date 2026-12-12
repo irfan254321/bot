@@ -1,0 +1,243 @@
+"""Tests for 3-hour Repair + Right-Click Gold Coin 1B, PK Double-Click & 10-Min Cooldown, and AHK bridge."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from ryl_ai_bot.brain.hfsm import BotHFSM
+from ryl_ai_bot.config import load_config
+from ryl_ai_bot.db.database import BotDatabase
+from ryl_ai_bot.input.ahk_client import format_ahk_command
+from ryl_ai_bot.input.intents import (
+    ChatCommandIntent,
+    ClickIntent,
+    DoubleClickIntent,
+    NpcClickIntent,
+    TapKeyIntent,
+)
+from ryl_ai_bot.models import (
+    BBox,
+    BotState,
+    CoordReading,
+    Detection,
+    GoldReading,
+    PerceptionFrame,
+    UIClass,
+    WorldClass,
+)
+
+
+def _ui(cls: UIClass, cx: float, cy: float) -> Detection:
+    return Detection(label=cls.value, confidence=0.95, bbox=BBox(cx - 20, cy - 12, cx + 20, cy + 12))
+
+
+def _world(cls: WorldClass, cx: float, cy: float) -> Detection:
+    return Detection(label=cls.value, confidence=0.92, bbox=BBox(cx - 18, cy - 30, cx + 18, cy + 30))
+
+
+def test_pk_death_double_click_skips_maintenance_when_under_3h_and_triggers_10m_cooldown_over_3_deaths():
+    cfg = load_config("config/bot_800x600.yaml")
+    db = BotDatabase(":memory:")
+    try:
+        t0 = 100_000.0
+        # Maintenance was done just 10 minutes ago (< 3h)
+        db.update_maintenance_checkpoint(now=t0 - 600.0, gold_balance=200_000_000)
+
+        hfsm = BotHFSM(cfg, db)
+        hfsm.transition(BotState.FARM_MOUSE, t0)
+
+        # 1st PK death -> Double-click respawn -> town -> skips maintenance -> TELEPORT_ADDON_KEEP
+        hfsm.step(
+            PerceptionFrame(
+                timestamp=t0 + 1.0,
+                coords=CoordReading(625, 1789, 0.99),
+                world_detections=[_world(WorldClass.PLAYER_CORPSE, 400, 312)],
+            )
+        )
+        assert hfsm.state == BotState.DEAD_RESPAWN
+        acts_dead = hfsm.step(PerceptionFrame(timestamp=t0 + 2.0, coords=CoordReading(625, 1789, 0.99)))
+        assert any(isinstance(a, DoubleClickIntent) for a in acts_dead)
+
+        # Spawned in city (1075, 2631)
+        hfsm.step(PerceptionFrame(timestamp=t0 + 4.0, coords=CoordReading(1075, 2631, 0.99)))
+        assert hfsm.state == BotState.TOWN_DECIDER
+        hfsm.step(PerceptionFrame(timestamp=t0 + 4.1, coords=CoordReading(1075, 2631, 0.99)))
+        assert hfsm.state == BotState.TELEPORT_ADDON_KEEP
+
+        # Simulate 3 more PK deaths (total 4 > 3 within 30m) -> triggers PK_COOLDOWN_10M (600s)
+        for i in range(3):
+            ts = t0 + 20.0 + i * 10.0
+            hfsm.transition(BotState.FARM_MOUSE, ts)
+            hfsm.step(
+                PerceptionFrame(
+                    timestamp=ts + 1.0,
+                    coords=CoordReading(625, 1789, 0.99),
+                    world_detections=[_world(WorldClass.PLAYER_CORPSE, 400, 312)],
+                )
+            )
+            hfsm.step(PerceptionFrame(timestamp=ts + 2.0, coords=CoordReading(1075, 2631, 0.99)))
+
+        assert hfsm.state == BotState.PK_COOLDOWN_10M
+        # Still waiting at +300s
+        hfsm.step(PerceptionFrame(timestamp=t0 + 340.0, coords=CoordReading(1075, 2631, 0.99)))
+        assert hfsm.state == BotState.PK_COOLDOWN_10M
+        # Releases after 600s
+        hfsm.step(PerceptionFrame(timestamp=t0 + 650.0, coords=CoordReading(1075, 2631, 0.99)))
+        assert hfsm.state == BotState.TOWN_DECIDER
+    finally:
+        db.close()
+
+
+def test_full_3h_maintenance_repair_and_right_click_gold_coin_1b(tmp_path: Path):
+    cfg = load_config("config/bot_800x600.yaml")
+    db_path = tmp_path / "test_bot.sqlite3"
+    db = BotDatabase(db_path)
+    try:
+        t0 = 200_000.0
+        # Force 3h timer elapsed (3.1h ago)
+        db.update_maintenance_checkpoint(now=t0 - (3.1 * 3600.0), gold_balance=0)
+
+        hfsm = BotHFSM(cfg, db)
+        hfsm.transition(BotState.FARM_MOUSE, t0)
+        hfsm.nav.known_interface_mode = "mouse"
+
+        # Farming tick sees 3h due -> RECALL_SUICIDE_KILL
+        hfsm.step(PerceptionFrame(timestamp=t0 + 1.0, coords=CoordReading(625, 1789, 0.99)))
+        assert hfsm.state == BotState.RECALL_SUICIDE_KILL
+
+        acts_kill = hfsm.step(PerceptionFrame(timestamp=t0 + 1.5, coords=CoordReading(625, 1789, 0.99)))
+        assert any(isinstance(a, ChatCommandIntent) and a.command == "/kill" for a in acts_kill)
+
+        # Wait ~15s -> lands in city -> TOWN_DECIDER -> MAINTENANCE_WALK_MERCHANT
+        hfsm.step(PerceptionFrame(timestamp=t0 + 16.5, coords=CoordReading(1075, 2631, 0.99)))
+        assert hfsm.state == BotState.TOWN_DECIDER
+        hfsm.step(PerceptionFrame(timestamp=t0 + 16.6, coords=CoordReading(1075, 2631, 0.99)))
+        assert hfsm.state == BotState.MAINTENANCE_WALK_MERCHANT
+
+        # Arrives at General Items Merchant (1094, 2644)
+        hfsm.nav.known_interface_mode = "keyboard"
+        hfsm.step(PerceptionFrame(timestamp=t0 + 20.0, coords=CoordReading(1094, 2644, 0.99)))
+        assert hfsm.state == BotState.MAINTENANCE_OPEN_MERCHANT
+
+        # Hover-Settle Click Merchant NPC
+        acts_npc = hfsm.step(
+            PerceptionFrame(
+                timestamp=t0 + 21.0,
+                coords=CoordReading(1094, 2644, 0.99),
+                world_detections=[_world(WorldClass.NPC_MERCHANT, 420, 310)],
+            )
+        )
+        assert any(isinstance(a, NpcClickIntent) for a in acts_npc)
+
+        # Accidental Talk dialog -> click OK
+        acts_ok = hfsm.step(
+            PerceptionFrame(
+                timestamp=t0 + 22.0,
+                coords=CoordReading(1094, 2644, 0.99),
+                ui_detections=[_ui(UIClass.DIALOG_OK_BTN, 400, 350)],
+            )
+        )
+        assert any(isinstance(a, ClickIntent) and a.reason == "dismiss_merchant_talk_ok" for a in acts_ok)
+
+        # Click Store / Trade menu
+        acts_trade = hfsm.step(
+            PerceptionFrame(
+                timestamp=t0 + 23.0,
+                coords=CoordReading(1094, 2644, 0.99),
+                ui_detections=[_ui(UIClass.MENU_NPC_TRADE, 420, 290)],
+            )
+        )
+        assert any(isinstance(a, ClickIntent) and a.reason == "click_merchant_trade" for a in acts_trade)
+
+        # Shop window opened with Repair All button
+        hfsm.step(
+            PerceptionFrame(
+                timestamp=t0 + 24.0,
+                coords=CoordReading(1094, 2644, 0.99),
+                ui_detections=[_ui(UIClass.BTN_REPAIR_ALL, 250, 420)],
+            )
+        )
+        assert hfsm.state == BotState.MAINTENANCE_REPAIR_ALL
+
+        acts_rep = hfsm.step(
+            PerceptionFrame(
+                timestamp=t0 + 25.0,
+                ui_detections=[_ui(UIClass.BTN_REPAIR_ALL, 250, 420)],
+            )
+        )
+        assert any(isinstance(a, ClickIntent) and a.reason == "click_repair_all" for a in acts_rep)
+
+        acts_yes = hfsm.step(
+            PerceptionFrame(
+                timestamp=t0 + 26.0,
+                ui_detections=[_ui(UIClass.BTN_CONFIRM_YES, 360, 340)],
+            )
+        )
+        assert any(isinstance(a, ClickIntent) and a.reason == "confirm_repair_yes" for a in acts_yes)
+        assert hfsm.state == BotState.MAINTENANCE_BUY_GOLD_1B
+
+        # Gold = 2,350,000,000 -> Click Tunic tab first
+        acts_tunic = hfsm.step(
+            PerceptionFrame(
+                timestamp=t0 + 27.0,
+                gold=GoldReading(2_350_000_000, 0.98),
+                ui_detections=[_ui(UIClass.TAB_TUNIC, 220, 120)],
+            )
+        )
+        assert any(isinstance(a, ClickIntent) and a.reason == "click_tunic_tab" for a in acts_tunic)
+
+        # Coin #1 right-click
+        acts_coin1 = hfsm.step(
+            PerceptionFrame(
+                timestamp=t0 + 28.0,
+                gold=GoldReading(2_350_000_000, 0.98),
+                ui_detections=[_ui(UIClass.ITEM_GOLD_COIN_1B, 280, 210)],
+            )
+        )
+        assert any(isinstance(a, ClickIntent) and a.button == "right" for a in acts_coin1)
+
+        # Gold dropped by 1.1B -> Coin #2 right-click
+        acts_coin2 = hfsm.step(
+            PerceptionFrame(
+                timestamp=t0 + 29.0,
+                gold=GoldReading(1_250_000_000, 0.98),
+                ui_detections=[_ui(UIClass.ITEM_GOLD_COIN_1B, 280, 210)],
+            )
+        )
+        assert any(isinstance(a, ClickIntent) and a.button == "right" for a in acts_coin2)
+
+        # Gold dropped below 1.15B -> closes shop & updates SQLite checkpoint!
+        acts_done = hfsm.step(
+            PerceptionFrame(
+                timestamp=t0 + 30.0,
+                gold=GoldReading(150_000_000, 0.98),
+                ui_detections=[_ui(UIClass.ITEM_GOLD_COIN_1B, 280, 210)],
+            )
+        )
+        assert any(isinstance(a, TapKeyIntent) and a.key == "esc" for a in acts_done)
+        assert hfsm.state == BotState.TELEPORT_ADDON_KEEP
+    finally:
+        db.close()
+
+    # Re-open SQLite DB from disk to verify persistence across restarts
+    db2 = BotDatabase(db_path)
+    try:
+        cp = db2.get_checkpoint()
+        assert cp.total_1b_coins_bought == 2
+        assert cp.last_gold_balance == 150_000_000
+        assert not db2.is_maintenance_due(t0 + 60.0, 3.0 * 3600.0)
+    finally:
+        db2.close()
+
+
+def test_ahk_bridge_protocol_and_wire_formatting():
+    cfg = load_config("config/bot_800x600.yaml")
+    ahk_src = Path("ahk/vm_input_bridge.ahk").read_text(encoding="utf-8")
+    for token in ("NPC_CLICK", "DOUBLE_CLICK", "MMB_YAW", "MMB_PITCH", "UNSTICK_STRAFE_JUMP", "CHAT_CMD"):
+        assert token in ahk_src
+
+    assert format_ahk_command(NpcClickIntent(x=420, y=300), cfg) == "NPC_CLICK|420|300|85|95"
+    assert format_ahk_command(DoubleClickIntent(x=400, y=300), cfg) == "DOUBLE_CLICK|400|300|75"
+    # World sky click blocked, UI zone click allowed
+    assert format_ahk_command(ClickIntent(x=400, y=80, allow_ui_zone=False), cfg) is None
+    assert format_ahk_command(ClickIntent(x=280, y=120, button="right", allow_ui_zone=True), cfg) == "CLICK|280|120|right|80"

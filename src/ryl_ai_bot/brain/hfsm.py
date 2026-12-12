@@ -1,0 +1,253 @@
+"""Goal-Driven Hierarchical Finite State Machine (HFSM) orchestrating all bot cycles."""
+
+from __future__ import annotations
+
+from ryl_ai_bot.brain.combat_mouse import MouseFarmController
+from ryl_ai_bot.brain.navigation_wasd import NavigationController
+from ryl_ai_bot.brain.town_maintenance import TownMaintenanceController
+from ryl_ai_bot.config import BotConfig
+from ryl_ai_bot.db.database import BotDatabase
+from ryl_ai_bot.input.intents import ActionIntent, ChatCommandIntent, DoubleClickIntent
+from ryl_ai_bot.models import BotState, PerceptionFrame, Point2D, UIClass, WorldClass
+
+
+class BotHFSM:
+    """Top-level HFSM: Survival/PK Cooldown > 3h Maintenance > Teleport & Travel > Mouse Farm."""
+
+    def __init__(self, cfg: BotConfig, db: BotDatabase, session_id: str | None = None) -> None:
+        self.cfg = cfg
+        self.db = db
+        self.session_id = session_id or db.start_session()
+        self.state: BotState = BotState.BOOT_CALIBRATE
+        self.state_entered_ts: float = 0.0
+        self.nav = NavigationController(cfg)
+        self.farm = MouseFarmController(cfg)
+        self.maint = TownMaintenanceController(cfg, db, self.nav)
+        self.force_maintenance_requested: bool = False
+        self.pk_cooldown_until: float = 0.0
+        self.last_respawn_click_ts: float = -999.0
+        self.last_kill_cmd_ts: float = -999.0
+        self.leash_recoveries: int = 0
+        self.paused: bool = False
+
+    def transition(self, new_state: BotState, now: float, reason: str = "") -> None:
+        if new_state == self.state:
+            return
+        self.state = new_state
+        self.state_entered_ts = now
+        if new_state == BotState.FARM_MOUSE:
+            self.farm.reset()
+        elif new_state == BotState.MAINTENANCE_WALK_MERCHANT:
+            self.nav.reset_motion(now)
+            self.maint.reset_maintenance(reason or "timer_3h")
+        elif new_state == BotState.TELEPORT_ADDON_KEEP:
+            self.nav.reset_motion(now)
+            self.maint.reset_teleport()
+        elif new_state == BotState.TRAVEL_WASD_TO_SPOT:
+            self.nav.reset_motion(now)
+            self.nav.travel_wp_index = 0
+        elif new_state == BotState.LEASH_RETURN_WASD:
+            self.nav.reset_motion(now)
+
+    def _spot_center(self) -> Point2D:
+        sc = self.cfg.navigation["spot_center"]
+        return Point2D(float(sc[0]), float(sc[1]))
+
+    def _maintenance_due(self, frame: PerceptionFrame) -> tuple[bool, str]:
+        if self.force_maintenance_requested:
+            return (True, "manual_f7")
+        if frame.best_ui(UIClass.TOOLTIP_DURABILITY_RED) is not None:
+            return (True, "durability_red")
+        if frame.best_ui(UIClass.NOTICE_GOLD_OVERFLOW) is not None:
+            return (True, "gold_overflow_4b")
+        if frame.gold is not None and frame.gold.amount >= int(
+            self.cfg.maintenance.get("gold_cap_emergency", 3_850_000_000)
+        ):
+            return (True, "gold_near_4b_cap")
+        interval_sec = float(self.cfg.maintenance.get("interval_hours", 3.0)) * 3600.0
+        if self.db.is_maintenance_due(frame.timestamp, interval_sec):
+            return (True, "timer_3h")
+        return (False, "")
+
+    def step(self, frame: PerceptionFrame) -> list[ActionIntent]:
+        now = frame.timestamp
+        if self.paused or self.state == BotState.PAUSED:
+            return []
+
+        self.nav.observe_frame(frame)
+        coords = Point2D(frame.coords.x, frame.coords.y) if frame.coords else None
+
+        # Global PK / Death Interrupt (except when intentionally waiting on /kill suicide recall)
+        if self.state not in (BotState.DEAD_RESPAWN, BotState.RECALL_SUICIDE_KILL, BotState.PK_COOLDOWN_10M):
+            if frame.best_world(WorldClass.PLAYER_CORPSE) is not None:
+                self.transition(BotState.DEAD_RESPAWN, now, "player_corpse_detected")
+                return self.nav.release_walk("dead_stop")
+
+        if self.state == BotState.BOOT_CALIBRATE:
+            if self.nav.is_in_city(coords):
+                self.transition(BotState.TOWN_DECIDER, now, "boot_in_city")
+            elif self.nav.is_near_addon_keep(coords):
+                self.transition(BotState.TRAVEL_WASD_TO_SPOT, now, "boot_addon_keep")
+            else:
+                self.transition(BotState.FARM_MOUSE, now, "boot_in_spot")
+            return []
+
+        if self.state == BotState.DEAD_RESPAWN:
+            if self.nav.is_in_city(coords):
+                pk_win_sec = float(self.cfg.pk_guard.get("pk_window_minutes", 30.0)) * 60.0
+                max_pk = int(self.cfg.pk_guard.get("max_pk_deaths", 3))
+                recent_pk = self.db.count_recent_pk_deaths(now, pk_win_sec) + 1
+                cooldown_sec = (
+                    int(float(self.cfg.pk_guard.get("town_cooldown_minutes", 10.0)) * 60.0)
+                    if recent_pk > max_pk
+                    else 0
+                )
+                self.db.record_death(
+                    session_id=self.session_id,
+                    cause="PK",
+                    timestamp=now,
+                    coord_x=int(round(coords.x)) if coords else None,
+                    coord_y=int(round(coords.y)) if coords else None,
+                    cooldown_triggered_sec=cooldown_sec,
+                )
+                if cooldown_sec > 0:
+                    self.pk_cooldown_until = now + cooldown_sec
+                    self.transition(BotState.PK_COOLDOWN_10M, now, "pk_over_3_deaths")
+                else:
+                    self.transition(BotState.TOWN_DECIDER, now, "respawned_in_city")
+                return []
+
+            if (now - self.last_respawn_click_ts) >= 2.0:
+                self.last_respawn_click_ts = now
+                return [DoubleClickIntent(x=400, y=300, hold_ms=75, reason="dead_double_left_click_respawn")]
+            return []
+
+        if self.state == BotState.PK_COOLDOWN_10M:
+            if now >= self.pk_cooldown_until:
+                self.transition(BotState.TOWN_DECIDER, now, "pk_cooldown_done")
+            return []
+
+        if self.state == BotState.TOWN_DECIDER:
+            due, reason = self._maintenance_due(frame)
+            if due:
+                self.force_maintenance_requested = False
+                self.transition(BotState.MAINTENANCE_WALK_MERCHANT, now, reason)
+            else:
+                self.transition(BotState.TELEPORT_ADDON_KEEP, now, "skip_maintenance_go_farm")
+            return []
+
+        if self.state == BotState.MAINTENANCE_WALK_MERCHANT:
+            mode_intents = self.nav.ensure_mode("keyboard", now)
+            if mode_intents:
+                return mode_intents
+            intents, arrived = self.maint.step_walk_to_merchant(frame)
+            if arrived:
+                self.transition(BotState.MAINTENANCE_OPEN_MERCHANT, now, "arrived_merchant")
+            return intents
+
+        if self.state == BotState.MAINTENANCE_OPEN_MERCHANT:
+            intents, opened = self.maint.step_open_merchant(frame)
+            if opened:
+                self.transition(BotState.MAINTENANCE_REPAIR_ALL, now, "merchant_shop_opened")
+            return intents
+
+        if self.state == BotState.MAINTENANCE_REPAIR_ALL:
+            intents, done = self.maint.step_repair_all(frame)
+            if done:
+                self.transition(BotState.MAINTENANCE_BUY_GOLD_1B, now, "repair_done_check_gold")
+            return intents
+
+        if self.state == BotState.MAINTENANCE_BUY_GOLD_1B:
+            intents, done = self.maint.step_buy_gold_1b(frame, self.session_id)
+            if done:
+                self.transition(BotState.TELEPORT_ADDON_KEEP, now, "maintenance_finished")
+            return intents
+
+        if self.state == BotState.TELEPORT_ADDON_KEEP:
+            mode_intents = self.nav.ensure_mode("keyboard", now)
+            if mode_intents:
+                return mode_intents
+            intents, landed = self.maint.step_teleport_addon_keep(frame)
+            if landed:
+                self.transition(BotState.TRAVEL_WASD_TO_SPOT, now, "landed_addon_keep_gate")
+            return intents
+
+        if self.state == BotState.TRAVEL_WASD_TO_SPOT:
+            mode_intents = self.nav.ensure_mode("keyboard", now)
+            if mode_intents:
+                return mode_intents
+            wps = self.cfg.travel_waypoints
+            if not wps:
+                self.transition(BotState.FARM_MOUSE, now, "no_waypoints")
+                return []
+            idx = min(self.nav.travel_wp_index, len(wps) - 1)
+            wp = wps[idx]
+            radius = float(self.cfg.navigation.get("travel_arrival_radius", 12.0))
+            if coords is not None and idx + 1 < len(wps) and coords.distance_to(wp.point) <= radius:
+                self.nav.travel_wp_index = idx + 1
+                wp = wps[self.nav.travel_wp_index]
+            intents, arrived = self.nav.steer_toward(coords, wp.point, wp.name, now, radius)
+            if arrived:
+                if self.nav.travel_wp_index + 1 < len(wps):
+                    self.nav.travel_wp_index += 1
+                else:
+                    self.transition(BotState.FARM_MOUSE, now, "arrived_farming_spot")
+            return intents
+
+        if self.state == BotState.LEASH_RETURN_WASD:
+            mode_intents = self.nav.ensure_mode("keyboard", now)
+            if mode_intents:
+                return mode_intents
+            leash_r = float(self.cfg.navigation.get("leash_radius", 35.0))
+            intents, arrived = self.nav.steer_toward(
+                coords,
+                self._spot_center(),
+                "spot_center_leash",
+                now,
+                max(6.0, leash_r * 0.4),
+            )
+            if arrived:
+                self.transition(BotState.FARM_MOUSE, now, "leash_returned_to_spot")
+            return intents
+
+        if self.state == BotState.FARM_MOUSE:
+            due, reason = self._maintenance_due(frame)
+            if due:
+                self.maint.trigger_reason = reason
+                self.force_maintenance_requested = False
+                self.transition(BotState.RECALL_SUICIDE_KILL, now, reason)
+                return self.nav.release_walk("recall_stop")
+
+            leash_r = float(self.cfg.navigation.get("leash_radius", 35.0))
+            if coords is not None and coords.distance_to(self._spot_center()) > leash_r:
+                self.leash_recoveries += 1
+                self.transition(BotState.LEASH_RETURN_WASD, now, "off_spot_leash_triggered")
+                return []
+
+            mode_intents = self.nav.ensure_mode("mouse", now)
+            if mode_intents:
+                return mode_intents
+
+            return self.farm.step(frame)
+
+        if self.state == BotState.RECALL_SUICIDE_KILL:
+            if self.nav.is_in_city(coords):
+                self.db.record_death(
+                    session_id=self.session_id,
+                    cause="SUICIDE_KILL",
+                    timestamp=now,
+                    coord_x=int(round(coords.x)) if coords else None,
+                    coord_y=int(round(coords.y)) if coords else None,
+                    cooldown_triggered_sec=0,
+                )
+                self.transition(BotState.TOWN_DECIDER, now, "suicide_arrived_city")
+                return []
+
+            retry_sec = float(self.cfg.maintenance.get("suicide_retry_sec", 22.0))
+            if (now - self.state_entered_ts) >= 0.30 and (now - self.last_kill_cmd_ts) >= retry_sec:
+                self.last_kill_cmd_ts = now
+                cmd = str(self.cfg.maintenance.get("suicide_command", "/kill"))
+                return [ChatCommandIntent(command=cmd, reason="3h_maintenance_recall_kill")]
+            return []
+
+        return []

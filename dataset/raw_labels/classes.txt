@@ -1,3 +1,0 @@
-gold_rustler
-gold_bag
-player

@@ -1,0 +1,65 @@
+"""Tests for 1:1 800x608 YOLO11 decoder, zoom crop, and BotRuntimeEngine adaptive FPS/safety."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+
+from ryl_ai_bot.config import load_config
+from ryl_ai_bot.db.database import BotDatabase
+from ryl_ai_bot.models import BotState
+from ryl_ai_bot.perception.openvino_yolo import WORLD_CLASSES, decode_yolo11_output, letterbox_pad
+from ryl_ai_bot.runtime.engine import BotRuntimeEngine
+
+
+def test_letterbox_800x608_is_exact_1_to_1_on_800x600():
+    img = np.zeros((600, 800, 3), dtype=np.uint8)
+    canvas, scale, (pad_x, pad_y) = letterbox_pad(img, (608, 800))
+    assert canvas.shape == (608, 800, 3)
+    assert scale == 1.0
+    assert pad_x == 0 and pad_y == 4
+
+    # Synthetic YOLO11 output [1, 4+8, 1]: mob_target centered at (400, 304) -> (400, 300) in 800x600
+    raw = np.zeros((1, 4 + len(WORLD_CLASSES), 1), dtype=np.float32)
+    raw[0, 0, 0] = 400.0
+    raw[0, 1, 0] = 304.0
+    raw[0, 2, 0] = 28.0
+    raw[0, 3, 0] = 24.0
+    raw[0, 4, 0] = 0.91  # class 0: mob_target
+    dets = decode_yolo11_output(
+        raw,
+        WORLD_CLASSES,
+        scale=scale,
+        pad_xy=(pad_x, pad_y),
+        orig_wh=(800, 600),
+        conf_threshold=0.40,
+        iou_threshold=0.45,
+    )
+    assert len(dets) == 1
+    assert dets[0].label == "mob_target"
+    assert abs(dets[0].bbox.cx - 400.0) < 1e-3
+    assert abs(dets[0].bbox.cy - 300.0) < 1e-3
+
+
+def test_runtime_engine_adaptive_fps_and_black_screen_guard(tmp_path: Path):
+    cfg = load_config("config/bot_800x600.yaml")
+    cfg.raw["database"]["hard_negative_dir"] = str(tmp_path / "hard_neg")
+    db = BotDatabase(tmp_path / "runtime.sqlite3")
+    try:
+        engine = BotRuntimeEngine(cfg=cfg, db=db, live=False)
+        engine.hfsm.transition(BotState.FARM_MOUSE, 1.0)
+        assert engine.target_tick_hz() == 12.0
+
+        engine.hfsm.transition(BotState.MAINTENANCE_BUY_GOLD_1B, 2.0)
+        assert engine.target_tick_hz() == 5.0
+
+        # Black frame trigger stops after black_frame_limit (15 frames)
+        engine.hfsm.transition(BotState.FARM_MOUSE, 3.0)
+        black = np.zeros((600, 800, 3), dtype=np.uint8)
+        for i in range(16):
+            engine.step_once(black, now=10.0 + i * 0.1)
+        assert engine._black_frames == 16
+        assert any(cmd == "RELEASE_ALL" for cmd in engine.driver.commands)  # type: ignore[attr-defined]
+    finally:
+        db.close()
