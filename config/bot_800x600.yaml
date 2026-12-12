@@ -79,14 +79,15 @@ navigation:
   general_merchant: [991.0, 2669.0]
   merchant_arrival_radius: 4.5
   addon_keep_teleporter: [1058.0, 2624.0]
-  teleporter_arrival_radius: 4.0
+  teleporter_arrival_radius: 5.0
   addon_keep_gate: [1408.0, 1778.0]
   addon_keep_radius: 75.0
   spot_center: [625.0, 1790.0]
-  leash_radius: 35.0
+  leash_radius: 58.0
+  leash_return_radius: 18.0
   travel_arrival_radius: 12.0
-  stuck_timeout_sec: 1.15
-  stuck_min_move_units: 1.8
+  stuck_timeout_sec: 2.8
+  stuck_min_move_units: 2.5
   yaw_px_per_deg: 2.2
   max_turn_px: 120
   travel_waypoints:
@@ -118,12 +119,13 @@ farming:
   anti_ks_approach_cos: 0.72
   anti_ks_min_untouched_hp: 0.94
   combat_engage_confirm_sec: 3.5
+  combat_unengaged_timeout_sec: 12.0
   combat_max_lock_sec: 22.0
   combat_post_kill_wait_sec: 0.35
   loot_press_e_duration_sec: 2.0
   loot_e_interval_sec: 0.28
-  pov_check_interval_sec: 1.5
-  pov_pitch_step_dy: 45
+  pov_check_interval_sec: 0.9
+  pov_pitch_step_dy: 55
   yaw_sweep_dx: 135
   yaw_sweep_interval_sec: 1.25
   max_idle_sweeps_before_recenter: 4

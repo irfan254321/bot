@@ -8,6 +8,7 @@ from ryl_ai_bot.db.database import BotDatabase
 from ryl_ai_bot.input.intents import (
     HoldKeyIntent,
     MmbPitchIntent,
+    MouseLookIntent,
     TapKeyIntent,
     UnstickStrafeJumpIntent,
 )
@@ -65,23 +66,29 @@ def test_pov_pitch_correction_and_wasd_leash_return():
         assert len(acts_ground) == 1
         assert isinstance(acts_ground[0], MmbPitchIntent) and acts_ground[0].dy < 0
 
-        # 3. Drift > 35 units off spot (625, 1789) -> LEASH_RETURN_WASD -> toggle ESC -> walk WASD -> return
-        hfsm.step(PerceptionFrame(timestamp=13.0, coords=CoordReading(680, 1789, 0.99)))
+        # 3. Normal spot edge (600, 1833 -> dist=49.7 <= 58.0) stays in FARM_MOUSE without mode thrashing
+        hfsm.step(PerceptionFrame(timestamp=12.5, coords=CoordReading(600, 1833, 0.99)))
+        assert hfsm.state == BotState.FARM_MOUSE
+
+        # 4. Drift > 58 units off spot (695, 1789) -> LEASH_RETURN_WASD -> toggle ESC -> walk WASD -> return
+        hfsm.step(PerceptionFrame(timestamp=13.0, coords=CoordReading(695, 1789, 0.99)))
         assert hfsm.state == BotState.LEASH_RETURN_WASD
 
-        acts_mode = hfsm.step(PerceptionFrame(timestamp=13.2, coords=CoordReading(680, 1789, 0.99)))
+        acts_mode = hfsm.step(PerceptionFrame(timestamp=13.2, coords=CoordReading(695, 1789, 0.99)))
         assert any(isinstance(a, TapKeyIntent) and a.key == "esc" for a in acts_mode)
 
-        # Simulate keyboard banner observed and walking back to spot center
+        # Simulate keyboard banner observed and walking back to spot center (also fixes GROUND_TOO_HIGH via MouseLook)
         kb_banner = Detection(label=UIClass.BANNER_MODE_KEYBOARD.value, confidence=0.95, bbox=BBox(260, 40, 540, 85))
         acts_walk = hfsm.step(
             PerceptionFrame(
                 timestamp=13.5,
-                coords=CoordReading(680, 1789, 0.99),
+                coords=CoordReading(695, 1789, 0.99),
+                pov=POVClass.GROUND_TOO_HIGH,
                 ui_detections=[kb_banner],
             )
         )
         assert any(isinstance(a, HoldKeyIntent) and a.key == "w" and a.hold for a in acts_walk)
+        assert any(isinstance(a, MouseLookIntent) and a.dy < 0 for a in acts_walk)
 
         # Arrived back near spot center (627, 1789) -> returns to FARM_MOUSE
         hfsm.step(PerceptionFrame(timestamp=15.0, coords=CoordReading(627, 1789, 0.99)))
@@ -102,14 +109,68 @@ def test_obstacle_unstick_alternates_d_and_a_with_space():
         acts0 = hfsm.step(PerceptionFrame(timestamp=1.1, coords=CoordReading(1408, 1778, 0.99)))
         assert any(isinstance(a, HoldKeyIntent) and a.key == "w" and a.hold for a in acts0)
 
-        # Stuck on tree/rock (Gambar 10) after stuck_timeout_sec (>1.15s)
-        acts_u1 = hfsm.step(PerceptionFrame(timestamp=2.5, coords=CoordReading(1408, 1778, 0.99)))
+        # Stuck on tree/rock (Gambar 10) after stuck_timeout_sec (>= 2.8s), NOT at 1.5s
+        acts_early = hfsm.step(PerceptionFrame(timestamp=2.3, coords=CoordReading(1408, 1778, 0.99)))
+        assert not any(isinstance(a, UnstickStrafeJumpIntent) for a in acts_early)
+
+        acts_u1 = hfsm.step(PerceptionFrame(timestamp=4.1, coords=CoordReading(1408, 1778, 0.99)))
         assert any(isinstance(a, UnstickStrafeJumpIntent) and a.strafe_key == "d" for a in acts_u1)
 
         # Resume walking & still stuck -> alternates to 'a' + space
-        hfsm.step(PerceptionFrame(timestamp=2.8, coords=CoordReading(1408, 1778, 0.99)))
-        acts_u2 = hfsm.step(PerceptionFrame(timestamp=4.2, coords=CoordReading(1408, 1778, 0.99)))
+        hfsm.step(PerceptionFrame(timestamp=5.0, coords=CoordReading(1408, 1778, 0.99)))
+        acts_u2 = hfsm.step(PerceptionFrame(timestamp=7.1, coords=CoordReading(1408, 1778, 0.99)))
         assert any(isinstance(a, UnstickStrafeJumpIntent) and a.strafe_key == "a" for a in acts_u2)
+    finally:
+        db.close()
+
+
+def test_unknown_boot_mode_probes_esc_and_verifies_banner_plus_cursor_desync():
+    cfg = load_config("config/bot_800x600.yaml")
+    db = BotDatabase(":memory:")
+    try:
+        hfsm = BotHFSM(cfg, db)
+        hfsm.transition(BotState.FARM_MOUSE, 1.0)
+        assert hfsm.nav.known_interface_mode is None
+
+        # Unknown mode -> probes ESC instead of clicking mobs blindly in Keyboard Mode
+        acts1 = hfsm.step(PerceptionFrame(timestamp=1.1, coords=CoordReading(625, 1790, 0.99), cursor_showing=False))
+        assert len(acts1) == 1
+        assert isinstance(acts1[0], TapKeyIntent) and acts1[0].key == "esc"
+        assert hfsm.nav.known_interface_mode is None
+
+        # Keyboard banner pops up -> still not mouse mode, toggles ESC once more after cooldown
+        kb_banner = Detection(label=UIClass.BANNER_MODE_KEYBOARD.value, confidence=0.92, bbox=BBox(260, 40, 540, 85))
+        hfsm.step(
+            PerceptionFrame(
+                timestamp=1.3,
+                coords=CoordReading(625, 1790, 0.99),
+                cursor_showing=False,
+                ui_detections=[kb_banner],
+            )
+        )
+        assert hfsm.nav.known_interface_mode == "keyboard"
+
+        acts2 = hfsm.step(PerceptionFrame(timestamp=2.1, coords=CoordReading(625, 1790, 0.99), cursor_showing=False))
+        assert len(acts2) == 1 and isinstance(acts2[0], TapKeyIntent) and acts2[0].key == "esc"
+
+        # Mouse banner pops up with cursor_showing=True -> mode locked & cursor correlation calibrated!
+        m_banner = Detection(label=UIClass.BANNER_MODE_MOUSE.value, confidence=0.94, bbox=BBox(260, 40, 540, 85))
+        hfsm.step(
+            PerceptionFrame(
+                timestamp=2.3,
+                coords=CoordReading(625, 1790, 0.99),
+                cursor_showing=True,
+                ui_detections=[m_banner],
+            )
+        )
+        assert hfsm.nav.known_interface_mode == "mouse"
+
+        # 5 frames of missing cursor -> auto-invalidates mode so bot re-probes ESC
+        for i in range(5):
+            hfsm.nav.observe_frame(
+                PerceptionFrame(timestamp=4.0 + i * 0.1, coords=CoordReading(625, 1790, 0.99), cursor_showing=False)
+            )
+        assert hfsm.nav.known_interface_mode is None
     finally:
         db.close()
 

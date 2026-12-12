@@ -20,6 +20,7 @@ SetWinDelay -1
 ;   DOUBLE_CLICK|<x>|<y>|<hold_ms>
 ;   MMB_YAW|<sx>|<sy>|<dx>|<steps>
 ;   MMB_PITCH|<sx>|<sy>|<dy>|<steps>
+;   MOUSE_LOOK|<dx>|<dy>|<steps>
 ;   KEY_TAP|<key>|<hold_ms>
 ;   KEY_DOWN|<key>
 ;   KEY_UP|<key>
@@ -157,20 +158,20 @@ HandleCommand(line) {
     }
 
     ; Hover-Settle Click for 3D DirectX NPCs:
-    ; Move -> micro-wiggle (+2px/-2px via mouse_event) -> wait 85ms for raycast hover -> click
+    ; Move -> smooth hover sweep (+3px/-3px via mouse_event) -> wait hoverMs for '...' raycast -> left click
     if (cmd = "NPC_CLICK" && parts.Length >= 5) {
         x := Integer(parts[2])
         y := Integer(parts[3])
-        hoverMs := Max(40, Integer(parts[4]))
+        hoverMs := Max(60, Integer(parts[4]))
         holdMs := Max(25, Integer(parts[5]))
 
         ReleaseHeldKeys()
-        Sleep 40
-        DllCall("SetCursorPos", "Int", x, "Int", y)
-        Sleep 16
-        DllCall("mouse_event", "UInt", 0x0001, "Int", 2, "Int", 0, "UInt", 0, "UPtr", 0)
-        Sleep 16
-        DllCall("mouse_event", "UInt", 0x0001, "Int", -2, "Int", 0, "UInt", 0, "UPtr", 0)
+        Sleep 35
+        MouseMove(x, y, 0)
+        Sleep 25
+        DllCall("mouse_event", "UInt", 0x0001, "Int", 3, "Int", 0, "UInt", 0, "UPtr", 0)
+        Sleep 25
+        DllCall("mouse_event", "UInt", 0x0001, "Int", -3, "Int", 0, "UInt", 0, "UPtr", 0)
         Sleep hoverMs
 
         Click("Left Down")
@@ -244,6 +245,28 @@ HandleCommand(line) {
         return "OK|MMB_PITCH"
     }
 
+    ; Pure relative mouselook for Keyboard Mode steering/pitch (no Middle Click, no SetCursorPos)
+    if (cmd = "MOUSE_LOOK" && parts.Length >= 4) {
+        dx := Integer(parts[2])
+        dy := Integer(parts[3])
+        steps := Max(1, Integer(parts[4]))
+        prevX := 0
+        prevY := 0
+        Loop steps {
+            curX := Round((dx * A_Index) / steps)
+            curY := Round((dy * A_Index) / steps)
+            stepX := curX - prevX
+            stepY := curY - prevY
+            prevX := curX
+            prevY := curY
+            if (stepX != 0 || stepY != 0) {
+                DllCall("mouse_event", "UInt", 0x0001, "Int", stepX, "Int", stepY, "UInt", 0, "UPtr", 0)
+            }
+            Sleep 4
+        }
+        return "OK|MOUSE_LOOK"
+    }
+
     if (cmd = "KEY_TAP" && parts.Length >= 3) {
         key := MapKeyName(parts[2])
         holdMs := Max(15, Integer(parts[3]))
@@ -269,11 +292,12 @@ HandleCommand(line) {
         return "OK|KEY_UP"
     }
 
-    ; Hold W + strafe (A or D) + Space jump to clear small trees/rocks
+    ; Hold W + strafe (A or D) + Space jump to clear small trees/rocks, keeping W held afterward
     if (cmd = "UNSTICK_STRAFE_JUMP" && parts.Length >= 3) {
         strafeKey := MapKeyName(parts[2])
         holdMs := Max(150, Integer(parts[3]))
         SendEvent("{w down}")
+        gHeldKeys["w"] := true
         SendEvent("{" . strafeKey . " down}")
         Sleep 60
         SendEvent("{Space down}")
@@ -283,9 +307,9 @@ HandleCommand(line) {
         SendEvent("{Space down}")
         Sleep 45
         SendEvent("{Space up}")
-        Sleep 80
+        Sleep 60
         SendEvent("{" . strafeKey . " up}")
-        SendEvent("{w up}")
+        SendEvent("{w down}")
         return "OK|UNSTICK_STRAFE_JUMP"
     }
 

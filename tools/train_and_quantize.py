@@ -101,13 +101,20 @@ def train_hud_ocr(data_yaml: str, epochs: int, out_dir: Path, batch: int = 16) -
 
 
 def train_pov_cnn(data_root: str, epochs: int, out_dir: Path) -> None:
-    """Train tiny 160x120 3-class POV Pitch CNN and export quantized OpenVINO INT8."""
+    """Train spatial day/night-invariant 160x120 3-class POV Pitch CNN and export ONNX + OpenVINO."""
     import cv2
     import nncf
     import numpy as np
     import openvino as ov
     import torch
     import torch.nn as nn
+
+    from ryl_ai_bot.perception.pov_classifier import mask_pov_hud_120x160
+
+    def prep_rgb(im_bgr: np.ndarray) -> np.ndarray:
+        resized = cv2.resize(im_bgr, (160, 120), interpolation=cv2.INTER_AREA)
+        rgb = resized[:, :, ::-1].astype(np.float32) / 255.0
+        return mask_pov_hud_120x160(rgb)
 
     root = Path(data_root)
     folder_map = [
@@ -119,18 +126,44 @@ def train_pov_cnn(data_root: str, epochs: int, out_dir: Path) -> None:
     for cls_idx, folder in folder_map:
         for p in sorted(folder.glob("*.png")):
             im = cv2.imread(str(p))
-            if im is None:
-                continue
-            resized = cv2.resize(im, (160, 120), interpolation=cv2.INTER_AREA)
-            rgb = resized[:, :, ::-1].astype(np.float32) / 255.0
-            samples.append((rgb, cls_idx))
+            if im is not None:
+                samples.append((prep_rgb(im), cls_idx))
+
+    # Add daytime outdoor frames (W1_mobs + travel video) and synthesize matching daytime ground/sky views
+    daytime_ideals: list[np.ndarray] = []
+    for p in sorted((root / "W1_mobs").glob("*.png")):
+        im = cv2.imread(str(p))
+        if im is not None:
+            daytime_ideals.append(im)
+    vid_path = root / "UW_Video" / "UW_walk_to_farm_gold.mp4"
+    if vid_path.exists():
+        cap = cv2.VideoCapture(str(vid_path))
+        fps = max(1.0, cap.get(cv2.CAP_PROP_FPS))
+        for sec in (4, 8, 45, 55, 70, 85, 95, 108, 118):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(sec * fps))
+            ok, frame = cap.read()
+            if ok and frame is not None:
+                daytime_ideals.append(cv2.resize(frame, (800, 600), interpolation=cv2.INTER_AREA))
+        cap.release()
+
+    for im in daytime_ideals:
+        im800 = cv2.resize(im, (800, 600), interpolation=cv2.INTER_AREA)
+        samples.append((prep_rgb(im800), 1))  # IDEAL_POV (daytime)
+        # Daytime GROUND_TOO_HIGH: lower grass field stretched to full 3D viewport
+        grass_only = cv2.resize(im800[250:436, 0:800], (800, 600), interpolation=cv2.INTER_LINEAR)
+        samples.append((prep_rgb(grass_only), 2))
+        # Daytime SKY_TOO_LOW: upper sky pushed deep down to y=460 with thin ground strip at bottom
+        sky_top = cv2.resize(im800[0:155, 235:800], (800, 470), interpolation=cv2.INTER_LINEAR)
+        gnd_strip = cv2.resize(im800[230:310, 0:800], (800, 130), interpolation=cv2.INTER_LINEAR)
+        sky_heavy = np.vstack([sky_top, gnd_strip])
+        samples.append((prep_rgb(sky_heavy), 0))
 
     if len(samples) < 9:
         raise RuntimeError(f"Not enough POV samples found under {root}")
 
     rng = random.Random(42)
     rng.shuffle(samples)
-    val_n = max(6, len(samples) // 5)
+    val_n = max(10, len(samples) // 5)
     val_samples = samples[:val_n]
     train_samples = samples[val_n:]
 
@@ -143,15 +176,19 @@ def train_pov_cnn(data_root: str, epochs: int, out_dir: Path) -> None:
                 nn.Conv2d(3, 16, 3, padding=1), nn.BatchNorm2d(16), nn.ReLU(), nn.MaxPool2d(2),
                 nn.Conv2d(16, 32, 3, padding=1), nn.BatchNorm2d(32), nn.ReLU(), nn.MaxPool2d(2),
                 nn.Conv2d(32, 64, 3, padding=1), nn.BatchNorm2d(64), nn.ReLU(), nn.MaxPool2d(2),
-                nn.Conv2d(64, 64, 3, padding=1), nn.BatchNorm2d(64), nn.ReLU(), nn.AdaptiveAvgPool2d(1),
+                nn.Conv2d(64, 64, 3, padding=1), nn.BatchNorm2d(64), nn.ReLU(),
+                nn.AvgPool2d(kernel_size=(3, 10)),
             )
-            self.head = nn.Linear(64, 3)
+            self.head = nn.Sequential(
+                nn.Dropout(0.15),
+                nn.Linear(64 * 5 * 2, 3),
+            )
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             return self.head(self.features(x).flatten(1))
 
     net = TinyPovNet().to(device)
-    opt = torch.optim.AdamW(net.parameters(), lr=1.5e-3, weight_decay=1e-4)
+    opt = torch.optim.AdamW(net.parameters(), lr=1.5e-3, weight_decay=2e-4)
     loss_fn = nn.CrossEntropyLoss()
 
     def make_batch(items: list[tuple[np.ndarray, int]], augment: bool) -> tuple[torch.Tensor, torch.Tensor]:
@@ -161,22 +198,33 @@ def train_pov_cnn(data_root: str, epochs: int, out_dir: Path) -> None:
             if augment:
                 if rng.random() < 0.5:
                     arr = arr[:, ::-1, :].copy()
-                gain = rng.uniform(0.75, 1.25)
-                arr = np.clip(arr * gain, 0.0, 1.0)
+                    arr = mask_pov_hud_120x160(arr)
+                gamma = rng.uniform(0.42, 2.25)
+                gain = rng.uniform(0.65, 1.45)
+                ch_scale = np.array(
+                    [rng.uniform(0.85, 1.15), rng.uniform(0.90, 1.10), rng.uniform(0.85, 1.15)],
+                    dtype=np.float32,
+                )
+                arr = np.power(np.clip(arr, 0.0, 1.0), gamma) * gain * ch_scale
+                arr = mask_pov_hud_120x160(np.clip(arr, 0.0, 1.0))
             xs.append(np.transpose(arr, (2, 0, 1)))
             ys.append(y)
         return torch.tensor(np.stack(xs), device=device), torch.tensor(ys, dtype=torch.long, device=device)
 
     best_acc = -1.0
     best_state = None
-    for ep in range(1, max(20, epochs) + 1):
+    for _ in range(1, max(40, epochs) + 1):
         net.train()
         rng.shuffle(train_samples)
-        bx, by = make_batch(train_samples, augment=True)
-        opt.zero_grad()
-        loss = loss_fn(net(bx), by)
-        loss.backward()
-        opt.step()
+        for start in range(0, len(train_samples), 24):
+            chunk = train_samples[start : start + 24]
+            if len(chunk) < 4:
+                continue
+            bx, by = make_batch(chunk, augment=True)
+            opt.zero_grad()
+            loss = loss_fn(net(bx), by)
+            loss.backward()
+            opt.step()
 
         net.eval()
         with torch.no_grad():
@@ -190,10 +238,24 @@ def train_pov_cnn(data_root: str, epochs: int, out_dir: Path) -> None:
     assert best_state is not None
     net.load_state_dict(best_state)
     net.eval().cpu()
-    print(f"[POV CNN] Best validation accuracy: {best_acc * 100:.1f}% ({len(val_samples)} val images)")
+    print(f"[POV CNN] Best validation accuracy: {best_acc * 100:.1f}% ({len(val_samples)} val images, {len(train_samples)} train)")
+
+    dummy = torch.randn(1, 3, 120, 160)
+    onnx_dir = Path("models/onnx")
+    onnx_dir.mkdir(parents=True, exist_ok=True)
+    onnx_path = onnx_dir / "pov_pitch.onnx"
+    torch.onnx.export(
+        net,
+        dummy,
+        str(onnx_path),
+        input_names=["input"],
+        output_names=["logits"],
+        opset_version=17,
+        dynamo=False,
+    )
+    print(f"[POV CNN] Exported ONNX: {onnx_path} ({onnx_path.stat().st_size / 1024:.1f} KB)")
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    dummy = torch.randn(1, 3, 120, 160)
     ov_model = ov.convert_model(net, example_input=dummy)
     calib_imgs = [np.transpose(img, (2, 0, 1))[None, ...] for img, _ in train_samples]
     calib_ds = nncf.Dataset(calib_imgs)

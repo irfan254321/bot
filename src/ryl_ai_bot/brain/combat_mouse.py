@@ -32,6 +32,7 @@ class MouseFarmController:
         self.locked_mob_id: int | None = None
         self.locked_last_pos: Point2D | None = None
         self.lock_started_ts: float = 0.0
+        self.lock_engaged_damaged: bool = False
         self.missing_since_ts: float | None = None
         self.loot_started_ts: float = 0.0
         self.last_loot_e_ts: float = -999.0
@@ -46,6 +47,7 @@ class MouseFarmController:
         self.phase = FarmPhase.SCAN
         self.locked_mob_id = None
         self.locked_last_pos = None
+        self.lock_engaged_damaged = False
         self.missing_since_ts = None
         self.idle_sweeps = 0
 
@@ -69,9 +71,17 @@ class MouseFarmController:
             if locked_det is not None:
                 self.locked_last_pos = Point2D(locked_det.bbox.cx, locked_det.bbox.cy)
                 self.missing_since_ts = None
-                if (now - self.lock_started_ts) >= max_lock:
+                min_untouched = float(f_cfg.get("anti_ks_min_untouched_hp", 0.94))
+                if locked_det.hp_ratio_est is not None and locked_det.hp_ratio_est < min_untouched:
+                    self.lock_engaged_damaged = True
+                unengaged_timeout = float(f_cfg.get("combat_unengaged_timeout_sec", 12.0))
+                elapsed_lock = now - self.lock_started_ts
+                if (not self.lock_engaged_damaged and elapsed_lock >= unengaged_timeout) or elapsed_lock >= max_lock:
+                    if self.locked_mob_id is not None:
+                        self.owned_mob_ids.add(self.locked_mob_id)
                     self.phase = FarmPhase.SCAN
                     self.locked_mob_id = None
+                    self.lock_engaged_damaged = False
                 return []
 
             # Mob not visible -> check if gold_bag dropped or missing >= post_kill_wait
@@ -127,6 +137,7 @@ class MouseFarmController:
                 self.locked_mob_id = target.track_id
                 self.locked_last_pos = Point2D(float(click_x), float(click_y))
                 self.lock_started_ts = now
+                self.lock_engaged_damaged = False
                 self.missing_since_ts = None
                 hold_ms = int(self.cfg.ahk.get("mob_click_hold_ms", 80))
                 return [

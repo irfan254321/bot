@@ -7,7 +7,7 @@ import numpy as np
 from ryl_ai_bot.config import BotConfig
 from ryl_ai_bot.models import BotState, Detection, PerceptionFrame, POVClass, UIClass, WorldClass
 from ryl_ai_bot.perception.bytetrack import ByteTracker
-from ryl_ai_bot.perception.capture import compute_mean_luma
+from ryl_ai_bot.perception.capture import compute_mean_luma, get_cursor_showing
 from ryl_ai_bot.perception.hud_reader import OpenVinoHudOcr
 from ryl_ai_bot.perception.openvino_yolo import UI_CLASSES, WORLD_CLASSES, OpenVinoYoloDetector
 from ryl_ai_bot.perception.pov_classifier import OpenVinoPovClassifier
@@ -25,6 +25,7 @@ WORLD_ACTIVE_STATES: set[BotState] = {
 
 UI_ACTIVE_STATES: set[BotState] = {
     BotState.BOOT_CALIBRATE,
+    BotState.MAINTENANCE_WALK_MERCHANT,
     BotState.MAINTENANCE_OPEN_MERCHANT,
     BotState.MAINTENANCE_REPAIR_ALL,
     BotState.MAINTENANCE_BUY_GOLD_1B,
@@ -32,6 +33,13 @@ UI_ACTIVE_STATES: set[BotState] = {
     BotState.FARM_MOUSE,
     BotState.TRAVEL_WASD_TO_SPOT,
     BotState.LEASH_RETURN_WASD,
+}
+
+POV_ACTIVE_STATES: set[BotState] = {
+    BotState.FARM_MOUSE,
+    BotState.LEASH_RETURN_WASD,
+    BotState.TRAVEL_WASD_TO_SPOT,
+    BotState.MAINTENANCE_WALK_MERCHANT,
 }
 
 
@@ -120,8 +128,8 @@ class PerceptionPipeline:
 
         pov = POVClass.UNKNOWN
         pov_conf = 0.0
-        if state == BotState.FARM_MOUSE:
-            pov_interval = float(self.cfg.farming.get("pov_check_interval_sec", 1.5))
+        if state in POV_ACTIVE_STATES:
+            pov_interval = float(self.cfg.farming.get("pov_check_interval_sec", 0.9))
             if (now - self._last_pov_check_ts) >= pov_interval:
                 self._cached_pov = self.pov_classifier.classify(bgr)
                 self._last_pov_check_ts = now
@@ -145,6 +153,7 @@ class PerceptionPipeline:
             gold=gold,
             pov=pov,
             pov_confidence=pov_conf,
+            cursor_showing=get_cursor_showing(),
             world_detections=world_dets,
             ui_detections=ui_dets,
         )

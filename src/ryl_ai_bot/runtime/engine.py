@@ -61,6 +61,8 @@ class BotRuntimeEngine:
 
     def target_tick_hz(self) -> float:
         fps_cfg = self.cfg.vm_display.get("adaptive_fps", {})
+        if self.hfsm.nav.is_awaiting_mode_banner:
+            return float(fps_cfg.get("farming_hz", 12.0))
         s = self.hfsm.state
         if s == BotState.FARM_MOUSE:
             return float(fps_cfg.get("farming_hz", 12.0))
@@ -89,6 +91,14 @@ class BotRuntimeEngine:
         self._last_hard_neg_ts = frame.timestamp
         out_dir = Path(self.cfg.database.get("hard_negative_dir", "dataset/hard_negatives"))
         out_dir.mkdir(parents=True, exist_ok=True)
+        max_hn = max(1, int(self.cfg.database.get("max_hard_negatives", 500)))
+        existing = sorted(out_dir.glob("hn_*.png"), key=lambda p: p.stat().st_mtime)
+        while len(existing) >= max_hn:
+            oldest = existing.pop(0)
+            try:
+                oldest.unlink()
+            except OSError:
+                break
         fname = f"hn_{int(frame.timestamp * 1000)}_{self.hfsm.state.value}_{failure_type}.png"
         fpath = out_dir / fname
         cv2.imwrite(str(fpath), bgr)
@@ -150,8 +160,9 @@ class BotRuntimeEngine:
             w_cnt = len(frame.world_detections)
             u_cnt = len(frame.ui_detections)
             logger.info(
-                "Tick state=%s coords=%s pov=%s world=%d ui=%d kills=%d",
+                "Tick state=%s mode=%s coords=%s pov=%s world=%d ui=%d kills=%d",
                 self.hfsm.state.value,
+                self.hfsm.nav.known_interface_mode or "unknown",
                 c_str,
                 frame.pov.value,
                 w_cnt,

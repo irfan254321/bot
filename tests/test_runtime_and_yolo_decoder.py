@@ -61,6 +61,14 @@ def test_runtime_engine_adaptive_fps_and_black_screen_guard(tmp_path: Path):
             engine.step_once(black, now=10.0 + i * 0.1)
         assert engine._black_frames == 16
         assert any(cmd == "RELEASE_ALL" for cmd in engine.driver.commands)  # type: ignore[attr-defined]
+
+        # Hard-negative pruning caps saved PNG files at max_hard_negatives
+        cfg.raw["database"]["max_hard_negatives"] = 3
+        normal = np.full((600, 800, 3), 80, dtype=np.uint8)
+        for i in range(5):
+            engine.step_once(normal, now=100.0 + i * 6.0)
+        hn_files = list((tmp_path / "hard_neg").glob("hn_*.png"))
+        assert len(hn_files) <= 3
     finally:
         db.close()
 

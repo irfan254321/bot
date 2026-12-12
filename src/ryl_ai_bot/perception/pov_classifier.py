@@ -15,6 +15,16 @@ POV_LABELS: list[POVClass] = [
 ]
 
 
+def mask_pov_hud_120x160(rgb: np.ndarray) -> np.ndarray:
+    """Zero static HUD & center HP-bar zones on a 120x160 [H, W, 3] float32 image."""
+    out = rgb.copy()
+    out[0:29, 0:47, :] = 0.0      # top-left minimap & HP/MP bars
+    out[87:120, 47:160, :] = 0.0  # bottom-right chat & skillbar
+    out[96:120, 0:24, :] = 0.0    # bottom-left status box
+    out[54:74, 64:96, :] = 0.0    # center character nameplate/lantern
+    return out
+
+
 class OpenVinoPovClassifier:
     """Classifies 800x600 frame camera angle into SKY_TOO_LOW, IDEAL_POV, or GROUND_TOO_HIGH."""
 
@@ -50,6 +60,8 @@ class OpenVinoPovClassifier:
         th, tw = self.imgsz_hw
         resized = cv2.resize(bgr, (tw, th), interpolation=cv2.INTER_AREA)
         rgb = resized[:, :, ::-1].astype(np.float32) / 255.0
+        if (th, tw) == (120, 160):
+            rgb = mask_pov_hud_120x160(rgb)
         blob = np.transpose(rgb, (2, 0, 1))[None, ...]
         logits = self._compiled(blob)[0]
         exp = np.exp(logits - np.max(logits))

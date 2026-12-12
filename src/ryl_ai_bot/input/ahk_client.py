@@ -16,6 +16,7 @@ from ryl_ai_bot.input.intents import (
     HoldKeyIntent,
     MmbPitchIntent,
     MmbYawIntent,
+    MouseLookIntent,
     NpcClickIntent,
     ReleaseAllIntent,
     TapKeyIntent,
@@ -53,6 +54,8 @@ def format_ahk_command(intent: ActionIntent, cfg: BotConfig) -> str | None:
         return f"MMB_YAW|{int(intent.sx)}|{int(intent.sy)}|{int(intent.dx)}|{max(2, int(intent.steps))}"
     if isinstance(intent, MmbPitchIntent):
         return f"MMB_PITCH|{int(intent.sx)}|{int(intent.sy)}|{int(intent.dy)}|{max(2, int(intent.steps))}"
+    if isinstance(intent, MouseLookIntent):
+        return f"MOUSE_LOOK|{int(intent.dx)}|{int(intent.dy)}|{max(1, int(intent.steps))}"
     if isinstance(intent, TapKeyIntent):
         return f"KEY_TAP|{intent.key}|{int(intent.hold_ms)}"
     if isinstance(intent, HoldKeyIntent):

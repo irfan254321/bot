@@ -139,7 +139,7 @@ class BotHFSM:
             return []
 
         if self.state == BotState.MAINTENANCE_WALK_MERCHANT:
-            mode_intents = self.nav.ensure_mode("keyboard", now)
+            mode_intents = self.nav.ensure_mode("keyboard", now, frame)
             if mode_intents:
                 return mode_intents
             intents, arrived = self.maint.step_walk_to_merchant(frame)
@@ -148,34 +148,40 @@ class BotHFSM:
             return intents
 
         if self.state == BotState.MAINTENANCE_OPEN_MERCHANT:
+            mode_intents = self.nav.ensure_mode("mouse", now, frame)
+            if mode_intents:
+                return mode_intents
             intents, opened = self.maint.step_open_merchant(frame)
             if opened:
                 self.transition(BotState.MAINTENANCE_REPAIR_ALL, now, "merchant_shop_opened")
             return intents
 
         if self.state == BotState.MAINTENANCE_REPAIR_ALL:
+            mode_intents = self.nav.ensure_mode("mouse", now, frame)
+            if mode_intents:
+                return mode_intents
             intents, done = self.maint.step_repair_all(frame)
             if done:
                 self.transition(BotState.MAINTENANCE_BUY_GOLD_1B, now, "repair_done_check_gold")
             return intents
 
         if self.state == BotState.MAINTENANCE_BUY_GOLD_1B:
+            mode_intents = self.nav.ensure_mode("mouse", now, frame)
+            if mode_intents:
+                return mode_intents
             intents, done = self.maint.step_buy_gold_1b(frame, self.session_id)
             if done:
                 self.transition(BotState.TELEPORT_ADDON_KEEP, now, "maintenance_finished")
             return intents
 
         if self.state == BotState.TELEPORT_ADDON_KEEP:
-            mode_intents = self.nav.ensure_mode("keyboard", now)
-            if mode_intents:
-                return mode_intents
             intents, landed = self.maint.step_teleport_addon_keep(frame)
             if landed:
                 self.transition(BotState.TRAVEL_WASD_TO_SPOT, now, "landed_addon_keep_gate")
             return intents
 
         if self.state == BotState.TRAVEL_WASD_TO_SPOT:
-            mode_intents = self.nav.ensure_mode("keyboard", now)
+            mode_intents = self.nav.ensure_mode("keyboard", now, frame)
             if mode_intents:
                 return mode_intents
             wps = self.cfg.travel_waypoints
@@ -188,7 +194,7 @@ class BotHFSM:
             if coords is not None and idx + 1 < len(wps) and coords.distance_to(wp.point) <= radius:
                 self.nav.travel_wp_index = idx + 1
                 wp = wps[self.nav.travel_wp_index]
-            intents, arrived = self.nav.steer_toward(coords, wp.point, wp.name, now, radius)
+            intents, arrived = self.nav.steer_toward(coords, wp.point, wp.name, now, radius, frame=frame)
             if arrived:
                 if self.nav.travel_wp_index + 1 < len(wps):
                     self.nav.travel_wp_index += 1
@@ -197,16 +203,17 @@ class BotHFSM:
             return intents
 
         if self.state == BotState.LEASH_RETURN_WASD:
-            mode_intents = self.nav.ensure_mode("keyboard", now)
+            mode_intents = self.nav.ensure_mode("keyboard", now, frame)
             if mode_intents:
                 return mode_intents
-            leash_r = float(self.cfg.navigation.get("leash_radius", 35.0))
+            leash_return_r = float(self.cfg.navigation.get("leash_return_radius", 18.0))
             intents, arrived = self.nav.steer_toward(
                 coords,
                 self._spot_center(),
                 "spot_center_leash",
                 now,
-                max(6.0, leash_r * 0.4),
+                leash_return_r,
+                frame=frame,
             )
             if arrived:
                 self.transition(BotState.FARM_MOUSE, now, "leash_returned_to_spot")
@@ -220,13 +227,13 @@ class BotHFSM:
                 self.transition(BotState.RECALL_SUICIDE_KILL, now, reason)
                 return self.nav.release_walk("recall_stop")
 
-            leash_r = float(self.cfg.navigation.get("leash_radius", 35.0))
+            leash_r = float(self.cfg.navigation.get("leash_radius", 58.0))
             if coords is not None and coords.distance_to(self._spot_center()) > leash_r:
                 self.leash_recoveries += 1
                 self.transition(BotState.LEASH_RETURN_WASD, now, "off_spot_leash_triggered")
                 return []
 
-            mode_intents = self.nav.ensure_mode("mouse", now)
+            mode_intents = self.nav.ensure_mode("mouse", now, frame)
             if mode_intents:
                 return mode_intents
 

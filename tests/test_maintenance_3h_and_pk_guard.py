@@ -114,19 +114,30 @@ def test_full_3h_maintenance_repair_and_right_click_gold_coin_1b(tmp_path: Path)
         hfsm.step(PerceptionFrame(timestamp=t0 + 16.6, coords=CoordReading(1075, 2631, 0.99)))
         assert hfsm.state == BotState.MAINTENANCE_WALK_MERCHANT
 
-        # Arrives at General Items Merchant (991, 2669)
+        # Arrives at General Items Merchant (991, 2669) in Keyboard Mode -> switches to Mouse Mode first
         hfsm.nav.known_interface_mode = "keyboard"
         hfsm.step(PerceptionFrame(timestamp=t0 + 20.0, coords=CoordReading(991, 2669, 0.99)))
         assert hfsm.state == BotState.MAINTENANCE_OPEN_MERCHANT
 
-        # Hover-Settle Click Merchant NPC
+        acts_to_mouse = hfsm.step(
+            PerceptionFrame(
+                timestamp=t0 + 20.3,
+                coords=CoordReading(991, 2669, 0.99),
+                world_detections=[_world(WorldClass.NPC_MERCHANT, 420, 310)],
+            )
+        )
+        assert any(isinstance(a, TapKeyIntent) and a.key == "esc" for a in acts_to_mouse)
+
+        # Mouse banner observed -> Hover-Settle Click Merchant NPC
         acts_npc = hfsm.step(
             PerceptionFrame(
                 timestamp=t0 + 21.0,
                 coords=CoordReading(991, 2669, 0.99),
                 world_detections=[_world(WorldClass.NPC_MERCHANT, 420, 310)],
+                ui_detections=[_ui(UIClass.BANNER_MODE_MOUSE, 400, 90)],
             )
         )
+        assert hfsm.nav.known_interface_mode == "mouse"
         assert any(isinstance(a, NpcClickIntent) for a in acts_npc)
 
         # Accidental Talk dialog -> click OK
@@ -233,7 +244,7 @@ def test_full_3h_maintenance_repair_and_right_click_gold_coin_1b(tmp_path: Path)
 def test_ahk_bridge_protocol_and_wire_formatting():
     cfg = load_config("config/bot_800x600.yaml")
     ahk_src = Path("ahk/vm_input_bridge.ahk").read_text(encoding="utf-8")
-    for token in ("NPC_CLICK", "DOUBLE_CLICK", "MMB_YAW", "MMB_PITCH", "UNSTICK_STRAFE_JUMP", "CHAT_CMD"):
+    for token in ("NPC_CLICK", "DOUBLE_CLICK", "MMB_YAW", "MMB_PITCH", "MOUSE_LOOK", "UNSTICK_STRAFE_JUMP", "CHAT_CMD"):
         assert token in ahk_src
 
     assert format_ahk_command(NpcClickIntent(x=420, y=300), cfg) == "NPC_CLICK|420|300|85|95"

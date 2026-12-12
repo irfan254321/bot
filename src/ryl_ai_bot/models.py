@@ -147,6 +147,7 @@ class PerceptionFrame:
     gold: GoldReading | None = None
     pov: POVClass = POVClass.UNKNOWN
     pov_confidence: float = 0.0
+    cursor_showing: bool | None = None
     world_detections: list[Detection] = field(default_factory=list)
     ui_detections: list[Detection] = field(default_factory=list)
 
@@ -165,3 +166,17 @@ class PerceptionFrame:
     def best_world(self, label: str | WorldClass) -> Detection | None:
         matches = self.find_world(label)
         return max(matches, key=lambda d: d.confidence) if matches else None
+
+    def has_open_ui_window(self) -> bool:
+        """Return True if an Inventory, Shop, or NPC modal/menu is visible (so ESC closes UI first)."""
+        modal_labels = {
+            UIClass.MENU_NPC_TRADE.value,
+            UIClass.DIALOG_OK_BTN.value,
+            UIClass.BTN_CONFIRM_YES.value,
+            UIClass.BTN_REPAIR_ALL.value,
+            UIClass.TAB_TUNIC.value,
+            UIClass.ITEM_GOLD_COIN_1B.value,
+            UIClass.BOX_GOLD_AMOUNT.value,
+            UIClass.MENU_TELEPORT_DEST.value,
+        }
+        return any(d.label in modal_labels for d in self.ui_detections)

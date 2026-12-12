@@ -53,6 +53,14 @@ class MmbPitchIntent(ActionIntent):
 
 
 @dataclass(slots=True)
+class MouseLookIntent(ActionIntent):
+    dx: int = 0
+    dy: int = 0
+    steps: int = 4
+    est_yaw_deg: float = 0.0
+
+
+@dataclass(slots=True)
 class TapKeyIntent(ActionIntent):
     key: str = "e"
     hold_ms: int = 55

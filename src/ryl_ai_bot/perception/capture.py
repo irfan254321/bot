@@ -108,3 +108,30 @@ class WindowGuard:
         return any(alias in tl for alias in self.title_aliases) or any(
             alias == pl or alias in pl for alias in self.process_aliases
         )
+
+
+def get_cursor_showing() -> bool | None:
+    """Query Win32 GetCursorInfo to check if the OS/game mouse cursor is visible (Mouse Mode)."""
+    import ctypes
+    from ctypes import wintypes
+
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return None
+
+    class POINT(ctypes.Structure):
+        _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+
+    class CURSORINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("flags", wintypes.DWORD),
+            ("hCursor", wintypes.HANDLE),
+            ("ptScreenPos", POINT),
+        ]
+
+    ci = CURSORINFO()
+    ci.cbSize = ctypes.sizeof(CURSORINFO)
+    if not windll.user32.GetCursorInfo(ctypes.byref(ci)):
+        return None
+    return bool(ci.flags & 0x00000001)
