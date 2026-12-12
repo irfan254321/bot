@@ -1,0 +1,12 @@
+banner_mode_keyboard
+banner_mode_mouse
+menu_npc_trade
+dialog_ok_btn
+btn_confirm_yes
+btn_repair_all
+tab_tunic
+item_gold_coin_1b
+box_gold_amount
+menu_teleport_dest
+tooltip_durability_red
+notice_gold_overflow

@@ -202,8 +202,9 @@ class TownMaintenanceController:
                 self.last_action_ts = now
                 return ([TapKeyIntent(key="esc", hold_ms=55, reason="close_shop_after_maintenance")], True)
 
-            # Gold >= 1,150,000,000 -> Ensure Tunic tab is open and right-click Gold Coin (1B)
-            coin = frame.best_ui(UIClass.ITEM_GOLD_COIN_1B)
+            # Gold >= 1,150,000,000 -> Ensure Tunic tab is open and right-click Gold Coin (1B) inside Shop (cx < 470)
+            shop_coins = [c for c in frame.find_ui(UIClass.ITEM_GOLD_COIN_1B) if c.bbox.cx < 470.0]
+            coin = max(shop_coins, key=lambda c: c.confidence) if shop_coins else None
             if coin is not None:
                 self.last_action_ts = now
                 self.waiting_coin_confirm = True

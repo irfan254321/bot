@@ -133,7 +133,8 @@ class PerceptionPipeline:
                 (d for d in ui_dets if d.label == UIClass.BOX_GOLD_AMOUNT.value),
                 None,
             )
-            gold = self.hud_ocr.read_gold(bgr, gold_box_det.bbox if gold_box_det else None)
+            if gold_box_det is not None:
+                gold = self.hud_ocr.read_gold(bgr, gold_box_det.bbox)
 
         return PerceptionFrame(
             timestamp=now,

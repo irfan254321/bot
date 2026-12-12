@@ -128,8 +128,8 @@ class OpenVinoHudOcr:
     def __init__(
         self,
         model_path: str | Path = "models/openvino/hud_ocr_fp16.xml",
-        coords_roi: tuple[int, int, int, int] = (4, 134, 96, 156),
-        gold_fallback_roi: tuple[int, int, int, int] = (460, 480, 650, 520),
+        coords_roi: tuple[int, int, int, int] = (4, 122, 100, 140),
+        gold_fallback_roi: tuple[int, int, int, int] = (525, 535, 680, 560),
         upscale_factor: int = 3,
         min_confidence: float = 0.55,
         threads: int = 1,
@@ -191,7 +191,8 @@ class OpenVinoHudOcr:
 
     def read_gold(self, bgr: np.ndarray, gold_box: BBox | None = None) -> GoldReading | None:
         if gold_box is not None:
-            x1 = max(0, int(gold_box.x1))
+            icon_skip = 30 if gold_box.width >= 100.0 else 0
+            x1 = max(0, int(gold_box.x1) + icon_skip)
             y1 = max(0, int(gold_box.y1))
             x2 = min(bgr.shape[1], int(gold_box.x2))
             y2 = min(bgr.shape[0], int(gold_box.y2))

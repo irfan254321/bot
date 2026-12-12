@@ -114,16 +114,16 @@ def test_full_3h_maintenance_repair_and_right_click_gold_coin_1b(tmp_path: Path)
         hfsm.step(PerceptionFrame(timestamp=t0 + 16.6, coords=CoordReading(1075, 2631, 0.99)))
         assert hfsm.state == BotState.MAINTENANCE_WALK_MERCHANT
 
-        # Arrives at General Items Merchant (1094, 2644)
+        # Arrives at General Items Merchant (991, 2669)
         hfsm.nav.known_interface_mode = "keyboard"
-        hfsm.step(PerceptionFrame(timestamp=t0 + 20.0, coords=CoordReading(1094, 2644, 0.99)))
+        hfsm.step(PerceptionFrame(timestamp=t0 + 20.0, coords=CoordReading(991, 2669, 0.99)))
         assert hfsm.state == BotState.MAINTENANCE_OPEN_MERCHANT
 
         # Hover-Settle Click Merchant NPC
         acts_npc = hfsm.step(
             PerceptionFrame(
                 timestamp=t0 + 21.0,
-                coords=CoordReading(1094, 2644, 0.99),
+                coords=CoordReading(991, 2669, 0.99),
                 world_detections=[_world(WorldClass.NPC_MERCHANT, 420, 310)],
             )
         )
@@ -133,7 +133,7 @@ def test_full_3h_maintenance_repair_and_right_click_gold_coin_1b(tmp_path: Path)
         acts_ok = hfsm.step(
             PerceptionFrame(
                 timestamp=t0 + 22.0,
-                coords=CoordReading(1094, 2644, 0.99),
+                coords=CoordReading(991, 2669, 0.99),
                 ui_detections=[_ui(UIClass.DIALOG_OK_BTN, 400, 350)],
             )
         )
@@ -143,7 +143,7 @@ def test_full_3h_maintenance_repair_and_right_click_gold_coin_1b(tmp_path: Path)
         acts_trade = hfsm.step(
             PerceptionFrame(
                 timestamp=t0 + 23.0,
-                coords=CoordReading(1094, 2644, 0.99),
+                coords=CoordReading(991, 2669, 0.99),
                 ui_detections=[_ui(UIClass.MENU_NPC_TRADE, 420, 290)],
             )
         )
@@ -153,7 +153,7 @@ def test_full_3h_maintenance_repair_and_right_click_gold_coin_1b(tmp_path: Path)
         hfsm.step(
             PerceptionFrame(
                 timestamp=t0 + 24.0,
-                coords=CoordReading(1094, 2644, 0.99),
+                coords=CoordReading(991, 2669, 0.99),
                 ui_detections=[_ui(UIClass.BTN_REPAIR_ALL, 250, 420)],
             )
         )

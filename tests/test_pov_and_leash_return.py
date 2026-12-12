@@ -27,9 +27,9 @@ def test_800x600_horizon_and_hud_exclusion_masks():
     cfg = load_config("config/bot_800x600.yaml")
     # Sky forbidden (Y < 145)
     assert not cfg.is_point_clickable(400, 120)
-    # Minimap & bars forbidden ([0..238, 0..156])
-    assert not cfg.is_point_clickable(120, 148)
-    # Chat box forbidden ([235..800, 458..600])
+    # Minimap & bars forbidden ([0..234, 0..142])
+    assert not cfg.is_point_clickable(120, 135)
+    # Chat & skillbar forbidden ([235..800, 438..600])
     assert not cfg.is_point_clickable(520, 520)
     # Valid playfield point
     assert cfg.is_point_clickable(450, 290)
@@ -98,17 +98,17 @@ def test_obstacle_unstick_alternates_d_and_a_with_space():
         hfsm.transition(BotState.TRAVEL_WASD_TO_SPOT, 1.0)
         hfsm.nav.known_interface_mode = "keyboard"
 
-        # Start walking from Ardun Keep gate
-        acts0 = hfsm.step(PerceptionFrame(timestamp=1.1, coords=CoordReading(1409, 1773, 0.99)))
+        # Start walking from Ardun Keep gate (1408, 1778)
+        acts0 = hfsm.step(PerceptionFrame(timestamp=1.1, coords=CoordReading(1408, 1778, 0.99)))
         assert any(isinstance(a, HoldKeyIntent) and a.key == "w" and a.hold for a in acts0)
 
         # Stuck on tree/rock (Gambar 10) after stuck_timeout_sec (>1.15s)
-        acts_u1 = hfsm.step(PerceptionFrame(timestamp=2.5, coords=CoordReading(1409, 1773, 0.99)))
+        acts_u1 = hfsm.step(PerceptionFrame(timestamp=2.5, coords=CoordReading(1408, 1778, 0.99)))
         assert any(isinstance(a, UnstickStrafeJumpIntent) and a.strafe_key == "d" for a in acts_u1)
 
         # Resume walking & still stuck -> alternates to 'a' + space
-        hfsm.step(PerceptionFrame(timestamp=2.8, coords=CoordReading(1409, 1773, 0.99)))
-        acts_u2 = hfsm.step(PerceptionFrame(timestamp=4.2, coords=CoordReading(1409, 1773, 0.99)))
+        hfsm.step(PerceptionFrame(timestamp=2.8, coords=CoordReading(1408, 1778, 0.99)))
+        acts_u2 = hfsm.step(PerceptionFrame(timestamp=4.2, coords=CoordReading(1408, 1778, 0.99)))
         assert any(isinstance(a, UnstickStrafeJumpIntent) and a.strafe_key == "a" for a in acts_u2)
     finally:
         db.close()

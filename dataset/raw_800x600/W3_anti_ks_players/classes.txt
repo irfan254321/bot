@@ -1,0 +1,8 @@
+mob_target
+mob_hp_bar
+gold_bag
+player
+player_corpse
+npc_teleporter
+npc_merchant
+obstacle_small

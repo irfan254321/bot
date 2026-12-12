@@ -10,8 +10,8 @@ vm_display:
   safe_horizon_min_y: 145
   # Exclusion rectangles [x1, y1, x2, y2] in 800x600 so clicks never land on HUD/Chat/Minimap
   hud_exclusion_masks:
-    minimap_and_bars: [0, 0, 238, 156]
-    chat_box: [235, 458, 800, 600]
+    minimap_and_bars: [0, 0, 234, 142]
+    chat_and_skillbar: [235, 438, 800, 600]
     bottom_right_counts: [725, 360, 800, 420]
   adaptive_fps:
     farming_hz: 12.0
@@ -44,8 +44,8 @@ models:
     threads: 1
   hud_ocr_ai:
     path: "models/openvino/hud_ocr_fp16.xml"
-    coords_roi: [4, 134, 96, 156]      # [x1, y1, x2, y2] below minimap on 800x600
-    gold_fallback_roi: [460, 480, 650, 520]
+    coords_roi: [4, 122, 100, 140]      # [x1, y1, x2, y2] exact coords box on native 800x600
+    gold_fallback_roi: [525, 535, 680, 560]
     upscale_factor: 3
     min_confidence: 0.55
     threads: 1
@@ -74,15 +74,15 @@ pk_guard:
   town_cooldown_minutes: 10.0
 
 navigation:
-  city_spawn: [1075.0, 2631.0]
-  city_radius: 55.0
-  general_merchant: [1094.0, 2644.0]
+  city_spawn: [1077.0, 2630.0]
+  city_radius: 95.0
+  general_merchant: [991.0, 2669.0]
   merchant_arrival_radius: 4.5
-  addon_keep_teleporter: [1061.0, 2625.0]
+  addon_keep_teleporter: [1058.0, 2624.0]
   teleporter_arrival_radius: 4.0
-  addon_keep_gate: [1409.0, 1773.0]
+  addon_keep_gate: [1408.0, 1778.0]
   addon_keep_radius: 75.0
-  spot_center: [625.0, 1789.0]
+  spot_center: [625.0, 1790.0]
   leash_radius: 35.0
   travel_arrival_radius: 12.0
   stuck_timeout_sec: 1.15
@@ -91,26 +91,23 @@ navigation:
   max_turn_px: 120
   travel_waypoints:
     - name: ardun_gate
-      x: 1409.0
-      y: 1773.0
-    - name: ardun_west_1
-      x: 1320.0
-      y: 1775.0
-    - name: ardun_west_2
-      x: 1160.0
-      y: 1768.0
-    - name: ardun_west_3
-      x: 980.0
-      y: 1765.0
-    - name: river_crossing
-      x: 820.0
+      x: 1408.0
       y: 1778.0
+    - name: ardun_west_1
+      x: 1379.0
+      y: 1778.0
+    - name: ardun_west_2
+      x: 1162.0
+      y: 1766.0
+    - name: river_bridge
+      x: 945.0
+      y: 1754.0
     - name: spot_approach
-      x: 690.0
-      y: 1785.0
+      x: 760.0
+      y: 1772.0
     - name: spot_center
       x: 625.0
-      y: 1789.0
+      y: 1790.0
 
 farming:
   auto_potion: false
