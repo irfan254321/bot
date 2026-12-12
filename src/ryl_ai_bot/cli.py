@@ -3,12 +3,63 @@
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import logging
 import time
+
+faulthandler.enable()
 
 from ryl_ai_bot.config import load_config
 from ryl_ai_bot.db.database import BotDatabase
 from ryl_ai_bot.runtime.engine import BotRuntimeEngine
+
+
+def _run_diagnose(cfg) -> int:
+    """Step-by-step diagnostic of capture, OpenVINO models, and AHK inside the VM."""
+    import numpy as np
+
+    print("[1/6] Testing mss 800x600 screen capture...", flush=True)
+    from ryl_ai_bot.perception.capture import FrameCapture, WindowGuard
+
+    cap = FrameCapture(int(cfg.vm_display["width"]), int(cfg.vm_display["height"]))
+    img = cap.grab_region(0, 0)
+    cap.close()
+    print(f"      OK: shape={img.bgr.shape}, luma={img.mean_luma:.1f}", flush=True)
+
+    print("[2/6] Testing WindowGuard (user32/kernel32)...", flush=True)
+    wg = WindowGuard(cfg.vm_display["process_aliases"], cfg.vm_display["title_aliases"])
+    print(f"      OK: fg={wg.get_foreground_info()}", flush=True)
+
+    print("[3/6] Testing OpenVINO Core & hud_ocr...", flush=True)
+    from ryl_ai_bot.perception.pipeline import PerceptionPipeline
+
+    pipe = PerceptionPipeline(cfg)
+    c = pipe.hud_ocr.read_coords(img.bgr, time.time())
+    print(f"      OK: hud_ocr loaded={pipe.hud_ocr._compiled is not None}, coords={c}", flush=True)
+
+    print("[4/6] Testing OpenVINO yolo_world...", flush=True)
+    w_dets = pipe.yolo_world.detect(img.bgr)
+    print(f"      OK: yolo_world loaded={pipe.yolo_world.is_loaded}, dets={len(w_dets)}", flush=True)
+
+    print("[5/6] Testing OpenVINO yolo_ui & pov_pitch_cnn...", flush=True)
+    u_dets = pipe.yolo_ui.detect(img.bgr)
+    pov = pipe.pov_classifier.classify(img.bgr)
+    print(f"      OK: yolo_ui={len(u_dets)}, pov={pov}", flush=True)
+
+    print("[6/6] Testing AHK v2 bridge PING...", flush=True)
+    from ryl_ai_bot.input.ahk_client import AhkBridgeClient
+
+    ahk = AhkBridgeClient(cfg)
+    try:
+        ahk.start()
+        ok = ahk._send_line("PING")
+        print(f"      OK: AHK reply={ok}", flush=True)
+    except Exception as exc:
+        print(f"      WARN: AHK failed: {exc}", flush=True)
+    finally:
+        ahk.close()
+    print("DIAGNOSE COMPLETE.", flush=True)
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -22,6 +73,7 @@ def main(argv: list[str] | None = None) -> int:
     run_p.add_argument("--ticks", type=int, default=None, help="Optional max tick count")
 
     sub.add_parser("status", help="Inspect SQLite WAL checkpoint and PK/maintenance logs")
+    sub.add_parser("diagnose", help="Step-by-step test of capture, OpenVINO models, and AHK inside VM")
 
     args = parser.parse_args(argv)
     logging.basicConfig(
@@ -49,6 +101,9 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             db.close()
         return 0
+
+    if args.cmd == "diagnose":
+        return _run_diagnose(cfg)
 
     if args.cmd == "run":
         if args.no_focus_guard:

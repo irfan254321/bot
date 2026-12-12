@@ -217,6 +217,9 @@ class BotRuntimeEngine:
                     time.sleep(period - elapsed)
         except KeyboardInterrupt:
             logger.info("Interrupted (Ctrl+C); stopping bot cleanly.")
+        except Exception:
+            logger.exception("Unhandled error in BotRuntimeEngine loop")
+            raise
         finally:
             self._running = False
             self.driver.release_all()
@@ -229,3 +232,4 @@ class BotRuntimeEngine:
                 leash_recoveries=self.hfsm.leash_recoveries,
             )
             self.db.close()
+            logger.info("BotRuntimeEngine stopped cleanly.")
