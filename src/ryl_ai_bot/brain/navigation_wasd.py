@@ -42,9 +42,6 @@ class NavigationController:
         self.known_interface_mode: str | None = None
         self.awaiting_mode_banner_until: float = 0.0
         self.ui_close_grace_until: float = 0.0
-        self._seen_mouse_cursor_true: bool = False
-        self._seen_kb_cursor_false: bool = False
-        self._cursor_mismatch_streak: int = 0
         self.travel_wp_index: int = 0
 
     @property
@@ -65,38 +62,16 @@ class NavigationController:
     def observe_frame(self, frame: PerceptionFrame) -> None:
         mouse_banner = frame.best_ui(UIClass.BANNER_MODE_MOUSE)
         kb_banner = frame.best_ui(UIClass.BANNER_MODE_KEYBOARD)
-        if mouse_banner is not None and (kb_banner is None or mouse_banner.confidence >= kb_banner.confidence):
+        if mouse_banner is not None and mouse_banner.confidence >= 0.50 and (
+            kb_banner is None or mouse_banner.confidence >= kb_banner.confidence
+        ):
             self.known_interface_mode = "mouse"
             self.awaiting_mode_banner_until = 0.0
-            self._cursor_mismatch_streak = 0
-            if frame.cursor_showing is True:
-                self._seen_mouse_cursor_true = True
-        elif kb_banner is not None:
+        elif kb_banner is not None and kb_banner.confidence >= 0.50:
             self.known_interface_mode = "keyboard"
             self.awaiting_mode_banner_until = 0.0
-            self._cursor_mismatch_streak = 0
-            if frame.cursor_showing is False:
-                self._seen_kb_cursor_false = True
         elif frame.timestamp >= self.awaiting_mode_banner_until:
             self.awaiting_mode_banner_until = 0.0
-
-        # Self-calibrated Win32 cursor cross-check (active once both cursor states have been confirmed in VM)
-        if (
-            self._seen_mouse_cursor_true
-            and self._seen_kb_cursor_false
-            and self.known_interface_mode is not None
-            and frame.cursor_showing is not None
-            and not frame.has_open_ui_window()
-            and frame.timestamp >= self.awaiting_mode_banner_until
-        ):
-            expected_cursor = self.known_interface_mode == "mouse"
-            if frame.cursor_showing != expected_cursor:
-                self._cursor_mismatch_streak += 1
-                if self._cursor_mismatch_streak >= 5:
-                    self.known_interface_mode = None
-                    self._cursor_mismatch_streak = 0
-            else:
-                self._cursor_mismatch_streak = 0
 
         if frame.coords is None or frame.coords.is_predicted:
             return
@@ -146,9 +121,9 @@ class NavigationController:
         if now < self.awaiting_mode_banner_until:
             return []
 
-        if (now - self._last_mode_toggle_ts) >= 0.85:
+        if (now - self._last_mode_toggle_ts) >= 1.65:
             self._last_mode_toggle_ts = now
-            self.awaiting_mode_banner_until = now + 0.80
+            self.awaiting_mode_banner_until = now + 1.55
             reason = (
                 f"probe_mode_esc_for_{target_mode}"
                 if self.known_interface_mode is None
@@ -157,6 +132,23 @@ class NavigationController:
             prefix = self.release_walk("stop_walk_for_mode_switch") if target_mode == "mouse" else []
             return prefix + [TapKeyIntent(key="esc", hold_ms=55, reason=reason)]
         return []
+
+    def is_mode_ready(
+        self,
+        target_mode: str,
+        now: float,
+        frame: PerceptionFrame | None = None,
+    ) -> bool:
+        """True only when mode matches target_mode (never execute actions while awaiting ESC banner)."""
+        if now < self.ui_close_grace_until:
+            return False
+        if target_mode == "keyboard" and frame is not None and frame.has_open_ui_window():
+            return False
+        if self.known_interface_mode == target_mode:
+            return True
+        if target_mode == "mouse" and frame is not None and frame.has_open_ui_window() and self.known_interface_mode is None:
+            return True
+        return False
 
     def release_walk(self, reason: str = "stop_walk") -> list[ActionIntent]:
         if self._holding_w:

@@ -260,14 +260,14 @@ class TownMaintenanceController:
 
         if not near_tp and dest is None and talk_ok is None:
             mode_intents = self.nav.ensure_mode("keyboard", now, frame)
-            if mode_intents:
+            if mode_intents or not self.nav.is_mode_ready("keyboard", now, frame):
                 return (mode_intents, False)
             walk_intents, _ = self.nav.steer_toward(coords, target, "addon_keep_teleporter", now, radius, frame=frame)
             return (walk_intents, False)
 
         stop_intents = self.nav.release_walk("arrived_addon_keep_teleporter")
         mode_intents = self.nav.ensure_mode("mouse", now, frame)
-        if mode_intents:
+        if mode_intents or not self.nav.is_mode_ready("mouse", now, frame):
             return (stop_intents + mode_intents, False)
 
         if (now - self.last_action_ts) < 0.75:

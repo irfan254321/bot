@@ -124,7 +124,7 @@ def test_obstacle_unstick_alternates_d_and_a_with_space():
         db.close()
 
 
-def test_unknown_boot_mode_probes_esc_and_verifies_banner_plus_cursor_desync():
+def test_unknown_boot_mode_probes_esc_and_verifies_banner():
     cfg = load_config("config/bot_800x600.yaml")
     db = BotDatabase(":memory:")
     try:
@@ -133,44 +133,47 @@ def test_unknown_boot_mode_probes_esc_and_verifies_banner_plus_cursor_desync():
         assert hfsm.nav.known_interface_mode is None
 
         # Unknown mode -> probes ESC instead of clicking mobs blindly in Keyboard Mode
-        acts1 = hfsm.step(PerceptionFrame(timestamp=1.1, coords=CoordReading(625, 1790, 0.99), cursor_showing=False))
+        acts1 = hfsm.step(PerceptionFrame(timestamp=1.1, coords=CoordReading(625, 1790, 0.99)))
         assert len(acts1) == 1
         assert isinstance(acts1[0], TapKeyIntent) and acts1[0].key == "esc"
         assert hfsm.nav.known_interface_mode is None
+        assert hfsm.nav.is_awaiting_mode_banner
 
-        # Keyboard banner pops up -> still not mouse mode, toggles ESC once more after cooldown
+        # While awaiting banner (< 1.55s), bot does NOT spam ESC every tick
+        acts_wait = hfsm.step(PerceptionFrame(timestamp=1.8, coords=CoordReading(625, 1790, 0.99)))
+        assert acts_wait == []
+
+        # Keyboard banner pops up -> still not mouse mode, toggles ESC once more after cooldown (>= 1.65s)
         kb_banner = Detection(label=UIClass.BANNER_MODE_KEYBOARD.value, confidence=0.92, bbox=BBox(260, 40, 540, 85))
         hfsm.step(
             PerceptionFrame(
-                timestamp=1.3,
+                timestamp=1.9,
                 coords=CoordReading(625, 1790, 0.99),
-                cursor_showing=False,
                 ui_detections=[kb_banner],
             )
         )
         assert hfsm.nav.known_interface_mode == "keyboard"
+        assert not hfsm.nav.is_awaiting_mode_banner
 
-        acts2 = hfsm.step(PerceptionFrame(timestamp=2.1, coords=CoordReading(625, 1790, 0.99), cursor_showing=False))
+        acts2 = hfsm.step(PerceptionFrame(timestamp=2.8, coords=CoordReading(625, 1790, 0.99)))
         assert len(acts2) == 1 and isinstance(acts2[0], TapKeyIntent) and acts2[0].key == "esc"
 
-        # Mouse banner pops up with cursor_showing=True -> mode locked & cursor correlation calibrated!
+        # Mouse banner pops up -> mode locked; MMB/cursor jitter never wipes known mode
         m_banner = Detection(label=UIClass.BANNER_MODE_MOUSE.value, confidence=0.94, bbox=BBox(260, 40, 540, 85))
         hfsm.step(
             PerceptionFrame(
-                timestamp=2.3,
+                timestamp=3.0,
                 coords=CoordReading(625, 1790, 0.99),
-                cursor_showing=True,
                 ui_detections=[m_banner],
             )
         )
         assert hfsm.nav.known_interface_mode == "mouse"
 
-        # 5 frames of missing cursor -> auto-invalidates mode so bot re-probes ESC
-        for i in range(5):
+        for i in range(6):
             hfsm.nav.observe_frame(
                 PerceptionFrame(timestamp=4.0 + i * 0.1, coords=CoordReading(625, 1790, 0.99), cursor_showing=False)
             )
-        assert hfsm.nav.known_interface_mode is None
+        assert hfsm.nav.known_interface_mode == "mouse"
     finally:
         db.close()
 

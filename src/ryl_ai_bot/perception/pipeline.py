@@ -101,13 +101,14 @@ class PerceptionPipeline:
         state: BotState,
         want_zoom_loot: bool = False,
         want_gold_ocr: bool = False,
+        fast_mode_probe: bool = False,
     ) -> PerceptionFrame:
         fh, fw = bgr.shape[:2]
         luma = compute_mean_luma(bgr)
         coords = self.hud_ocr.read_coords(bgr, now)
 
         world_dets: list[Detection] = []
-        if state in WORLD_ACTIVE_STATES:
+        if not fast_mode_probe and state in WORLD_ACTIVE_STATES:
             raw_world = self.yolo_world.detect(bgr)
             if want_zoom_loot:
                 yw_cfg = self.cfg.models["yolo_world"]
@@ -128,7 +129,7 @@ class PerceptionPipeline:
 
         pov = POVClass.UNKNOWN
         pov_conf = 0.0
-        if state in POV_ACTIVE_STATES:
+        if not fast_mode_probe and state in POV_ACTIVE_STATES:
             pov_interval = float(self.cfg.farming.get("pov_check_interval_sec", 0.9))
             if (now - self._last_pov_check_ts) >= pov_interval:
                 self._cached_pov = self.pov_classifier.classify(bgr)

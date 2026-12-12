@@ -135,6 +135,7 @@ class BotRuntimeEngine:
             now=now,
             state=self.hfsm.state,
             want_zoom_loot=want_zoom,
+            fast_mode_probe=self.hfsm.nav.is_awaiting_mode_banner,
         )
         black_thr = float(self.cfg.safety.get("black_frame_luma_threshold", 2.0))
         if frame.mean_luma < black_thr:

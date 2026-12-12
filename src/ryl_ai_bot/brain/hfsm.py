@@ -140,7 +140,7 @@ class BotHFSM:
 
         if self.state == BotState.MAINTENANCE_WALK_MERCHANT:
             mode_intents = self.nav.ensure_mode("keyboard", now, frame)
-            if mode_intents:
+            if mode_intents or not self.nav.is_mode_ready("keyboard", now, frame):
                 return mode_intents
             intents, arrived = self.maint.step_walk_to_merchant(frame)
             if arrived:
@@ -149,7 +149,7 @@ class BotHFSM:
 
         if self.state == BotState.MAINTENANCE_OPEN_MERCHANT:
             mode_intents = self.nav.ensure_mode("mouse", now, frame)
-            if mode_intents:
+            if mode_intents or not self.nav.is_mode_ready("mouse", now, frame):
                 return mode_intents
             intents, opened = self.maint.step_open_merchant(frame)
             if opened:
@@ -158,7 +158,7 @@ class BotHFSM:
 
         if self.state == BotState.MAINTENANCE_REPAIR_ALL:
             mode_intents = self.nav.ensure_mode("mouse", now, frame)
-            if mode_intents:
+            if mode_intents or not self.nav.is_mode_ready("mouse", now, frame):
                 return mode_intents
             intents, done = self.maint.step_repair_all(frame)
             if done:
@@ -167,7 +167,7 @@ class BotHFSM:
 
         if self.state == BotState.MAINTENANCE_BUY_GOLD_1B:
             mode_intents = self.nav.ensure_mode("mouse", now, frame)
-            if mode_intents:
+            if mode_intents or not self.nav.is_mode_ready("mouse", now, frame):
                 return mode_intents
             intents, done = self.maint.step_buy_gold_1b(frame, self.session_id)
             if done:
@@ -182,7 +182,7 @@ class BotHFSM:
 
         if self.state == BotState.TRAVEL_WASD_TO_SPOT:
             mode_intents = self.nav.ensure_mode("keyboard", now, frame)
-            if mode_intents:
+            if mode_intents or not self.nav.is_mode_ready("keyboard", now, frame):
                 return mode_intents
             wps = self.cfg.travel_waypoints
             if not wps:
@@ -204,7 +204,7 @@ class BotHFSM:
 
         if self.state == BotState.LEASH_RETURN_WASD:
             mode_intents = self.nav.ensure_mode("keyboard", now, frame)
-            if mode_intents:
+            if mode_intents or not self.nav.is_mode_ready("keyboard", now, frame):
                 return mode_intents
             leash_return_r = float(self.cfg.navigation.get("leash_return_radius", 18.0))
             intents, arrived = self.nav.steer_toward(
@@ -234,7 +234,7 @@ class BotHFSM:
                 return []
 
             mode_intents = self.nav.ensure_mode("mouse", now, frame)
-            if mode_intents:
+            if mode_intents or not self.nav.is_mode_ready("mouse", now, frame):
                 return mode_intents
 
             return self.farm.step(frame)

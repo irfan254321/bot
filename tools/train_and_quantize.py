@@ -70,6 +70,10 @@ def train_yolo_ui(data_yaml: str, epochs: int, out_dir: Path, batch: int = 16) -
     for ext in ("*.xml", "*.bin"):
         for f in Path(exported).glob(ext):
             shutil.copy2(f, out_dir / f"yolo_ui_int8{f.suffix}")
+    onnx_out = Path("models/onnx")
+    onnx_out.mkdir(parents=True, exist_ok=True)
+    onnx_file = trained.export(format="onnx", imgsz=[480, 640], opset=17, simplify=True)
+    shutil.copy2(onnx_file, onnx_out / "yolo_ui.onnx")
 
 
 def train_hud_ocr(data_yaml: str, epochs: int, out_dir: Path, batch: int = 16) -> None:
