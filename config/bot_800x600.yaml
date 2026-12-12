@@ -21,7 +21,7 @@ vm_display:
 
 models:
   yolo_world:
-    path: "models/openvino/yolo_world_fp16.xml"
+    path: "models/onnx/yolo_world.onnx"
     imgsz: [608, 800]   # [H, W] stride-32 aligned 1:1 native 800x600
     conf_threshold: 0.40
     gold_bag_conf: 0.25
@@ -32,18 +32,18 @@ models:
     threads: 1
     zoom_crop_size: [300, 400]  # [H, W] center crop zoom for small gold_bag
   yolo_ui:
-    path: "models/openvino/yolo_ui_int8.xml"
+    path: "models/onnx/yolo_ui.onnx"
     imgsz: [480, 640]   # [H, W] 4:3 aligned
     conf_threshold: 0.45
     iou_threshold: 0.45
     threads: 1
   pov_pitch_cnn:
-    path: "models/openvino/pov_pitch_int8.xml"
+    path: "models/onnx/pov_pitch.onnx"
     imgsz: [120, 160]   # [H, W]
     conf_threshold: 0.60
     threads: 1
   hud_ocr_ai:
-    path: "models/openvino/hud_ocr_fp16.xml"
+    path: "models/onnx/hud_ocr.onnx"
     coords_roi: [4, 122, 100, 140]      # [x1, y1, x2, y2] exact coords box on native 800x600
     gold_fallback_roi: [525, 535, 680, 560]
     upscale_factor: 3

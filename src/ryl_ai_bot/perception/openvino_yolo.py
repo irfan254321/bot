@@ -173,16 +173,9 @@ class OpenVinoYoloDetector:
             return True
         if not self.model_path.exists():
             return False
-        from openvino import Core
+        from ryl_ai_bot.perception.model_runner import CompiledModelRunner
 
-        core = Core()
-        model = core.read_model(str(self.model_path))
-        config = {
-            "INFERENCE_NUM_THREADS": str(self.threads),
-            "PERFORMANCE_HINT": "LATENCY",
-        }
-        self._compiled = core.compile_model(model, "CPU", config)
-        self._input_name = self._compiled.input(0).any_name
+        self._compiled = CompiledModelRunner(self.model_path, threads=self.threads)
         return True
 
     def detect(self, bgr: np.ndarray) -> list[Detection]:
@@ -193,7 +186,7 @@ class OpenVinoYoloDetector:
         padded, scale, pad_xy = letterbox_pad(bgr, self.imgsz_hw)
         rgb = padded[:, :, ::-1].astype(np.float32) / 255.0
         blob = np.transpose(rgb, (2, 0, 1))[None, ...]
-        out = self._compiled([blob])[self._compiled.output(0)]
+        out = self._compiled(blob)
         return decode_yolo11_output(
             out,
             self.class_names,

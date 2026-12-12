@@ -148,15 +148,9 @@ class OpenVinoHudOcr:
             return True
         if not self.model_path.exists():
             return False
-        from openvino import Core
+        from ryl_ai_bot.perception.model_runner import CompiledModelRunner
 
-        core = Core()
-        model = core.read_model(str(self.model_path))
-        self._compiled = core.compile_model(
-            model,
-            "CPU",
-            {"INFERENCE_NUM_THREADS": str(self.threads), "PERFORMANCE_HINT": "LATENCY"},
-        )
+        self._compiled = CompiledModelRunner(self.model_path, threads=self.threads)
         return True
 
     def _detect_digits(self, roi_bgr: np.ndarray) -> list[Detection]:
@@ -172,7 +166,7 @@ class OpenVinoHudOcr:
         padded, scale, pad_xy = letterbox_pad(upscaled, (96, 320))
         rgb = padded[:, :, ::-1].astype(np.float32) / 255.0
         blob = np.transpose(rgb, (2, 0, 1))[None, ...]
-        out = self._compiled([blob])[self._compiled.output(0)]
+        out = self._compiled(blob)
         return decode_yolo11_output(
             out,
             DIGIT_CLASSES,

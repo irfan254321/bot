@@ -36,15 +36,9 @@ class OpenVinoPovClassifier:
             return True
         if not self.model_path.exists():
             return False
-        from openvino import Core
+        from ryl_ai_bot.perception.model_runner import CompiledModelRunner
 
-        core = Core()
-        model = core.read_model(str(self.model_path))
-        self._compiled = core.compile_model(
-            model,
-            "CPU",
-            {"INFERENCE_NUM_THREADS": str(self.threads), "PERFORMANCE_HINT": "LATENCY"},
-        )
+        self._compiled = CompiledModelRunner(self.model_path, threads=self.threads)
         return True
 
     def classify(self, bgr: np.ndarray) -> tuple[POVClass, float]:
@@ -57,7 +51,7 @@ class OpenVinoPovClassifier:
         resized = cv2.resize(bgr, (tw, th), interpolation=cv2.INTER_AREA)
         rgb = resized[:, :, ::-1].astype(np.float32) / 255.0
         blob = np.transpose(rgb, (2, 0, 1))[None, ...]
-        logits = np.asarray(self._compiled([blob])[self._compiled.output(0)])[0]
+        logits = self._compiled(blob)[0]
         exp = np.exp(logits - np.max(logits))
         probs = exp / np.sum(exp)
         idx = int(np.argmax(probs))

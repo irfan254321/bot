@@ -63,3 +63,29 @@ def test_runtime_engine_adaptive_fps_and_black_screen_guard(tmp_path: Path):
         assert any(cmd == "RELEASE_ALL" for cmd in engine.driver.commands)  # type: ignore[attr-defined]
     finally:
         db.close()
+
+
+def test_onnx_models_load_and_infer_via_pipeline():
+    from ryl_ai_bot.perception.pipeline import PerceptionPipeline
+
+    cfg = load_config("config/bot_800x600.yaml")
+    pipe = PerceptionPipeline(cfg)
+    blank = np.zeros((600, 800, 3), dtype=np.uint8)
+
+    w_dets = pipe.yolo_world.detect(blank)
+    u_dets = pipe.yolo_ui.detect(blank)
+    pov_cls, pov_conf = pipe.pov_classifier.classify(blank)
+    coords = pipe.hud_ocr.read_coords(blank, now=1.0)
+
+    assert pipe.yolo_world._compiled is not None
+    assert pipe.yolo_world._compiled.backend == "onnxruntime"
+    assert pipe.yolo_ui._compiled is not None
+    assert pipe.yolo_ui._compiled.backend == "onnxruntime"
+    assert pipe.pov_classifier._compiled is not None
+    assert pipe.pov_classifier._compiled.backend == "onnxruntime"
+    assert pipe.hud_ocr._compiled is not None
+    assert pipe.hud_ocr._compiled.backend == "onnxruntime"
+    assert isinstance(w_dets, list)
+    assert isinstance(u_dets, list)
+    assert pov_conf >= 0.0
+    assert coords is None or hasattr(coords, "x")

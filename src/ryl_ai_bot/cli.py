@@ -30,21 +30,25 @@ def _run_diagnose(cfg) -> int:
     wg = WindowGuard(cfg.vm_display["process_aliases"], cfg.vm_display["title_aliases"])
     print(f"      OK: fg={wg.get_foreground_info()}", flush=True)
 
-    print("[3/6] Testing OpenVINO Core & hud_ocr...", flush=True)
+    print("[3/6] Testing hud_ocr...", flush=True)
     from ryl_ai_bot.perception.pipeline import PerceptionPipeline
 
     pipe = PerceptionPipeline(cfg)
     c = pipe.hud_ocr.read_coords(img.bgr, time.time())
-    print(f"      OK: hud_ocr loaded={pipe.hud_ocr._compiled is not None}, coords={c}", flush=True)
+    ocr_backend = pipe.hud_ocr._compiled.backend if pipe.hud_ocr._compiled is not None else "unloaded"
+    print(f"      OK: hud_ocr backend={ocr_backend}, coords={c}", flush=True)
 
-    print("[4/6] Testing OpenVINO yolo_world...", flush=True)
+    print("[4/6] Testing yolo_world...", flush=True)
     w_dets = pipe.yolo_world.detect(img.bgr)
-    print(f"      OK: yolo_world loaded={pipe.yolo_world.is_loaded}, dets={len(w_dets)}", flush=True)
+    world_backend = pipe.yolo_world._compiled.backend if pipe.yolo_world._compiled is not None else "unloaded"
+    print(f"      OK: yolo_world backend={world_backend}, dets={len(w_dets)}", flush=True)
 
-    print("[5/6] Testing OpenVINO yolo_ui & pov_pitch_cnn...", flush=True)
+    print("[5/6] Testing yolo_ui & pov_pitch_cnn...", flush=True)
     u_dets = pipe.yolo_ui.detect(img.bgr)
     pov = pipe.pov_classifier.classify(img.bgr)
-    print(f"      OK: yolo_ui={len(u_dets)}, pov={pov}", flush=True)
+    ui_backend = pipe.yolo_ui._compiled.backend if pipe.yolo_ui._compiled is not None else "unloaded"
+    pov_backend = pipe.pov_classifier._compiled.backend if pipe.pov_classifier._compiled is not None else "unloaded"
+    print(f"      OK: yolo_ui({ui_backend})={len(u_dets)}, pov({pov_backend})={pov}", flush=True)
 
     print("[6/6] Testing AHK v2 bridge PING...", flush=True)
     from ryl_ai_bot.input.ahk_client import AhkBridgeClient
@@ -73,7 +77,7 @@ def main(argv: list[str] | None = None) -> int:
     run_p.add_argument("--ticks", type=int, default=None, help="Optional max tick count")
 
     sub.add_parser("status", help="Inspect SQLite WAL checkpoint and PK/maintenance logs")
-    sub.add_parser("diagnose", help="Step-by-step test of capture, OpenVINO models, and AHK inside VM")
+    sub.add_parser("diagnose", help="Step-by-step test of capture, AI models, and AHK inside VM")
 
     args = parser.parse_args(argv)
     logging.basicConfig(
