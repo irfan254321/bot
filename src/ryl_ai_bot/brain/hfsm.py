@@ -27,6 +27,7 @@ class BotHFSM:
         self.pk_cooldown_until: float = 0.0
         self.last_respawn_click_ts: float = -999.0
         self.last_kill_cmd_ts: float = -999.0
+        self.last_weather_cmd_ts: float = -999.0
         self.leash_recoveries: int = 0
         self.paused: bool = False
 
@@ -229,6 +230,7 @@ class BotHFSM:
 
             leash_r = float(self.cfg.navigation.get("leash_radius", 75.0))
             hard_leash_r = float(self.cfg.navigation.get("hard_leash_radius", 145.0))
+            max_idle_sweeps = int(self.cfg.farming.get("max_idle_sweeps_before_recenter", 3))
             if coords is not None:
                 dist_spot = coords.distance_to(self._spot_center())
                 # Defer normal leash until SCAN so auto-chase kills fleeing mob & loots all 10 gold bags first
@@ -236,10 +238,29 @@ class BotHFSM:
                     self.leash_recoveries += 1
                     self.transition(BotState.LEASH_RETURN_WASD, now, "off_spot_leash_triggered")
                     return []
+                # If no valid monsters found after sweeping camera, walk back to spot_center (596, 1845)
+                if self.farm.phase == FarmPhase.SCAN and self.farm.idle_sweeps >= max_idle_sweeps and dist_spot > 12.0:
+                    self.farm.idle_sweeps = 0
+                    self.leash_recoveries += 1
+                    self.transition(BotState.LEASH_RETURN_WASD, now, "no_mobs_return_to_spot_596_1845")
+                    return []
 
             mode_intents = self.nav.ensure_mode("mouse", now, frame)
             if mode_intents or not self.nav.is_mode_ready("mouse", now, frame):
                 return mode_intents
+
+            # Lock dark night weather (/setweather 50) automatically whenever daylight brightness appears
+            weather_cmd = str(self.cfg.farming.get("weather_command", "/setweather 50")).strip()
+            day_luma_thr = float(self.cfg.farming.get("weather_day_luma_threshold", 48.0))
+            weather_cd = float(self.cfg.farming.get("weather_refresh_cooldown_sec", 45.0))
+            if (
+                weather_cmd
+                and self.farm.phase == FarmPhase.SCAN
+                and (now - self.last_weather_cmd_ts) >= weather_cd
+                and frame.mean_luma >= day_luma_thr
+            ):
+                self.last_weather_cmd_ts = now
+                return [ChatCommandIntent(command=weather_cmd, reason="set_night_weather_50")]
 
             return self.farm.step(frame)
 

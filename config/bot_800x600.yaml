@@ -82,10 +82,10 @@ navigation:
   teleporter_arrival_radius: 5.0
   addon_keep_gate: [1408.0, 1778.0]
   addon_keep_radius: 75.0
-  spot_center: [625.0, 1790.0]
+  spot_center: [596.0, 1845.0]
   leash_radius: 75.0
   hard_leash_radius: 145.0
-  leash_return_radius: 18.0
+  leash_return_radius: 10.0
   travel_arrival_radius: 12.0
   stuck_timeout_sec: 2.8
   stuck_min_move_units: 2.5
@@ -107,9 +107,12 @@ navigation:
     - name: spot_approach
       x: 760.0
       y: 1772.0
-    - name: spot_center
+    - name: spot_entry
       x: 625.0
       y: 1790.0
+    - name: spot_center
+      x: 596.0
+      y: 1845.0
 
 farming:
   auto_potion: false
@@ -123,14 +126,20 @@ farming:
   combat_unengaged_timeout_sec: 9.0
   combat_max_lock_sec: 38.0
   combat_post_kill_wait_sec: 2.6
-  loot_min_duration_sec: 2.8
-  loot_press_e_duration_sec: 4.5
-  loot_e_interval_sec: 0.22
+  loot_min_duration_sec: 1.4
+  loot_press_e_duration_sec: 8.5
+  loot_e_interval_sec: 0.20
+  loot_e_pickup_radius_px: 56.0
+  loot_scan_radius_px: 295.0
+  loot_walk_click_cooldown_sec: 0.90
   pov_check_interval_sec: 0.9
   pov_pitch_step_dy: 55
   yaw_sweep_dx: 135
   yaw_sweep_interval_sec: 1.25
-  max_idle_sweeps_before_recenter: 4
+  max_idle_sweeps_before_recenter: 3
+  weather_command: "/setweather 50"
+  weather_day_luma_threshold: 48.0
+  weather_refresh_cooldown_sec: 45.0
 
 ahk:
   script_path: "ahk/vm_input_bridge.ahk"

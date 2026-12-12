@@ -1,4 +1,4 @@
-"""Mouse Mode hands-off auto-chase lock, POV pitch stabilizer, and adaptive 10-bag E-looting."""
+"""Mouse Mode hands-off auto-chase lock, gold-first walk+E looting, and POV pitch stabilizer."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ class FarmPhase(str, Enum):
 
 
 class MouseFarmController:
-    """Hands-off Mouse Mode farming: 1x click -> let native auto-chase kill fleeing mob -> loot all 10 bags with E."""
+    """Hands-off Mouse Mode farming: gold-first walk+E loot -> 1x click mob -> auto-chase until dead."""
 
     def __init__(self, cfg: BotConfig) -> None:
         self.cfg = cfg
@@ -40,7 +40,13 @@ class MouseFarmController:
         self.last_player_move_ts: float = -999.0
         self.missing_since_ts: float | None = None
         self.loot_started_ts: float = 0.0
+        self.loot_last_progress_ts: float = 0.0
+        self.loot_prev_bag_count: int = 0
+        self.loot_last_coords: Point2D | None = None
         self.last_loot_e_ts: float = -999.0
+        self.last_loot_walk_click_ts: float = -999.0
+        self.loot_e_since_walk: int = 0
+        self.loot_ignore_until_ts: float = -999.0
         self.last_yaw_sweep_ts: float = -999.0
         self.last_pitch_fix_ts: float = -999.0
         self.idle_sweeps: int = 0
@@ -64,6 +70,64 @@ class MouseFarmController:
     def _player_center(self) -> Point2D:
         px, py = self.cfg.farming.get("player_center", [400, 312])
         return Point2D(float(px), float(py))
+
+    def _player_feet(self) -> Point2D:
+        p = self._player_center()
+        return Point2D(p.x, p.y + 16.0)
+
+    def _enter_loot_phase(self, now: float, bag_count: int = 0, coords: Point2D | None = None) -> None:
+        self.phase = FarmPhase.LOOT_E
+        self.loot_started_ts = now
+        self.loot_last_progress_ts = now
+        self.loot_prev_bag_count = bag_count
+        self.loot_last_coords = coords
+        self.last_loot_e_ts = -999.0
+        self.last_loot_walk_click_ts = -999.0
+        self.loot_e_since_walk = 0
+        self.locked_mob_id = None
+        self.combat_engaged = False
+
+    def _find_lootable_bags(self, frame: PerceptionFrame) -> list[tuple[float, Detection]]:
+        """Return visible gold_bag detections sorted by distance to player's feet, excluding other players' piles."""
+        feet = self._player_feet()
+        p_center = self._player_center()
+        self_ignore_r = float(self.cfg.farming.get("self_ignore_radius_px", 58.0))
+        scan_r = float(self.cfg.farming.get("loot_scan_radius_px", 295.0))
+
+        other_players = [
+            pl
+            for pl in frame.find_world(WorldClass.PLAYER)
+            if math.hypot(pl.bbox.cx - p_center.x, pl.bbox.cy - p_center.y) > self_ignore_r
+        ]
+
+        bags: list[tuple[float, Detection]] = []
+        for bag in frame.find_world(WorldClass.GOLD_BAG):
+            if bag.confidence < 0.30:
+                continue
+            dist_feet = math.hypot(bag.bbox.cx - feet.x, bag.bbox.cy - feet.y)
+            if dist_feet > scan_r:
+                continue
+            # Avoid running across screen to steal gold bags standing right under another player's feet
+            if dist_feet > 95.0 and any(
+                math.hypot(bag.bbox.cx - pl.bbox.cx, bag.bbox.cy - pl.bbox.cy) < 65.0 for pl in other_players
+            ):
+                continue
+            bags.append((dist_feet, bag))
+        bags.sort(key=lambda item: item[0])
+        return bags
+
+    def _safe_walk_click_xy(self, target_x: float, target_y: float) -> tuple[int, int] | None:
+        """Return a clickable screen point toward (target_x, target_y) to step onto a gold bag."""
+        ix, iy = int(round(target_x)), int(round(target_y))
+        if self.cfg.is_point_clickable(ix, iy):
+            return (ix, iy)
+        feet = self._player_feet()
+        for frac in (0.82, 0.68, 0.52):
+            cx = int(round(feet.x + (target_x - feet.x) * frac))
+            cy = int(round(feet.y + (target_y - feet.y) * frac))
+            if self.cfg.is_point_clickable(cx, cy):
+                return (cx, cy)
+        return None
 
     def _update_player_motion(self, frame: PerceptionFrame) -> bool:
         """Track minimap coordinate changes to detect active run-up / auto-chase of fleeing mobs."""
@@ -105,14 +169,11 @@ class MouseFarmController:
             was_preexisting = any(b_pt.distance_to(old) <= 24.0 for old in self.initial_bag_positions)
             if was_preexisting:
                 continue
-            near_lock = self.locked_last_pos is not None and b_pt.distance_to(self.locked_last_pos) <= 200.0
-            near_self = b_pt.distance_to(p_center) <= 200.0
+            near_lock = self.locked_last_pos is not None and b_pt.distance_to(self.locked_last_pos) <= 220.0
+            near_self = b_pt.distance_to(p_center) <= 220.0
             if near_lock or near_self:
                 count += 1
         return count
-
-    def _has_new_gold_bag_drop(self, frame: PerceptionFrame) -> bool:
-        return self._count_new_gold_bags(frame) >= 1
 
     def _resolve_locked_mob(self, frame: PerceptionFrame, active_hp_bar: bool) -> Detection | None:
         """Find locked mob by track_id, or seamlessly re-associate after damage-number occlusion."""
@@ -127,8 +188,7 @@ class MouseFarmController:
                     self.bystander_mob_ids.add(other.track_id)
             return direct
 
-        # Re-associate ONLY to a non-bystander track near last known position / melee zone when no gold bag dropped
-        if self._has_new_gold_bag_drop(frame):
+        if self._count_new_gold_bags(frame) >= 1:
             return None
 
         p_center = self._player_center()
@@ -157,6 +217,11 @@ class MouseFarmController:
         now = frame.timestamp
         f_cfg = self.cfg.farming
         p_center = self._player_center()
+        cur_coords = (
+            Point2D(frame.coords.x, frame.coords.y)
+            if frame.coords is not None and not frame.coords.is_predicted
+            else None
+        )
 
         # Phase 2: 100% HANDS-OFF while native auto-chase pursues & kills the monster (ZERO inputs!)
         if self.phase == FarmPhase.LOCKED_ATTACK:
@@ -183,11 +248,7 @@ class MouseFarmController:
             # Gold Rustler drops 10 bags immediately while its dying ragdoll animation is still falling
             if not active_hp_bar and elapsed_lock >= 1.5 and new_bags >= 2:
                 self.total_kills += 1
-                self.phase = FarmPhase.LOOT_E
-                self.loot_started_ts = now
-                self.last_loot_e_ts = -999.0
-                self.locked_mob_id = None
-                self.combat_engaged = False
+                self._enter_loot_phase(now, bag_count=new_bags, coords=cur_coords)
                 return []
 
             # Still actively fighting or auto-chasing fleeing monster -> keep waiting hands-off!
@@ -201,42 +262,100 @@ class MouseFarmController:
                     self.combat_engaged = False
                 return []
 
-            # Mob & HP bar gone and player stopped chasing -> check fresh gold_bag drop or full settle wait
             if self.missing_since_ts is None:
                 self.missing_since_ts = now
 
             if new_bags >= 1 or (elapsed_lock >= 3.2 and (now - self.missing_since_ts) >= post_kill_wait):
                 self.total_kills += 1
-                self.phase = FarmPhase.LOOT_E
-                self.loot_started_ts = now
-                self.last_loot_e_ts = -999.0
-                self.locked_mob_id = None
-                self.combat_engaged = False
+                self._enter_loot_phase(now, bag_count=new_bags, coords=cur_coords)
             return []
 
-        # Phase 3: Adaptive E-looting to pick up all 10 gold bags cleanly
+        # Phase 3: Walk onto distant gold_bag rows + rapid E pickup until all 10 bags are picked up
         if self.phase == FarmPhase.LOOT_E:
-            min_loot_dur = float(f_cfg.get("loot_min_duration_sec", 2.8))
-            max_loot_dur = float(f_cfg.get("loot_press_e_duration_sec", 4.5))
-            e_interval = float(f_cfg.get("loot_e_interval_sec", 0.22))
+            min_loot_dur = float(f_cfg.get("loot_min_duration_sec", 1.4))
+            max_loot_dur = float(f_cfg.get("loot_press_e_duration_sec", 8.5))
+            e_interval = float(f_cfg.get("loot_e_interval_sec", 0.20))
+            pickup_r = float(f_cfg.get("loot_e_pickup_radius_px", 56.0))
+            walk_cd = float(f_cfg.get("loot_walk_click_cooldown_sec", 0.90))
             loot_elapsed = now - self.loot_started_ts
 
-            bags_nearby = any(
-                math.hypot(b.bbox.cx - p_center.x, b.bbox.cy - p_center.y) <= 145.0
-                for b in frame.find_world(WorldClass.GOLD_BAG)
-                if b.confidence >= 0.30
-            )
-            if loot_elapsed >= max_loot_dur or (loot_elapsed >= min_loot_dur and not bags_nearby):
+            loot_bags = self._find_lootable_bags(frame)
+            bag_count = len(loot_bags)
+            if bag_count < self.loot_prev_bag_count:
+                self.loot_last_progress_ts = now
+                self.loot_e_since_walk = 0
+            self.loot_prev_bag_count = bag_count
+
+            if cur_coords is not None:
+                if self.loot_last_coords is not None and self.loot_last_coords.distance_to(cur_coords) >= 0.9:
+                    self.loot_last_progress_ts = now
+                self.loot_last_coords = cur_coords
+
+            # All visible bags picked up (plus min sweep for occluded bag under feet) -> back to SCAN
+            if bag_count == 0 and loot_elapsed >= min_loot_dur:
                 self.phase = FarmPhase.SCAN
                 return []
 
-            if (now - self.last_loot_e_ts) >= e_interval:
+            # Safety escape if stuck on an unreachable bag with no progress for 4.5s or hard max 8.5s
+            if loot_elapsed >= max_loot_dur or (bag_count > 0 and (now - self.loot_last_progress_ts) >= 4.5):
+                self.loot_ignore_until_ts = now + 4.0
+                self.phase = FarmPhase.SCAN
+                return []
+
+            if bag_count > 0:
+                nearest_dist, nearest_bag = loot_bags[0]
+                need_walk_step = nearest_dist > pickup_r or self.loot_e_since_walk >= 4
+                if need_walk_step and (now - self.last_loot_walk_click_ts) >= walk_cd:
+                    walk_xy = self._safe_walk_click_xy(nearest_bag.bbox.cx, nearest_bag.bbox.cy)
+                    if walk_xy is not None:
+                        self.last_loot_walk_click_ts = now
+                        self.loot_e_since_walk = 0
+                        hold_ms = int(self.cfg.ahk.get("mob_click_hold_ms", 70))
+                        return [
+                            ClickIntent(
+                                x=walk_xy[0],
+                                y=walk_xy[1],
+                                button="left",
+                                hold_ms=hold_ms,
+                                reason="walk_to_gold_bag",
+                            )
+                        ]
+
+            # Press E when bags are within sweep reach (or during blind post-kill sweep when bag_count == 0)
+            if (bag_count == 0 or loot_bags[0][0] <= pickup_r + 38.0) and (now - self.last_loot_e_ts) >= e_interval:
                 self.last_loot_e_ts = now
+                self.loot_e_since_walk += 1
                 self.total_loot_presses += 1
                 return [TapKeyIntent(key="e", hold_ms=55, reason="loot_gold_bag_e")]
             return []
 
-        # Phase 1 (SCAN): Keep POV pitch in IDEAL_POV before engaging next target
+        # Phase 1 (SCAN): PRIORITY #1 -> Pick up any gold_bag on screen BEFORE attacking next monster!
+        if now >= self.loot_ignore_until_ts:
+            pending_bags = self._find_lootable_bags(frame)
+            if pending_bags:
+                self.idle_sweeps = 0
+                self._enter_loot_phase(now, bag_count=len(pending_bags), coords=cur_coords)
+                nearest_dist, nearest_bag = pending_bags[0]
+                pickup_r = float(f_cfg.get("loot_e_pickup_radius_px", 56.0))
+                if nearest_dist > pickup_r:
+                    walk_xy = self._safe_walk_click_xy(nearest_bag.bbox.cx, nearest_bag.bbox.cy)
+                    if walk_xy is not None:
+                        self.last_loot_walk_click_ts = now
+                        return [
+                            ClickIntent(
+                                x=walk_xy[0],
+                                y=walk_xy[1],
+                                button="left",
+                                hold_ms=int(self.cfg.ahk.get("mob_click_hold_ms", 70)),
+                                reason="walk_to_gold_bag",
+                            )
+                        ]
+                self.last_loot_e_ts = now
+                self.loot_e_since_walk = 1
+                self.total_loot_presses += 1
+                return [TapKeyIntent(key="e", hold_ms=55, reason="loot_gold_bag_e")]
+
+        # PRIORITY #2 -> Keep POV pitch in IDEAL_POV before engaging next target
         pitch_step = int(f_cfg.get("pov_pitch_step_dy", 55))
         if (now - self.last_pitch_fix_ts) >= 1.1:
             if frame.pov == POVClass.SKY_TOO_LOW:
@@ -246,7 +365,7 @@ class MouseFarmController:
                 self.last_pitch_fix_ts = now
                 return [MmbPitchIntent(dy=-pitch_step, sx=400, sy=300, steps=5, reason="fix_pov_up_from_ground")]
 
-        # Scan valid Anti-KS mobs (wounded solo mobs prioritized automatically)
+        # PRIORITY #3 -> Scan valid Anti-KS mobs (wounded solo mobs prioritized automatically)
         mobs = filter_valid_mobs(frame, self.cfg, self.owned_mob_ids)
         if mobs:
             target = mobs[0]
@@ -269,13 +388,8 @@ class MouseFarmController:
                     for b in frame.find_world(WorldClass.GOLD_BAG)
                     if b.confidence >= 0.35
                 ]
-                cur_c = (
-                    Point2D(frame.coords.x, frame.coords.y)
-                    if frame.coords is not None and not frame.coords.is_predicted
-                    else None
-                )
-                self.lock_start_coords = cur_c
-                self.last_obs_coords = cur_c
+                self.lock_start_coords = cur_coords
+                self.last_obs_coords = cur_coords
                 self.last_player_move_ts = -999.0
                 self.missing_since_ts = None
                 hold_ms = int(self.cfg.ahk.get("mob_click_hold_ms", 80))

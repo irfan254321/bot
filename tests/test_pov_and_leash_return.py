@@ -90,8 +90,8 @@ def test_pov_pitch_correction_and_wasd_leash_return():
         assert any(isinstance(a, HoldKeyIntent) and a.key == "w" and a.hold for a in acts_walk)
         assert any(isinstance(a, MouseLookIntent) and a.dy < 0 for a in acts_walk)
 
-        # Arrived back near spot center (627, 1789) -> returns to FARM_MOUSE
-        hfsm.step(PerceptionFrame(timestamp=15.0, coords=CoordReading(627, 1789, 0.99)))
+        # Arrived back near spot center (596, 1845) -> returns to FARM_MOUSE
+        hfsm.step(PerceptionFrame(timestamp=15.0, coords=CoordReading(598, 1844, 0.99)))
         assert hfsm.state == BotState.FARM_MOUSE
     finally:
         db.close()

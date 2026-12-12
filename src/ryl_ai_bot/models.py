@@ -142,7 +142,7 @@ class PerceptionFrame:
     timestamp: float
     frame_width: int = 800
     frame_height: int = 600
-    mean_luma: float = 100.0
+    mean_luma: float = 32.0
     coords: CoordReading | None = None
     gold: GoldReading | None = None
     pov: POVClass = POVClass.UNKNOWN
