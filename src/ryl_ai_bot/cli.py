@@ -18,6 +18,7 @@ def main(argv: list[str] | None = None) -> int:
 
     run_p = sub.add_parser("run", help="Start bot runtime loop")
     run_p.add_argument("--live", action="store_true", help="Send real AHK inputs (default dry-run)")
+    run_p.add_argument("--no-focus-guard", action="store_true", help="Run even if game window check does not match title/process")
     run_p.add_argument("--ticks", type=int, default=None, help="Optional max tick count")
 
     sub.add_parser("status", help="Inspect SQLite WAL checkpoint and PK/maintenance logs")
@@ -50,6 +51,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "run":
+        if args.no_focus_guard:
+            cfg.vm_display["require_focus"] = False
         engine = BotRuntimeEngine(cfg=cfg, live=bool(args.live))
         engine.run(max_ticks=args.ticks)
         return 0

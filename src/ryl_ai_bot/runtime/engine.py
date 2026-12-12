@@ -56,6 +56,8 @@ class BotRuntimeEngine:
         self._running = False
         self._black_frames = 0
         self._last_hard_neg_ts = -999.0
+        self._last_heartbeat_ts = -999.0
+        self._last_focus_log_ts = -999.0
 
     def target_tick_hz(self) -> float:
         fps_cfg = self.cfg.vm_display.get("adaptive_fps", {})
@@ -135,9 +137,27 @@ class BotRuntimeEngine:
             self._black_frames = 0
 
         self._check_and_log_hard_negatives(bgr, frame)
+        prev_state = self.hfsm.state
         intents = self.hfsm.step(frame)
+        if self.hfsm.state != prev_state:
+            logger.info("State: %s -> %s", prev_state.value, self.hfsm.state.value)
         for intent in intents:
-            self.driver.execute(intent)
+            executed = self.driver.execute(intent)
+            logger.info("Intent (%s): %s [%s]", "OK" if executed else "BLOCKED", type(intent).__name__, intent.reason)
+        if (now - self._last_heartbeat_ts) >= 3.0:
+            self._last_heartbeat_ts = now
+            c_str = f"({int(frame.coords.x)},{int(frame.coords.y)})" if frame.coords else "None"
+            w_cnt = len(frame.world_detections)
+            u_cnt = len(frame.ui_detections)
+            logger.info(
+                "Tick state=%s coords=%s pov=%s world=%d ui=%d kills=%d",
+                self.hfsm.state.value,
+                c_str,
+                frame.pov.value,
+                w_cnt,
+                u_cnt,
+                self.hfsm.farm.total_kills,
+            )
         return intents
 
     def run(self, max_ticks: int | None = None) -> None:
@@ -170,6 +190,10 @@ class BotRuntimeEngine:
 
                 require_focus = bool(self.cfg.vm_display.get("require_focus", True))
                 if self.live and require_focus and not self.window_guard.is_game_focused():
+                    if (now - self._last_focus_log_ts) >= 3.0:
+                        self._last_focus_log_ts = now
+                        _, fg_title, fg_proc = self.window_guard.get_foreground_info()
+                        logger.info("Waiting for game focus (current='%s' proc='%s')...", fg_title, fg_proc)
                     time.sleep(0.25)
                     continue
 
@@ -191,6 +215,8 @@ class BotRuntimeEngine:
                 elapsed = time.monotonic() - t0
                 if elapsed < period:
                     time.sleep(period - elapsed)
+        except KeyboardInterrupt:
+            logger.info("Interrupted (Ctrl+C); stopping bot cleanly.")
         finally:
             self._running = False
             self.driver.release_all()

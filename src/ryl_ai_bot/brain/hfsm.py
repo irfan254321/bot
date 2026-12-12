@@ -84,6 +84,8 @@ class BotHFSM:
                 return self.nav.release_walk("dead_stop")
 
         if self.state == BotState.BOOT_CALIBRATE:
+            if coords is None:
+                return []
             if self.nav.is_in_city(coords):
                 self.transition(BotState.TOWN_DECIDER, now, "boot_in_city")
             elif self.nav.is_near_addon_keep(coords):

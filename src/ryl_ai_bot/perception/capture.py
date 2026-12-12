@@ -61,30 +61,50 @@ class FrameCapture:
 
 
 class WindowGuard:
-    """Checks whether the target game window is active in foreground."""
+    """Checks whether the target game window is active in foreground using Windows user32/kernel32."""
 
     def __init__(self, process_aliases: list[str], title_aliases: list[str]) -> None:
         self.process_aliases = [p.lower() for p in process_aliases]
         self.title_aliases = [t.lower() for t in title_aliases]
 
-    def get_foreground_info(self) -> tuple[int, str, tuple[int, int, int, int] | None]:
-        try:
-            import win32gui
-        except ImportError:
-            return (0, "", None)
-        hwnd = int(win32gui.GetForegroundWindow())
+    def get_foreground_info(self) -> tuple[int, str, str]:
+        import ctypes
+
+        user32 = getattr(ctypes, "windll", None)
+        if user32 is None:
+            return (0, "", "")
+        u32 = user32.user32
+        k32 = user32.kernel32
+        hwnd = int(u32.GetForegroundWindow())
         if hwnd <= 0:
-            return (0, "", None)
-        title = str(win32gui.GetWindowText(hwnd) or "")
-        try:
-            rect = win32gui.GetWindowRect(hwnd)
-        except Exception:
-            rect = None
-        return (hwnd, title, rect)
+            return (0, "", "")
+
+        buf = ctypes.create_unicode_buffer(512)
+        u32.GetWindowTextW(hwnd, buf, 512)
+        title = str(buf.value or "")
+
+        proc_name = ""
+        pid = ctypes.c_ulong(0)
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value:
+            handle = k32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if handle:
+                try:
+                    pbuf = ctypes.create_unicode_buffer(512)
+                    plen = ctypes.c_ulong(512)
+                    if k32.QueryFullProcessImageNameW(handle, 0, pbuf, ctypes.byref(plen)):
+                        full = str(pbuf.value or "")
+                        proc_name = full.rsplit("\\", 1)[-1]
+                finally:
+                    k32.CloseHandle(handle)
+        return (hwnd, title, proc_name)
 
     def is_game_focused(self) -> bool:
-        hwnd, title, _ = self.get_foreground_info()
+        hwnd, title, proc_name = self.get_foreground_info()
         if hwnd <= 0:
             return False
         tl = title.lower()
-        return any(alias in tl for alias in self.title_aliases)
+        pl = proc_name.lower()
+        return any(alias in tl for alias in self.title_aliases) or any(
+            alias == pl or alias in pl for alias in self.process_aliases
+        )
