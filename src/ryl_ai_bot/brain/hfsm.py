@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ryl_ai_bot.brain.combat_mouse import MouseFarmController
+from ryl_ai_bot.brain.combat_mouse import FarmPhase, MouseFarmController
 from ryl_ai_bot.brain.navigation_wasd import NavigationController
 from ryl_ai_bot.brain.town_maintenance import TownMaintenanceController
 from ryl_ai_bot.config import BotConfig
@@ -227,11 +227,15 @@ class BotHFSM:
                 self.transition(BotState.RECALL_SUICIDE_KILL, now, reason)
                 return self.nav.release_walk("recall_stop")
 
-            leash_r = float(self.cfg.navigation.get("leash_radius", 58.0))
-            if coords is not None and coords.distance_to(self._spot_center()) > leash_r:
-                self.leash_recoveries += 1
-                self.transition(BotState.LEASH_RETURN_WASD, now, "off_spot_leash_triggered")
-                return []
+            leash_r = float(self.cfg.navigation.get("leash_radius", 75.0))
+            hard_leash_r = float(self.cfg.navigation.get("hard_leash_radius", 145.0))
+            if coords is not None:
+                dist_spot = coords.distance_to(self._spot_center())
+                # Defer normal leash until SCAN so auto-chase kills fleeing mob & loots all 10 gold bags first
+                if dist_spot > hard_leash_r or (self.farm.phase == FarmPhase.SCAN and dist_spot > leash_r):
+                    self.leash_recoveries += 1
+                    self.transition(BotState.LEASH_RETURN_WASD, now, "off_spot_leash_triggered")
+                    return []
 
             mode_intents = self.nav.ensure_mode("mouse", now, frame)
             if mode_intents or not self.nav.is_mode_ready("mouse", now, frame):

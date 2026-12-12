@@ -25,9 +25,9 @@ class ByteTracker:
 
     def __init__(
         self,
-        iou_threshold: float = 0.25,
-        max_center_dist_px: float = 75.0,
-        max_missed_frames: int = 8,
+        iou_threshold: float = 0.22,
+        max_center_dist_px: float = 125.0,
+        max_missed_frames: int = 16,
     ) -> None:
         self.iou_threshold = iou_threshold
         self.max_center_dist_px = max_center_dist_px
@@ -125,11 +125,10 @@ class ByteTracker:
 
     @staticmethod
     def _attach_hp_bar(mob: Detection, hp_bars: list[Detection]) -> float | None:
-        """Associate an overhead mob_hp_bar directly above a mob_target bounding box."""
+        """Associate a mob_hp_bar near/over a mob_target bounding box (full bar ~64px on 800x600)."""
         for bar in hp_bars:
-            horz_ok = abs(bar.bbox.cx - mob.bbox.cx) <= max(36.0, mob.bbox.width * 0.9)
+            horz_ok = abs(bar.bbox.cx - mob.bbox.cx) <= max(44.0, mob.bbox.width * 0.95)
             vert_gap = mob.bbox.y1 - bar.bbox.cy
-            if horz_ok and -12.0 <= vert_gap <= 42.0:
-                # Width ratio proxy relative to standard full HP bar (~36px on 800x600)
-                return max(0.05, min(1.0, bar.bbox.width / 36.0))
+            if horz_ok and -55.0 <= vert_gap <= 45.0:
+                return max(0.05, min(1.0, bar.bbox.width / 64.0))
         return None

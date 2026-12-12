@@ -83,7 +83,8 @@ navigation:
   addon_keep_gate: [1408.0, 1778.0]
   addon_keep_radius: 75.0
   spot_center: [625.0, 1790.0]
-  leash_radius: 58.0
+  leash_radius: 75.0
+  hard_leash_radius: 145.0
   leash_return_radius: 18.0
   travel_arrival_radius: 12.0
   stuck_timeout_sec: 2.8
@@ -119,11 +120,12 @@ farming:
   anti_ks_approach_cos: 0.72
   anti_ks_min_untouched_hp: 0.94
   combat_engage_confirm_sec: 3.5
-  combat_unengaged_timeout_sec: 12.0
-  combat_max_lock_sec: 22.0
-  combat_post_kill_wait_sec: 0.35
-  loot_press_e_duration_sec: 2.0
-  loot_e_interval_sec: 0.28
+  combat_unengaged_timeout_sec: 9.0
+  combat_max_lock_sec: 38.0
+  combat_post_kill_wait_sec: 2.6
+  loot_min_duration_sec: 2.8
+  loot_press_e_duration_sec: 4.5
+  loot_e_interval_sec: 0.22
   pov_check_interval_sec: 0.9
   pov_pitch_step_dy: 55
   yaw_sweep_dx: 135

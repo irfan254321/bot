@@ -102,6 +102,7 @@ class PerceptionPipeline:
         want_zoom_loot: bool = False,
         want_gold_ocr: bool = False,
         fast_mode_probe: bool = False,
+        skip_ui: bool = False,
     ) -> PerceptionFrame:
         fh, fw = bgr.shape[:2]
         luma = compute_mean_luma(bgr)
@@ -124,7 +125,7 @@ class PerceptionPipeline:
             world_dets = self.tracker.update(raw_world, now)
 
         ui_dets: list[Detection] = []
-        if state in UI_ACTIVE_STATES:
+        if not skip_ui and state in UI_ACTIVE_STATES:
             ui_dets = self.yolo_ui.detect(bgr)
 
         pov = POVClass.UNKNOWN

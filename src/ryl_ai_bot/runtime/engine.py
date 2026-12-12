@@ -130,12 +130,18 @@ class BotRuntimeEngine:
             self.hfsm.state == BotState.FARM_MOUSE
             and self.hfsm.farm.phase == FarmPhase.LOOT_E
         )
+        skip_mid_combat_ui = (
+            self.hfsm.state == BotState.FARM_MOUSE
+            and self.hfsm.nav.known_interface_mode == "mouse"
+            and self.hfsm.farm.phase in (FarmPhase.LOCKED_ATTACK, FarmPhase.LOOT_E)
+        )
         frame = self.perception.process(
             bgr=bgr,
             now=now,
             state=self.hfsm.state,
             want_zoom_loot=want_zoom,
             fast_mode_probe=self.hfsm.nav.is_awaiting_mode_banner,
+            skip_ui=skip_mid_combat_ui,
         )
         black_thr = float(self.cfg.safety.get("black_frame_luma_threshold", 2.0))
         if frame.mean_luma < black_thr:

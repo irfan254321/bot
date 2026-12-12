@@ -34,10 +34,17 @@ def filter_valid_mobs(
             continue
         if mob.track_id is not None and mob.track_id in owned:
             continue
-        if mob.hp_ratio_est is not None and mob.hp_ratio_est < min_untouched_hp:
-            if mob.track_id is not None:
-                owned.add(mob.track_id)
-            continue
+
+        is_damaged = mob.hp_ratio_est is not None and mob.hp_ratio_est < min_untouched_hp
+        if is_damaged:
+            near_other_player = any(
+                math.hypot(mob.bbox.cx - pl.bbox.cx, mob.bbox.cy - pl.bbox.cy) <= 250.0
+                for pl in other_players
+            )
+            if near_other_player:
+                if mob.track_id is not None:
+                    owned.add(mob.track_id)
+                continue
 
         # Perspective depth scale: higher Y (closer to camera) -> wider pixel radius
         depth_scale = max(0.55, min(1.35, mob.bbox.cy / 300.0))
@@ -63,7 +70,8 @@ def filter_valid_mobs(
             continue
 
         dist_self = math.hypot(mob.bbox.cx - px, mob.bbox.cy - py)
-        candidates.append((dist_self, mob))
+        priority_score = dist_self - (120.0 if is_damaged else 0.0)
+        candidates.append((priority_score, mob))
 
     candidates.sort(key=lambda item: item[0])
     return [mob for _, mob in candidates]

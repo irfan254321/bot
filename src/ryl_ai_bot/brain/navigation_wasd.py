@@ -12,7 +12,7 @@ from ryl_ai_bot.input.intents import (
     TapKeyIntent,
     UnstickStrafeJumpIntent,
 )
-from ryl_ai_bot.models import PerceptionFrame, Point2D, POVClass, UIClass
+from ryl_ai_bot.models import Detection, PerceptionFrame, Point2D, POVClass, UIClass
 
 
 def world_bearing_deg(src: Point2D, dst: Point2D) -> float:
@@ -42,6 +42,8 @@ class NavigationController:
         self.known_interface_mode: str | None = None
         self.awaiting_mode_banner_until: float = 0.0
         self.ui_close_grace_until: float = 0.0
+        self._unsolicited_banner_mode: str | None = None
+        self._unsolicited_banner_streak: int = 0
         self.travel_wp_index: int = 0
 
     @property
@@ -59,19 +61,53 @@ class NavigationController:
         self._stuck_anchor_ts = now
         self._holding_w = False
 
+    @staticmethod
+    def _is_valid_banner_box(det: Detection | None) -> bool:
+        if det is None:
+            return False
+        return 310.0 <= det.bbox.cx <= 490.0 and 42.0 <= det.bbox.cy <= 112.0
+
     def observe_frame(self, frame: PerceptionFrame) -> None:
-        mouse_banner = frame.best_ui(UIClass.BANNER_MODE_MOUSE)
-        kb_banner = frame.best_ui(UIClass.BANNER_MODE_KEYBOARD)
+        raw_mouse = frame.best_ui(UIClass.BANNER_MODE_MOUSE)
+        raw_kb = frame.best_ui(UIClass.BANNER_MODE_KEYBOARD)
+        mouse_banner = raw_mouse if self._is_valid_banner_box(raw_mouse) else None
+        kb_banner = raw_kb if self._is_valid_banner_box(raw_kb) else None
+
+        detected_mode: str | None = None
+        detected_conf: float = 0.0
         if mouse_banner is not None and mouse_banner.confidence >= 0.50 and (
             kb_banner is None or mouse_banner.confidence >= kb_banner.confidence
         ):
-            self.known_interface_mode = "mouse"
-            self.awaiting_mode_banner_until = 0.0
+            detected_mode = "mouse"
+            detected_conf = mouse_banner.confidence
         elif kb_banner is not None and kb_banner.confidence >= 0.50:
-            self.known_interface_mode = "keyboard"
-            self.awaiting_mode_banner_until = 0.0
-        elif frame.timestamp >= self.awaiting_mode_banner_until:
-            self.awaiting_mode_banner_until = 0.0
+            detected_mode = "keyboard"
+            detected_conf = kb_banner.confidence
+
+        if detected_mode is not None:
+            if self.is_awaiting_mode_banner or self.known_interface_mode is None:
+                self.known_interface_mode = detected_mode
+                self.awaiting_mode_banner_until = 0.0
+                self._unsolicited_banner_mode = None
+                self._unsolicited_banner_streak = 0
+            elif detected_mode != self.known_interface_mode and detected_conf >= 0.78:
+                if self._unsolicited_banner_mode == detected_mode:
+                    self._unsolicited_banner_streak += 1
+                else:
+                    self._unsolicited_banner_mode = detected_mode
+                    self._unsolicited_banner_streak = 1
+                if self._unsolicited_banner_streak >= 2:
+                    self.known_interface_mode = detected_mode
+                    self._unsolicited_banner_mode = None
+                    self._unsolicited_banner_streak = 0
+            else:
+                self._unsolicited_banner_mode = None
+                self._unsolicited_banner_streak = 0
+        else:
+            self._unsolicited_banner_mode = None
+            self._unsolicited_banner_streak = 0
+            if frame.timestamp >= self.awaiting_mode_banner_until:
+                self.awaiting_mode_banner_until = 0.0
 
         if frame.coords is None or frame.coords.is_predicted:
             return

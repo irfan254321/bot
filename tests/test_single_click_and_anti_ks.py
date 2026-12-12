@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from ryl_ai_bot.brain.anti_ks import filter_valid_mobs
 from ryl_ai_bot.brain.combat_mouse import FarmPhase, MouseFarmController
+from ryl_ai_bot.brain.hfsm import BotHFSM
 from ryl_ai_bot.config import load_config
+from ryl_ai_bot.db.database import BotDatabase
 from ryl_ai_bot.input.intents import ClickIntent, TapKeyIntent
-from ryl_ai_bot.models import BBox, Detection, PerceptionFrame, POVClass, WorldClass
+from ryl_ai_bot.models import BBox, BotState, CoordReading, Detection, PerceptionFrame, POVClass, WorldClass
 from ryl_ai_bot.perception.bytetrack import ByteTracker
 
 
@@ -117,3 +119,112 @@ def test_bytetrack_persists_ids_and_attaches_hp_bar():
     out2 = tracker.update([m2], timestamp=1.2)
     mob2 = next(d for d in out2 if d.label == WorldClass.MOB_TARGET.value)
     assert mob2.track_id == 1
+
+
+def test_hands_off_auto_chase_survives_damage_occlusion_flee_beyond_leash_and_loots_10_bags():
+    cfg = load_config("config/bot_800x600.yaml")
+    db = BotDatabase(":memory:")
+    try:
+        hfsm = BotHFSM(cfg, db)
+        hfsm.transition(BotState.FARM_MOUSE, 10.0)
+        hfsm.nav.known_interface_mode = "mouse"
+
+        # 1. Engage mob #1 at (450, 285); bystander mob #2 is also present
+        acts_engage = hfsm.step(
+            PerceptionFrame(
+                timestamp=10.5,
+                coords=CoordReading(615, 1825, 0.99),
+                pov=POVClass.IDEAL_POV,
+                world_detections=[_mob(450, 285, tid=1), _mob(270, 240, tid=2)],
+            )
+        )
+        assert len(acts_engage) == 1 and isinstance(acts_engage[0], ClickIntent)
+        assert hfsm.farm.phase == FarmPhase.LOCKED_ATTACK
+
+        # 2. Big damage numbers hide mob #1 body for 1.5s while central 64px mob_hp_bar is active -> ZERO actions
+        hp_mid = Detection(label=WorldClass.MOB_HP_BAR.value, confidence=0.72, bbox=BBox(368, 274, 402, 279))
+        for dt in (0.5, 1.0, 1.5, 2.0):
+            acts = hfsm.step(
+                PerceptionFrame(
+                    timestamp=10.5 + dt,
+                    coords=CoordReading(612, 1830, 0.99),
+                    pov=POVClass.IDEAL_POV,
+                    world_detections=[hp_mid, _mob(270, 240, tid=2)],
+                )
+            )
+            assert acts == []
+            assert hfsm.farm.phase == FarmPhase.LOCKED_ATTACK
+
+        # 3. At 50% HP (~14s elapsed), Gold Rustler flees past normal leash_radius (75 -> dist ~86 at (570, 1856))
+        #    and player coords keep moving (auto-chasing) with mob off-camera -> MUST NOT leash or switch target!
+        chase_coords = [(600, 1840), (590, 1846), (580, 1851), (570, 1856)]
+        for idx, (cx, cy) in enumerate(chase_coords):
+            acts = hfsm.step(
+                PerceptionFrame(
+                    timestamp=23.0 + idx * 0.9,
+                    coords=CoordReading(cx, cy, 0.99),
+                    pov=POVClass.IDEAL_POV,
+                    world_detections=[_mob(270, 240, tid=2)],
+                )
+            )
+            assert acts == []
+            assert hfsm.state == BotState.FARM_MOUSE
+            assert hfsm.farm.phase == FarmPhase.LOCKED_ATTACK
+
+        # 4. Auto-chase catches and kills fleeing Gold Rustler at t=27.5s -> 10 gold bags drop around player!
+        ten_bags = [
+            Detection(
+                label=WorldClass.GOLD_BAG.value,
+                confidence=0.70,
+                bbox=BBox(410 + (i % 2) * 18, 320 + (i // 2) * 10, 420 + (i % 2) * 18, 330 + (i // 2) * 10),
+            )
+            for i in range(10)
+        ]
+        hfsm.step(
+            PerceptionFrame(
+                timestamp=27.5,
+                coords=CoordReading(570, 1856, 0.99),
+                pov=POVClass.IDEAL_POV,
+                world_detections=ten_bags,
+            )
+        )
+        assert hfsm.farm.phase == FarmPhase.LOOT_E
+        assert hfsm.farm.total_kills == 1
+
+        # 5. Presses E enough times (>= 12) while bags remain, staying in FARM_MOUSE until all 10 bags are gone
+        e_presses = 0
+        for step_i in range(15):
+            rem_bags = ten_bags[min(len(ten_bags), step_i) :]
+            acts_loot = hfsm.step(
+                PerceptionFrame(
+                    timestamp=27.6 + step_i * 0.25,
+                    coords=CoordReading(570, 1856, 0.99),
+                    pov=POVClass.IDEAL_POV,
+                    world_detections=rem_bags,
+                )
+            )
+            e_presses += sum(1 for a in acts_loot if isinstance(a, TapKeyIntent) and a.key == "e")
+        assert e_presses >= 11
+        assert hfsm.farm.phase == FarmPhase.SCAN
+
+        # 6. Now back in SCAN at (570, 1856) (dist=86 > 75) -> deferred LEASH_RETURN_WASD finally activates!
+        hfsm.step(PerceptionFrame(timestamp=31.8, coords=CoordReading(570, 1856, 0.99), pov=POVClass.IDEAL_POV))
+        assert hfsm.state == BotState.LEASH_RETURN_WASD
+    finally:
+        db.close()
+
+
+def test_solo_wounded_mob_is_prioritized_when_no_other_players_nearby():
+    cfg = load_config("config/bot_800x600.yaml")
+    owned: set[int] = set()
+    frame = PerceptionFrame(
+        timestamp=1.0,
+        world_detections=[
+            _player(400, 312, tid=1),             # self only
+            _mob(440, 290, tid=20, hp=1.0),       # closer untouched mob
+            _mob(500, 280, tid=21, hp=0.48),      # slightly further wounded mob (our own half-HP Gold Rustler)
+        ],
+    )
+    valid = filter_valid_mobs(frame, cfg, owned)
+    assert [m.track_id for m in valid] == [21, 20]
+    assert 21 not in owned

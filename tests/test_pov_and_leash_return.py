@@ -66,23 +66,23 @@ def test_pov_pitch_correction_and_wasd_leash_return():
         assert len(acts_ground) == 1
         assert isinstance(acts_ground[0], MmbPitchIntent) and acts_ground[0].dy < 0
 
-        # 3. Normal spot edge (600, 1833 -> dist=49.7 <= 58.0) stays in FARM_MOUSE without mode thrashing
-        hfsm.step(PerceptionFrame(timestamp=12.5, coords=CoordReading(600, 1833, 0.99)))
+        # 3. Normal spot edge (580, 1846 -> dist=71.8 <= 75.0) stays in FARM_MOUSE without mode thrashing
+        hfsm.step(PerceptionFrame(timestamp=12.5, coords=CoordReading(580, 1846, 0.99)))
         assert hfsm.state == BotState.FARM_MOUSE
 
-        # 4. Drift > 58 units off spot (695, 1789) -> LEASH_RETURN_WASD -> toggle ESC -> walk WASD -> return
-        hfsm.step(PerceptionFrame(timestamp=13.0, coords=CoordReading(695, 1789, 0.99)))
+        # 4. Drift > 75 units off spot in SCAN (715, 1789) -> LEASH_RETURN_WASD -> toggle ESC -> walk WASD -> return
+        hfsm.step(PerceptionFrame(timestamp=13.0, coords=CoordReading(715, 1789, 0.99)))
         assert hfsm.state == BotState.LEASH_RETURN_WASD
 
-        acts_mode = hfsm.step(PerceptionFrame(timestamp=13.2, coords=CoordReading(695, 1789, 0.99)))
+        acts_mode = hfsm.step(PerceptionFrame(timestamp=13.2, coords=CoordReading(715, 1789, 0.99)))
         assert any(isinstance(a, TapKeyIntent) and a.key == "esc" for a in acts_mode)
 
         # Simulate keyboard banner observed and walking back to spot center (also fixes GROUND_TOO_HIGH via MouseLook)
-        kb_banner = Detection(label=UIClass.BANNER_MODE_KEYBOARD.value, confidence=0.95, bbox=BBox(260, 40, 540, 85))
+        kb_banner = Detection(label=UIClass.BANNER_MODE_KEYBOARD.value, confidence=0.95, bbox=BBox(260, 45, 540, 95))
         acts_walk = hfsm.step(
             PerceptionFrame(
                 timestamp=13.5,
-                coords=CoordReading(695, 1789, 0.99),
+                coords=CoordReading(715, 1789, 0.99),
                 pov=POVClass.GROUND_TOO_HIGH,
                 ui_detections=[kb_banner],
             )
@@ -169,10 +169,13 @@ def test_unknown_boot_mode_probes_esc_and_verifies_banner():
         )
         assert hfsm.nav.known_interface_mode == "mouse"
 
-        for i in range(6):
-            hfsm.nav.observe_frame(
-                PerceptionFrame(timestamp=4.0 + i * 0.1, coords=CoordReading(625, 1790, 0.99), cursor_showing=False)
-            )
+        # False banner outside top-center or single-frame unsolicited flicker never flips locked mouse mode
+        off_pos_kb = Detection(label=UIClass.BANNER_MODE_KEYBOARD.value, confidence=0.96, bbox=BBox(400, 240, 620, 275))
+        one_frame_kb = Detection(label=UIClass.BANNER_MODE_KEYBOARD.value, confidence=0.85, bbox=BBox(280, 60, 510, 93))
+        hfsm.nav.observe_frame(PerceptionFrame(timestamp=5.0, ui_detections=[off_pos_kb]))
+        assert hfsm.nav.known_interface_mode == "mouse"
+        hfsm.nav.observe_frame(PerceptionFrame(timestamp=5.2, ui_detections=[one_frame_kb]))
+        hfsm.nav.observe_frame(PerceptionFrame(timestamp=5.4, ui_detections=[]))
         assert hfsm.nav.known_interface_mode == "mouse"
     finally:
         db.close()
