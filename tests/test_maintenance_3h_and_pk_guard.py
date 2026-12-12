@@ -293,3 +293,65 @@ def test_ahk_bridge_protocol_and_wire_formatting():
     # World sky click blocked, UI zone click allowed
     assert format_ahk_command(ClickIntent(x=400, y=80, allow_ui_zone=False), cfg) is None
     assert format_ahk_command(ClickIntent(x=280, y=120, button="right", allow_ui_zone=True), cfg) == "CLICK|280|120|right|80"
+
+
+def test_maintenance_no_i_spam_no_repair_toast_reopen_and_multi_roi_ocr(tmp_path: Path):
+    import cv2
+    from ryl_ai_bot.perception.hud_reader import OpenVinoHudOcr
+
+    cfg = load_config("config/bot_800x600.yaml")
+    db = BotDatabase(tmp_path / "maint_toast.sqlite3")
+    try:
+        # 1. Verify multi-ROI OCR reads real 800x600 Inventory gold box in BOTH bottom (U2) and upper (U3) positions
+        ocr_cfg = cfg.models["hud_ocr_ai"]
+        ocr = OpenVinoHudOcr(
+            model_path=ocr_cfg["path"],
+            coords_roi=tuple(ocr_cfg["coords_roi"]),
+            gold_fallback_roi=tuple(ocr_cfg["gold_fallback_roi"]),
+            upscale_factor=int(ocr_cfg["upscale_factor"]),
+            min_confidence=float(ocr_cfg["min_confidence"]),
+        )
+        extra = [tuple(int(v) for v in r) for r in ocr_cfg["gold_extra_rois"]]
+        u2 = cv2.imread("dataset/raw_800x600/U2_repair_ui/U2_repair_ui_1797065316158.png")
+        u3 = cv2.imread("dataset/raw_800x600/U3_tunic_gold_coin/U3_tunic_gold_coin_1797065436128.png")
+        g_u2 = ocr.read_gold_with_fallbacks(u2, gold_box=None, extra_rois=extra)
+        g_u3 = ocr.read_gold_with_fallbacks(u3, gold_box=None, extra_rois=extra)
+        assert g_u2 is not None and g_u2.amount == 129_739_602
+        assert g_u3 is not None and g_u3.amount == 1_129_739_602
+
+        # 2. Verify 'No equipment to repair.' toast (no BTN_CONFIRM_YES after 1.4s) advances cleanly
+        hfsm = BotHFSM(cfg, db)
+        hfsm.nav.known_interface_mode = "mouse"
+        hfsm.transition(BotState.MAINTENANCE_REPAIR_ALL, 100.0)
+        acts_rep = hfsm.step(PerceptionFrame(timestamp=101.0, ui_detections=[_ui(UIClass.BTN_REPAIR_ALL, 405, 542)]))
+        assert any(isinstance(a, ClickIntent) and a.reason == "click_repair_all" for a in acts_rep)
+        # Before 1.4s, waits for Yes modal
+        hfsm.step(PerceptionFrame(timestamp=102.0, ui_detections=[_ui(UIClass.BTN_REPAIR_ALL, 405, 542)]))
+        assert hfsm.state == BotState.MAINTENANCE_REPAIR_ALL
+        # After >= 1.4s without Yes modal, treats as 'No equipment to repair.' toast -> BUY_GOLD_1B
+        hfsm.step(PerceptionFrame(timestamp=102.6, ui_detections=[_ui(UIClass.BTN_REPAIR_ALL, 405, 542)]))
+        assert hfsm.state == BotState.MAINTENANCE_BUY_GOLD_1B
+
+        # 3. Verify step_buy_gold_1b NEVER presses 'i' when gold is unread while Shop is open, and escapes safely at retry cap
+        for step_i in range(10):
+            acts = hfsm.step(
+                PerceptionFrame(
+                    timestamp=103.5 + step_i * 1.0,
+                    gold=None,
+                    ui_detections=[_ui(UIClass.BTN_REPAIR_ALL, 405, 542), _ui(UIClass.TAB_TUNIC, 360, 160)],
+                )
+            )
+            assert not any(isinstance(a, TapKeyIntent) and a.key.lower() == "i" for a in acts)
+            if hfsm.state == BotState.TELEPORT_ADDON_KEEP:
+                assert any(isinstance(a, TapKeyIntent) and a.key == "esc" for a in acts)
+                break
+        assert hfsm.state == BotState.TELEPORT_ADDON_KEEP
+
+        # 4. Verify closed shop during BUY_GOLD_1B triggers re-open Merchant Trade (never pressing 'i')
+        hfsm.transition(BotState.MAINTENANCE_BUY_GOLD_1B, 200.0)
+        for step_i in range(4):
+            acts = hfsm.step(PerceptionFrame(timestamp=201.0 + step_i * 1.0, gold=None, ui_detections=[]))
+            assert not any(isinstance(a, TapKeyIntent) and a.key.lower() == "i" for a in acts)
+        assert hfsm.state == BotState.MAINTENANCE_OPEN_MERCHANT
+    finally:
+        db.close()

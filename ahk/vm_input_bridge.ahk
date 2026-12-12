@@ -39,7 +39,7 @@ global gStdIn := FileOpen("*", "r", "UTF-8")
 global gStdOut := FileOpen("*", "w", "UTF-8")
 
 OnExit(CleanupAllInputs)
-SetTimer(AutoLootETick, 125)
+SetTimer(AutoLootETick, 65)
 WriteReply("READY|AHK_V2")
 
 while true {
@@ -125,7 +125,7 @@ AutoLootETick() {
     }
     try {
         SendEvent("{e down}")
-        Sleep 22
+        Sleep 16
         SendEvent("{e up}")
     }
 }

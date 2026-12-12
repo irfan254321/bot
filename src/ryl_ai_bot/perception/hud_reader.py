@@ -185,14 +185,53 @@ class OpenVinoHudOcr:
 
     def read_gold(self, bgr: np.ndarray, gold_box: BBox | None = None) -> GoldReading | None:
         if gold_box is not None:
-            icon_skip = 30 if gold_box.width >= 100.0 else 0
-            x1 = max(0, int(gold_box.x1) + icon_skip)
-            y1 = max(0, int(gold_box.y1))
+            # Skip left coin icon & clamp width <= 106px (106*3=318 <= 320) so letterbox never shrinks digits
+            max_crop_w = max(80, 318 // self.upscale_factor)
+            x1 = max(0, int(gold_box.x1) + (45 if gold_box.width >= 125.0 else 0))
             x2 = min(bgr.shape[1], int(gold_box.x2))
-            y2 = min(bgr.shape[0], int(gold_box.y2))
+            if (x2 - x1) > max_crop_w:
+                x1 = max(0, x2 - max_crop_w)
+            y1 = max(0, int(gold_box.y1) - 2)
+            y2 = min(bgr.shape[0], int(gold_box.y2) + 1)
         else:
             x1, y1, x2, y2 = self.gold_fallback_roi
         if x2 <= x1 or y2 <= y1:
             return None
         crop = bgr[y1:y2, x1:x2]
         return parse_gold_tokens(self._detect_digits(crop))
+
+    def read_gold_with_fallbacks(
+        self,
+        bgr: np.ndarray,
+        gold_box: BBox | None = None,
+        extra_rois: list[tuple[int, int, int, int]] | None = None,
+    ) -> GoldReading | None:
+        """Read gold via yolo_ui gold_box first, falling back to known 800x600 Inventory gold ROIs."""
+        candidates: list[GoldReading] = []
+        if gold_box is not None:
+            primary = self.read_gold(bgr, gold_box)
+            if primary is not None and primary.amount <= 4_300_000_000:
+                return primary
+            if primary is not None:
+                candidates.append(primary)
+
+        seen: set[tuple[int, int, int, int]] = set()
+        rois: list[tuple[int, int, int, int]] = [tuple(self.gold_fallback_roi)]  # type: ignore[list-item]
+        if extra_rois:
+            rois.extend(tuple(int(v) for v in r) for r in extra_rois)  # type: ignore[misc]
+
+        for roi in rois:
+            if len(roi) != 4 or roi in seen:
+                continue
+            seen.add(roi)
+            x1, y1, x2, y2 = roi
+            reading = self.read_gold(bgr, BBox(float(x1), float(y1), float(x2), float(y2)))
+            if reading is not None:
+                if reading.amount <= 4_300_000_000 and reading.confidence >= 0.72:
+                    return reading
+                candidates.append(reading)
+
+        valid = [c for c in candidates if c.amount <= 4_300_000_000]
+        if valid:
+            return max(valid, key=lambda c: c.confidence)
+        return max(candidates, key=lambda c: c.confidence) if candidates else None

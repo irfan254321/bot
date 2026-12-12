@@ -215,3 +215,77 @@ def test_ocr_3digit_4digit_gold_and_kalman_prediction():
     assert pred is not None and pred.is_predicted and pred.x > 623.0
     glitch = kf.update(CoordReading(2999, 2999, 0.60), 1.5)
     assert glitch is not None and glitch.is_predicted and glitch.x < 700.0
+
+
+def test_post_kill_respawn_settle_zero_move_self_heal_and_pov_2frame_consensus():
+    import numpy as np
+    from ryl_ai_bot.perception.pipeline import PerceptionPipeline
+    from ryl_ai_bot.perception.pov_classifier import mask_pov_hud_120x160
+
+    cfg = load_config("config/bot_800x600.yaml")
+    db = BotDatabase(":memory:")
+    try:
+        # 1. Arriving in city after /kill invalidates stale mode/heading & waits 2.0s city splash before ESC probe
+        hfsm = BotHFSM(cfg, db)
+        db.update_maintenance_checkpoint(now=200_000.0 - 4 * 3600.0, gold_balance=0)
+        hfsm.nav.known_interface_mode = "mouse"
+        hfsm.nav.heading_deg = 120.0
+        hfsm.transition(BotState.RECALL_SUICIDE_KILL, 200_100.0)
+        hfsm.step(PerceptionFrame(timestamp=200_115.0, coords=CoordReading(1081, 2634, 0.99)))
+        assert hfsm.state == BotState.TOWN_DECIDER
+        assert hfsm.nav.known_interface_mode is None
+        assert hfsm.nav.heading_deg is None
+
+        hfsm.step(PerceptionFrame(timestamp=200_115.1, coords=CoordReading(1081, 2634, 0.99)))
+        assert hfsm.state == BotState.MAINTENANCE_WALK_MERCHANT
+        # Still inside 2.0s respawn settle window -> waits without firing ESC prematurely
+        acts_wait = hfsm.step(PerceptionFrame(timestamp=200_116.2, coords=CoordReading(1081, 2634, 0.99)))
+        assert acts_wait == []
+        # After settle window (>200_117.0s) -> probes ESC
+        acts_probe = hfsm.step(PerceptionFrame(timestamp=200_117.2, coords=CoordReading(1081, 2634, 0.99)))
+        assert any(isinstance(a, TapKeyIntent) and a.key == "esc" for a in acts_probe)
+    finally:
+        db.close()
+
+    # 2. Zero-movement self-heal: if known_interface_mode='keyboard' is wrong & coords stay frozen for 3 stuck cycles -> resets mode
+    from ryl_ai_bot.models import Point2D
+
+    db2 = BotDatabase(":memory:")
+    try:
+        hfsm2 = BotHFSM(cfg, db2)
+        hfsm2.nav.known_interface_mode = "keyboard"
+        target = Point2D(991.0, 2669.0)
+        pos = Point2D(1081.0, 2634.0)
+        # Initial walk
+        hfsm2.nav.steer_toward(pos, target, "merchant", 10.0, 4.5)
+        # Stuck 1 & 2 -> D+Space, A+Space
+        a1, _ = hfsm2.nav.steer_toward(pos, target, "merchant", 13.0, 4.5)
+        a2, _ = hfsm2.nav.steer_toward(pos, target, "merchant", 16.0, 4.5)
+        assert any(isinstance(a, UnstickStrafeJumpIntent) for a in a1)
+        assert any(isinstance(a, UnstickStrafeJumpIntent) for a in a2)
+        # Stuck 3 with < 1.5 total move -> releases W and invalidates mode so ESC re-syncs
+        a3, _ = hfsm2.nav.steer_toward(pos, target, "merchant", 19.0, 4.5)
+        assert any(isinstance(a, HoldKeyIntent) and a.key == "w" and not a.hold for a in a3)
+        assert hfsm2.nav.known_interface_mode is None
+    finally:
+        db2.close()
+
+    # 3. Pipeline 2-frame POV consensus + skillbar bottom mask invariance
+    pipe = PerceptionPipeline(cfg)
+    seq = iter([(POVClass.GROUND_TOO_HIGH, 0.92), (POVClass.IDEAL_POV, 0.95), (POVClass.GROUND_TOO_HIGH, 0.90), (POVClass.GROUND_TOO_HIGH, 0.91)])
+    pipe.pov_classifier.classify = lambda _bgr: next(seq)  # type: ignore[method-assign]
+    blank = np.zeros((600, 800, 3), dtype=np.float32)
+    dummy_bgr = np.zeros((600, 800, 3), dtype=np.uint8)
+    f1 = pipe.process(dummy_bgr, 1.0, BotState.FARM_MOUSE)
+    assert f1.pov == POVClass.UNKNOWN  # single-frame glitch suppressed
+    f2 = pipe.process(dummy_bgr, 1.6, BotState.FARM_MOUSE)
+    assert f2.pov == POVClass.IDEAL_POV
+    f3 = pipe.process(dummy_bgr, 2.2, BotState.FARM_MOUSE)
+    assert f3.pov == POVClass.UNKNOWN  # 1st GROUND_TOO_HIGH waits for confirmation
+    f4 = pipe.process(dummy_bgr, 2.8, BotState.FARM_MOUSE)
+    assert f4.pov == POVClass.GROUND_TOO_HIGH  # 2 consecutive frames -> confirmed!
+
+    ones = np.ones((120, 160, 3), dtype=np.float32)
+    masked = mask_pov_hud_120x160(ones)
+    assert float(masked[110:120, :, :].sum()) == 0.0
+    assert blank.shape[0] == 600

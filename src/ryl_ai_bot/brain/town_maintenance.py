@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import logging
+
 from ryl_ai_bot.brain.navigation_wasd import NavigationController
 from ryl_ai_bot.config import BotConfig
 from ryl_ai_bot.db.database import BotDatabase
-from ryl_ai_bot.input.intents import ActionIntent, ClickIntent, MmbYawIntent, NpcClickIntent, TapKeyIntent
-from ryl_ai_bot.models import PerceptionFrame, Point2D, UIClass, WorldClass
+from ryl_ai_bot.input.intents import ActionIntent, ClickIntent, MmbPitchIntent, MmbYawIntent, NpcClickIntent, TapKeyIntent
+from ryl_ai_bot.models import PerceptionFrame, Point2D, POVClass, UIClass, WorldClass
+
+logger = logging.getLogger(__name__)
 
 
 class TownMaintenanceController:
@@ -19,12 +23,17 @@ class TownMaintenanceController:
         self.last_action_ts: float = -999.0
         self.npc_retries: int = 0
         self.repair_clicked: bool = False
+        self.repair_clicked_ts: float = -999.0
         self.repair_verified: bool = False
         self.tunic_opened: bool = False
         self.gold_before: int = 0
         self.last_known_gold: int = 0
         self.coins_bought: int = 0
         self.waiting_coin_confirm: bool = False
+        self.gold_ocr_retries: int = 0
+        self.shop_missing_streak: int = 0
+        self.shop_reopen_attempts: int = 0
+        self.need_reopen_merchant: bool = False
         self.trigger_reason: str = "timer_3h"
         self.teleport_npc_retries: int = 0
 
@@ -32,12 +41,17 @@ class TownMaintenanceController:
         self.last_action_ts = -999.0
         self.npc_retries = 0
         self.repair_clicked = False
+        self.repair_clicked_ts = -999.0
         self.repair_verified = False
         self.tunic_opened = False
         self.gold_before = 0
         self.last_known_gold = 0
         self.coins_bought = 0
         self.waiting_coin_confirm = False
+        self.gold_ocr_retries = 0
+        self.shop_missing_streak = 0
+        self.shop_reopen_attempts = 0
+        self.need_reopen_merchant = False
         self.trigger_reason = trigger_reason
 
     def reset_teleport(self) -> None:
@@ -116,12 +130,22 @@ class TownMaintenanceController:
                 False,
             )
 
+        # Keep camera level in town before looking for Merchant NPC so nameplates do not hide NPC torso
+        if not frame.has_open_ui_window() and (now - self.nav._last_pitch_fix_ts) >= 1.15:
+            pitch_step = int(self.cfg.farming.get("pov_pitch_step_dy", 42))
+            if frame.pov == POVClass.GROUND_TOO_HIGH:
+                self.nav._last_pitch_fix_ts = now
+                return ([MmbPitchIntent(dy=-pitch_step, sx=400, sy=220, steps=5, reason="town_merchant_pov_up")], False)
+            if frame.pov == POVClass.SKY_TOO_LOW:
+                self.nav._last_pitch_fix_ts = now
+                return ([MmbPitchIntent(dy=pitch_step, sx=400, sy=220, steps=5, reason="town_merchant_pov_down")], False)
+
         # Rotate camera slightly if merchant is off-screen or blocked by players
         self.last_action_ts = now
-        return ([MmbYawIntent(dx=75, sx=400, sy=300, steps=4, reason="find_merchant_yaw")], False)
+        return ([MmbYawIntent(dx=75, sx=400, sy=220, steps=4, reason="find_merchant_yaw")], False)
 
     def step_repair_all(self, frame: PerceptionFrame) -> tuple[list[ActionIntent], bool]:
-        """Click Repair All -> confirm Yes/OK."""
+        """Click Repair All -> confirm Yes/OK or accept 'No equipment to repair.' toast after settle wait."""
         now = frame.timestamp
         if (now - self.last_action_ts) < 0.75:
             return ([], False)
@@ -143,15 +167,17 @@ class TownMaintenanceController:
                 True,
             )
 
-        if self.repair_clicked and yes_btn is None:
-            # Repair completed cleanly without extra popup
+        confirm_wait = float(self.cfg.maintenance.get("repair_confirm_wait_sec", 1.4))
+        if self.repair_clicked and yes_btn is None and (now - self.repair_clicked_ts) >= confirm_wait:
+            # Either 'No equipment to repair.' toast appeared or repair completed cleanly without Yes modal
             self.repair_verified = True
             return ([], True)
 
         repair_btn = frame.best_ui(UIClass.BTN_REPAIR_ALL)
-        if repair_btn is not None:
+        if not self.repair_clicked and repair_btn is not None:
             self.last_action_ts = now
             self.repair_clicked = True
+            self.repair_clicked_ts = now
             return (
                 [
                     ClickIntent(
@@ -166,81 +192,113 @@ class TownMaintenanceController:
             )
         return ([], False)
 
+    def _finish_maintenance_and_close_shop(self, frame: PerceptionFrame, session_id: str, reason: str) -> tuple[list[ActionIntent], bool]:
+        now = frame.timestamp
+        gold_after = frame.gold.amount if frame.gold is not None else self.last_known_gold
+        self.db.record_maintenance(
+            session_id=session_id,
+            timestamp=now,
+            trigger_reason=self.trigger_reason,
+            repair_success=self.repair_verified or self.repair_clicked,
+            gold_before=self.gold_before,
+            gold_after=gold_after,
+            coins_1b_bought=self.coins_bought,
+        )
+        self.db.update_maintenance_checkpoint(
+            now=now,
+            gold_balance=gold_after,
+            coins_bought=self.coins_bought,
+        )
+        self.last_action_ts = now
+        self.nav.notify_ui_closed_with_esc(now)
+        return ([TapKeyIntent(key="esc", hold_ms=55, reason=reason)], True)
+
     def step_buy_gold_1b(self, frame: PerceptionFrame, session_id: str) -> tuple[list[ActionIntent], bool]:
-        """Read Inventory Gold -> if >= 1,150,000,000 open Tunic tab & right-click Gold Coin (1 Billion)."""
+        """Read Inventory Gold (never press 'i' inside Trade) -> open Tunic & right-click Gold Coin 1B."""
         now = frame.timestamp
         if (now - self.last_action_ts) < 0.85:
             return ([], False)
 
-        # Ensure Inventory Gold box is visible; press 'i' if missing
-        if frame.gold is None and frame.best_ui(UIClass.BOX_GOLD_AMOUNT) is None:
+        shop_open = (
+            frame.best_ui(UIClass.BTN_REPAIR_ALL) is not None
+            or frame.best_ui(UIClass.TAB_TUNIC) is not None
+            or any(c.bbox.cx < 470.0 for c in frame.find_ui(UIClass.ITEM_GOLD_COIN_1B))
+        )
+
+        if frame.gold is None:
             self.last_action_ts = now
-            return ([TapKeyIntent(key=str(self.cfg.maintenance.get("check_durability_key", "i")), hold_ms=55, reason="open_inventory_for_gold")], False)
+            if not shop_open:
+                self.shop_missing_streak += 1
+                if self.shop_missing_streak >= 3:
+                    if self.shop_reopen_attempts < 2:
+                        self.shop_reopen_attempts += 1
+                        self.shop_missing_streak = 0
+                        self.repair_clicked = False
+                        self.tunic_opened = False
+                        self.need_reopen_merchant = True
+                        logger.warning("Shop closed unexpectedly during gold check; re-opening Merchant Trade (attempt %d).", self.shop_reopen_attempts)
+                        return ([], False)
+                    logger.warning("Shop stayed closed after reopen retries; proceeding to teleporter cleanly.")
+                    return self._finish_maintenance_and_close_shop(frame, session_id, "close_shop_missing_fallback")
+                return ([], False)
 
-        if frame.gold is not None:
-            if self.gold_before == 0:
-                self.gold_before = frame.gold.amount
-            if self.waiting_coin_confirm and frame.gold.amount < self.last_known_gold:
-                self.coins_bought += 1
-                self.waiting_coin_confirm = False
-            self.last_known_gold = frame.gold.amount
+            self.shop_missing_streak = 0
+            self.gold_ocr_retries += 1
+            max_ocr_retries = int(self.cfg.maintenance.get("max_gold_ocr_retries", 8))
+            if self.gold_ocr_retries >= max_ocr_retries:
+                logger.warning("Gold OCR failed %d times while Shop open; closing Shop safely to avoid town loop.", self.gold_ocr_retries)
+                return self._finish_maintenance_and_close_shop(frame, session_id, "close_shop_ocr_fallback")
+            return ([], False)
 
-            if frame.gold.amount < self.cfg.gold_buy_threshold:
-                self.db.record_maintenance(
-                    session_id=session_id,
-                    timestamp=now,
-                    trigger_reason=self.trigger_reason,
-                    repair_success=self.repair_verified or self.repair_clicked,
-                    gold_before=self.gold_before,
-                    gold_after=frame.gold.amount,
-                    coins_1b_bought=self.coins_bought,
-                )
-                self.db.update_maintenance_checkpoint(
-                    now=now,
-                    gold_balance=frame.gold.amount,
-                    coins_bought=self.coins_bought,
-                )
-                self.last_action_ts = now
-                self.nav.notify_ui_closed_with_esc(now)
-                return ([TapKeyIntent(key="esc", hold_ms=55, reason="close_shop_after_maintenance")], True)
+        self.gold_ocr_retries = 0
+        self.shop_missing_streak = 0
+        if self.gold_before == 0:
+            self.gold_before = frame.gold.amount
+        if self.waiting_coin_confirm and frame.gold.amount < self.last_known_gold:
+            self.coins_bought += 1
+            self.waiting_coin_confirm = False
+        self.last_known_gold = frame.gold.amount
 
-            # Gold >= 1,150,000,000 -> Ensure Tunic tab is open and right-click Gold Coin (1B) inside Shop (cx < 470)
-            shop_coins = [c for c in frame.find_ui(UIClass.ITEM_GOLD_COIN_1B) if c.bbox.cx < 470.0]
-            coin = max(shop_coins, key=lambda c: c.confidence) if shop_coins else None
-            if coin is not None:
-                self.last_action_ts = now
-                self.waiting_coin_confirm = True
-                hold_ms = int(self.cfg.ahk.get("right_click_hold_ms", 85))
-                return (
-                    [
-                        ClickIntent(
-                            x=int(coin.bbox.cx),
-                            y=int(coin.bbox.cy),
-                            button="right",
-                            hold_ms=hold_ms,
-                            allow_ui_zone=True,
-                            reason="right_click_buy_gold_coin_1b",
-                        )
-                    ],
-                    False,
-                )
+        if frame.gold.amount < self.cfg.gold_buy_threshold:
+            return self._finish_maintenance_and_close_shop(frame, session_id, "close_shop_after_maintenance")
 
-            tunic_tab = frame.best_ui(UIClass.TAB_TUNIC)
-            if tunic_tab is not None:
-                self.last_action_ts = now
-                self.tunic_opened = True
-                return (
-                    [
-                        ClickIntent(
-                            x=int(tunic_tab.bbox.cx),
-                            y=int(tunic_tab.bbox.cy),
-                            button="left",
-                            allow_ui_zone=True,
-                            reason="click_tunic_tab",
-                        )
-                    ],
-                    False,
-                )
+        # Gold >= 1,150,000,000 -> Ensure Tunic tab is open and right-click Gold Coin (1B) inside Shop (cx < 470)
+        shop_coins = [c for c in frame.find_ui(UIClass.ITEM_GOLD_COIN_1B) if c.bbox.cx < 470.0]
+        coin = max(shop_coins, key=lambda c: c.confidence) if shop_coins else None
+        if coin is not None:
+            self.last_action_ts = now
+            self.waiting_coin_confirm = True
+            hold_ms = int(self.cfg.ahk.get("right_click_hold_ms", 85))
+            return (
+                [
+                    ClickIntent(
+                        x=int(coin.bbox.cx),
+                        y=int(coin.bbox.cy),
+                        button="right",
+                        hold_ms=hold_ms,
+                        allow_ui_zone=True,
+                        reason="right_click_buy_gold_coin_1b",
+                    )
+                ],
+                False,
+            )
+
+        tunic_tab = frame.best_ui(UIClass.TAB_TUNIC)
+        if tunic_tab is not None:
+            self.last_action_ts = now
+            self.tunic_opened = True
+            return (
+                [
+                    ClickIntent(
+                        x=int(tunic_tab.bbox.cx),
+                        y=int(tunic_tab.bbox.cy),
+                        button="left",
+                        allow_ui_zone=True,
+                        reason="click_tunic_tab",
+                    )
+                ],
+                False,
+            )
 
         return ([], False)
 
@@ -326,5 +384,14 @@ class TownMaintenanceController:
                 False,
             )
 
+        if not frame.has_open_ui_window() and (now - self.nav._last_pitch_fix_ts) >= 1.15:
+            pitch_step = int(self.cfg.farming.get("pov_pitch_step_dy", 42))
+            if frame.pov == POVClass.GROUND_TOO_HIGH:
+                self.nav._last_pitch_fix_ts = now
+                return (stop_intents + [MmbPitchIntent(dy=-pitch_step, sx=400, sy=220, steps=5, reason="town_teleporter_pov_up")], False)
+            if frame.pov == POVClass.SKY_TOO_LOW:
+                self.nav._last_pitch_fix_ts = now
+                return (stop_intents + [MmbPitchIntent(dy=pitch_step, sx=400, sy=220, steps=5, reason="town_teleporter_pov_down")], False)
+
         self.last_action_ts = now
-        return (stop_intents + [MmbYawIntent(dx=75, sx=400, sy=300, steps=4, reason="find_teleporter_yaw")], False)
+        return (stop_intents + [MmbYawIntent(dx=75, sx=400, sy=220, steps=4, reason="find_teleporter_yaw")], False)

@@ -42,8 +42,10 @@ class NavigationController:
         self.known_interface_mode: str | None = None
         self.awaiting_mode_banner_until: float = 0.0
         self.ui_close_grace_until: float = 0.0
+        self.respawn_settle_until: float = 0.0
         self._unsolicited_banner_mode: str | None = None
         self._unsolicited_banner_streak: int = 0
+        self._zero_move_origin: Point2D | None = None
         self.travel_wp_index: int = 0
 
     @property
@@ -55,10 +57,22 @@ class NavigationController:
         self.ui_close_grace_until = max(self.ui_close_grace_until, now + 0.55)
         self._last_mode_toggle_ts = now
 
+    def invalidate_after_respawn(self, now: float, settle_sec: float = 2.0) -> None:
+        """Clear cached mode & heading after /kill, death respawn, or teleport where client resets mode/POV."""
+        self.known_interface_mode = None
+        self.heading_deg = None
+        self.awaiting_mode_banner_until = 0.0
+        self._unsolicited_banner_mode = None
+        self._unsolicited_banner_streak = 0
+        self.respawn_settle_until = max(self.respawn_settle_until, now + settle_sec)
+        self.reset_motion(now)
+
     def reset_motion(self, now: float) -> None:
         self._heading_anchor_pos = None
         self._stuck_anchor_pos = None
         self._stuck_anchor_ts = now
+        self._unstick_count = 0
+        self._zero_move_origin = None
         self._holding_w = False
 
     @staticmethod
@@ -135,7 +149,7 @@ class NavigationController:
         frame: PerceptionFrame | None = None,
     ) -> list[ActionIntent]:
         """Verify or toggle ESC to reach target_mode, closing blocking UI modals first."""
-        if now < self.ui_close_grace_until:
+        if now < self.ui_close_grace_until or now < self.respawn_settle_until:
             return []
 
         if target_mode == "keyboard" and frame is not None and frame.has_open_ui_window():
@@ -176,7 +190,7 @@ class NavigationController:
         frame: PerceptionFrame | None = None,
     ) -> bool:
         """True only when mode matches target_mode (never execute actions while awaiting ESC banner)."""
-        if now < self.ui_close_grace_until:
+        if now < self.ui_close_grace_until or now < self.respawn_settle_until:
             return False
         if target_mode == "keyboard" and frame is not None and frame.has_open_ui_window():
             return False
@@ -227,8 +241,8 @@ class NavigationController:
         intents: list[ActionIntent] = []
 
         # Keep camera level at IDEAL_POV while walking in Keyboard Mode via pure relative vertical mouselook
-        if frame is not None and (now - self._last_pitch_fix_ts) >= 0.95:
-            pitch_step = int(self.cfg.farming.get("pov_pitch_step_dy", 55))
+        if frame is not None and (now - self._last_pitch_fix_ts) >= 1.15:
+            pitch_step = int(self.cfg.farming.get("pov_pitch_step_dy", 42))
             if frame.pov == POVClass.GROUND_TOO_HIGH:
                 self._last_pitch_fix_ts = now
                 intents.append(
@@ -240,19 +254,27 @@ class NavigationController:
                     MouseLookIntent(dx=0, dy=pitch_step, steps=4, reason="walk_fix_pov_down_from_sky")
                 )
 
-        # Stuck detection against small trees/rocks -> D+Space or A+Space (keeps W held afterward)
+        # Stuck detection against small trees/rocks -> D+Space / A+Space; >=3 zero-move cycles triggers mode re-probe
         stuck_timeout = float(self.cfg.navigation.get("stuck_timeout_sec", 2.8))
         min_move = float(self.cfg.navigation.get("stuck_min_move_units", 2.5))
         if self._stuck_anchor_pos is None:
             self._stuck_anchor_pos = coords
             self._stuck_anchor_ts = now
+            self._zero_move_origin = coords
         elif self._stuck_anchor_pos.distance_to(coords) >= min_move:
             self._stuck_anchor_pos = coords
             self._stuck_anchor_ts = now
             self._unstick_count = 0
+            self._zero_move_origin = coords
         elif self._holding_w and (now - self._stuck_anchor_ts) >= stuck_timeout:
             self._stuck_anchor_ts = now
             self._unstick_count += 1
+            if self._unstick_count >= 3 and (
+                self._zero_move_origin is None or self._zero_move_origin.distance_to(coords) < 1.5
+            ):
+                stop = self.release_walk("zero_move_mode_desync_reprobe")
+                self.invalidate_after_respawn(now, settle_sec=0.35)
+                return (stop, False)
             strafe = "d" if (self._unstick_count % 2 == 1) else "a"
             self._heading_anchor_pos = None
             self._last_w_refresh_ts = now

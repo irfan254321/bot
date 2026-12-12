@@ -297,3 +297,39 @@ def test_gold_first_priority_idle_return_to_596_1845_and_setweather_50():
         assert hfsm.state == BotState.LEASH_RETURN_WASD
     finally:
         db.close()
+
+
+def test_scattered_low_conf_gold_bags_walkthrough_and_post_town_proactive_weather():
+    cfg = load_config("config/bot_800x600.yaml")
+    db = BotDatabase(":memory:")
+    try:
+        hfsm = BotHFSM(cfg, db)
+        hfsm.nav.known_interface_mode = "mouse"
+        hfsm.transition(BotState.TELEPORT_ADDON_KEEP, 10.0)
+        # Landing at Addon Keep Gate arms proactive /setweather 50 upon entering spot
+        hfsm.step(PerceptionFrame(timestamp=11.0, coords=CoordReading(1408, 1778, 0.99)))
+        assert hfsm.state == BotState.TRAVEL_WASD_TO_SPOT
+        assert hfsm._weather_pending_after_travel is True
+
+        hfsm.transition(BotState.FARM_MOUSE, 20.0)
+        acts_w = hfsm.step(PerceptionFrame(timestamp=20.2, coords=CoordReading(596, 1845, 0.99), mean_luma=34.0))
+        assert any(isinstance(a, ChatCommandIntent) and a.command == "/setweather 50" for a in acts_w)
+        assert hfsm._weather_pending_after_travel is False
+
+        # Scattered low-confidence (0.33) gold bag 40px from feet (400, 328) triggers walk-through (+10px overshoot)
+        low_conf_bag = Detection(
+            label=WorldClass.GOLD_BAG.value,
+            confidence=0.33,
+            bbox=BBox(434, 322, 446, 334),
+        )
+        acts_walk = hfsm.step(
+            PerceptionFrame(
+                timestamp=21.2,
+                coords=CoordReading(596, 1845, 0.99),
+                pov=POVClass.IDEAL_POV,
+                world_detections=[low_conf_bag],
+            )
+        )
+        assert any(isinstance(a, ClickIntent) and a.reason == "walk_to_gold_bag" and a.x > 440 for a in acts_walk)
+    finally:
+        db.close()

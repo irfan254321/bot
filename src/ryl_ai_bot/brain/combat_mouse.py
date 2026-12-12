@@ -101,11 +101,13 @@ class MouseFarmController:
         ]
 
         bags: list[tuple[float, Detection]] = []
-        min_walk_conf = float(self.cfg.farming.get("gold_bag_walk_conf", 0.45))
+        min_walk_conf = float(self.cfg.farming.get("gold_bag_walk_conf", 0.30))
         for bag in frame.find_world(WorldClass.GOLD_BAG):
             if bag.confidence < min_walk_conf:
                 continue
-            if bag.bbox.cy < 185.0:
+            if bag.bbox.cy < 165.0:
+                continue
+            if not (6.0 <= bag.bbox.width <= 44.0 and 6.0 <= bag.bbox.height <= 44.0):
                 continue
             dist_feet = math.hypot(bag.bbox.cx - feet.x, bag.bbox.cy - feet.y)
             if dist_feet > scan_r:
@@ -120,14 +122,23 @@ class MouseFarmController:
         return bags
 
     def _safe_walk_click_xy(self, target_x: float, target_y: float) -> tuple[int, int] | None:
-        """Return a clickable screen point toward (target_x, target_y) to step onto a gold bag."""
+        """Return a walk-through screen point (+10px overshoot) so character steps cleanly over gold bags."""
+        feet = self._player_feet()
+        dx = target_x - feet.x
+        dy = target_y - feet.y
+        dist = math.hypot(dx, dy)
+        if dist >= 1.0:
+            over_x = int(round(target_x + (dx / dist) * 10.0))
+            over_y = int(round(target_y + (dy / dist) * 10.0))
+            if self.cfg.is_point_clickable(over_x, over_y):
+                return (over_x, over_y)
+
         ix, iy = int(round(target_x)), int(round(target_y))
         if self.cfg.is_point_clickable(ix, iy):
             return (ix, iy)
-        feet = self._player_feet()
-        for frac in (0.82, 0.68, 0.52):
-            cx = int(round(feet.x + (target_x - feet.x) * frac))
-            cy = int(round(feet.y + (target_y - feet.y) * frac))
+        for frac in (0.85, 0.70, 0.55):
+            cx = int(round(feet.x + dx * frac))
+            cy = int(round(feet.y + dy * frac))
             if self.cfg.is_point_clickable(cx, cy):
                 return (cx, cy)
         return None
@@ -278,8 +289,8 @@ class MouseFarmController:
             min_loot_dur = float(f_cfg.get("loot_min_duration_sec", 1.4))
             max_loot_dur = float(f_cfg.get("loot_press_e_duration_sec", 8.5))
             e_interval = float(f_cfg.get("loot_e_interval_sec", 0.20))
-            pickup_r = float(f_cfg.get("loot_e_pickup_radius_px", 56.0))
-            walk_cd = float(f_cfg.get("loot_walk_click_cooldown_sec", 0.90))
+            pickup_r = float(f_cfg.get("loot_e_pickup_radius_px", 18.0))
+            walk_cd = float(f_cfg.get("loot_walk_click_cooldown_sec", 0.48))
             loot_elapsed = now - self.loot_started_ts
 
             loot_bags = self._find_lootable_bags(frame)
@@ -307,14 +318,14 @@ class MouseFarmController:
 
             if bag_count > 0:
                 nearest_dist, nearest_bag = loot_bags[0]
-                need_walk_step = nearest_dist > pickup_r or self.loot_e_since_walk >= 4
+                need_walk_step = nearest_dist > pickup_r or self.loot_e_since_walk >= 3
                 if need_walk_step and (now - self.last_loot_walk_click_ts) >= walk_cd:
                     walk_xy = self._safe_walk_click_xy(nearest_bag.bbox.cx, nearest_bag.bbox.cy)
                     if walk_xy is not None:
                         self.last_loot_walk_click_ts = now
                         self.loot_e_since_walk = 0
                         hold_ms = int(self.cfg.ahk.get("mob_click_hold_ms", 70))
-                        return [
+                        acts: list[ActionIntent] = [
                             ClickIntent(
                                 x=walk_xy[0],
                                 y=walk_xy[1],
@@ -323,6 +334,11 @@ class MouseFarmController:
                                 reason="walk_to_gold_bag",
                             )
                         ]
+                        if nearest_dist <= pickup_r + 38.0 and (now - self.last_loot_e_ts) >= e_interval:
+                            self.last_loot_e_ts = now
+                            self.total_loot_presses += 1
+                            acts.append(TapKeyIntent(key="e", hold_ms=55, reason="loot_gold_bag_e"))
+                        return acts
 
             # Press E when bags are within sweep reach (or during blind post-kill sweep when bag_count == 0)
             if (bag_count == 0 or loot_bags[0][0] <= pickup_r + 38.0) and (now - self.last_loot_e_ts) >= e_interval:
@@ -339,7 +355,7 @@ class MouseFarmController:
                 self.idle_sweeps = 0
                 self._enter_loot_phase(now, bag_count=len(pending_bags), coords=cur_coords)
                 nearest_dist, nearest_bag = pending_bags[0]
-                pickup_r = float(f_cfg.get("loot_e_pickup_radius_px", 56.0))
+                pickup_r = float(f_cfg.get("loot_e_pickup_radius_px", 18.0))
                 if nearest_dist > pickup_r:
                     walk_xy = self._safe_walk_click_xy(nearest_bag.bbox.cx, nearest_bag.bbox.cy)
                     if walk_xy is not None:
@@ -359,14 +375,14 @@ class MouseFarmController:
                 return [TapKeyIntent(key="e", hold_ms=55, reason="loot_gold_bag_e")]
 
         # PRIORITY #2 -> Keep POV pitch in IDEAL_POV before engaging next target
-        pitch_step = int(f_cfg.get("pov_pitch_step_dy", 55))
-        if (now - self.last_pitch_fix_ts) >= 1.1:
+        pitch_step = int(f_cfg.get("pov_pitch_step_dy", 42))
+        if (now - self.last_pitch_fix_ts) >= 1.15:
             if frame.pov == POVClass.SKY_TOO_LOW:
                 self.last_pitch_fix_ts = now
-                return [MmbPitchIntent(dy=pitch_step, sx=400, sy=300, steps=5, reason="fix_pov_down_from_sky")]
+                return [MmbPitchIntent(dy=pitch_step, sx=400, sy=220, steps=5, reason="fix_pov_down_from_sky")]
             if frame.pov == POVClass.GROUND_TOO_HIGH:
                 self.last_pitch_fix_ts = now
-                return [MmbPitchIntent(dy=-pitch_step, sx=400, sy=300, steps=5, reason="fix_pov_up_from_ground")]
+                return [MmbPitchIntent(dy=-pitch_step, sx=400, sy=220, steps=5, reason="fix_pov_up_from_ground")]
 
         # PRIORITY #3 -> Scan valid Anti-KS mobs (wounded solo mobs prioritized automatically)
         mobs = filter_valid_mobs(frame, self.cfg, self.owned_mob_ids)
@@ -412,5 +428,5 @@ class MouseFarmController:
             self.last_yaw_sweep_ts = now
             self.idle_sweeps += 1
             dx = int(f_cfg.get("yaw_sweep_dx", 135))
-            return [MmbYawIntent(dx=dx, sx=400, sy=300, steps=6, reason=f"scan_yaw_sweep#{self.idle_sweeps}")]
+            return [MmbYawIntent(dx=dx, sx=400, sy=220, steps=6, reason=f"scan_yaw_sweep#{self.idle_sweeps}")]
         return []

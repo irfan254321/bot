@@ -128,7 +128,7 @@ class BotRuntimeEngine:
     def step_once(self, bgr: np.ndarray, now: float) -> list:
         want_zoom = (
             self.hfsm.state == BotState.FARM_MOUSE
-            and self.hfsm.farm.phase == FarmPhase.LOOT_E
+            and self.hfsm.farm.phase in (FarmPhase.SCAN, FarmPhase.LOOT_E)
         )
         skip_mid_combat_ui = (
             self.hfsm.state == BotState.FARM_MOUSE
@@ -158,6 +158,8 @@ class BotRuntimeEngine:
         intents = self.hfsm.step(frame)
         if self.hfsm.state != prev_state:
             logger.info("State: %s -> %s", prev_state.value, self.hfsm.state.value)
+            if self.hfsm.state in (BotState.TOWN_DECIDER, BotState.TRAVEL_WASD_TO_SPOT):
+                self.perception.hud_ocr.kalman.arm_teleport_jump()
         for intent in intents:
             executed = self.driver.execute(intent)
             logger.info("Intent (%s): %s [%s]", "OK" if executed else "BLOCKED", type(intent).__name__, intent.reason)

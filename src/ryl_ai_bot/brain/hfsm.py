@@ -33,6 +33,7 @@ class BotHFSM:
         self._dead_enter_coords: Point2D | None = None
         self._dead_last_corpse_ts: float = 0.0
         self._dead_clicks_sent: int = 0
+        self._weather_pending_after_travel: bool = False
         self.leash_recoveries: int = 0
         self.paused: bool = False
 
@@ -134,6 +135,7 @@ class BotHFSM:
 
         if self.state == BotState.DEAD_RESPAWN:
             if self.nav.is_in_city(coords):
+                self.nav.invalidate_after_respawn(now, settle_sec=2.0)
                 pk_win_sec = float(self.cfg.pk_guard.get("pk_window_minutes", 30.0)) * 60.0
                 max_pk = int(self.cfg.pk_guard.get("max_pk_deaths", 3))
                 recent_pk = self.db.count_recent_pk_deaths(now, pk_win_sec) + 1
@@ -225,6 +227,10 @@ class BotHFSM:
             if mode_intents or not self.nav.is_mode_ready("mouse", now, frame):
                 return mode_intents
             intents, done = self.maint.step_buy_gold_1b(frame, self.session_id)
+            if self.maint.need_reopen_merchant:
+                self.maint.need_reopen_merchant = False
+                self.transition(BotState.MAINTENANCE_OPEN_MERCHANT, now, "reopen_merchant_after_shop_closed")
+                return intents
             if done:
                 self.transition(BotState.TELEPORT_ADDON_KEEP, now, "maintenance_finished")
             return intents
@@ -232,6 +238,8 @@ class BotHFSM:
         if self.state == BotState.TELEPORT_ADDON_KEEP:
             intents, landed = self.maint.step_teleport_addon_keep(frame)
             if landed:
+                self.nav.heading_deg = None
+                self._weather_pending_after_travel = True
                 self.transition(BotState.TRAVEL_WASD_TO_SPOT, now, "landed_addon_keep_gate")
             return intents
 
@@ -303,17 +311,19 @@ class BotHFSM:
             if mode_intents or not self.nav.is_mode_ready("mouse", now, frame):
                 return self._set_auto_loot_e(False, "stop_e_for_mode_sync") + mode_intents
 
-            # Lock dark night weather (/setweather 50) automatically whenever daylight brightness appears
+            # Lock dark night weather (/setweather 50) automatically after town travel or whenever luma >= 40.0
             weather_cmd = str(self.cfg.farming.get("weather_command", "/setweather 50")).strip()
-            day_luma_thr = float(self.cfg.farming.get("weather_day_luma_threshold", 48.0))
+            day_luma_thr = float(self.cfg.farming.get("weather_day_luma_threshold", 40.0))
             weather_cd = float(self.cfg.farming.get("weather_refresh_cooldown_sec", 45.0))
+            need_weather = self._weather_pending_after_travel or frame.mean_luma >= day_luma_thr
             if (
                 weather_cmd
                 and self.farm.phase == FarmPhase.SCAN
+                and need_weather
                 and (now - self.last_weather_cmd_ts) >= weather_cd
-                and frame.mean_luma >= day_luma_thr
             ):
                 self.last_weather_cmd_ts = now
+                self._weather_pending_after_travel = False
                 return self._set_auto_loot_e(False, "stop_e_before_setweather") + [
                     ChatCommandIntent(command=weather_cmd, reason="set_night_weather_50")
                 ]
@@ -327,6 +337,7 @@ class BotHFSM:
 
         if self.state == BotState.RECALL_SUICIDE_KILL:
             if self.nav.is_in_city(coords):
+                self.nav.invalidate_after_respawn(now, settle_sec=2.0)
                 self.db.record_death(
                     session_id=self.session_id,
                     cause="SUICIDE_KILL",

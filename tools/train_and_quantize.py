@@ -133,34 +133,61 @@ def train_pov_cnn(data_root: str, epochs: int, out_dir: Path) -> None:
             if im is not None:
                 samples.append((prep_rgb(im), cls_idx))
 
-    # Add daytime outdoor frames (W1_mobs + travel video) and synthesize matching daytime ground/sky views
-    daytime_ideals: list[np.ndarray] = []
-    for p in sorted((root / "W1_mobs").glob("*.png")):
-        im = cv2.imread(str(p))
-        if im is not None:
-            daytime_ideals.append(im)
+    # Add open-horizon daytime outdoor frames (W1_mobs + W3_anti_ks_players + grass video frames)
+    daytime_open_ideals: list[np.ndarray] = []
+    for sub in ("W1_mobs", "W3_anti_ks_players"):
+        for p in sorted((root / sub).glob("*.png")):
+            im = cv2.imread(str(p))
+            if im is not None:
+                daytime_open_ideals.append(cv2.resize(im, (800, 600), interpolation=cv2.INTER_AREA))
+
+    # Town & obstacle horizontal views (W4 + U1 without modal popups) + top-down town floor crops
+    town_ideals: list[np.ndarray] = []
+    for sub in ("W4_npc_and_obstacles", "U1_npc_dialogs"):
+        for p in sorted((root / sub).glob("*.png")):
+            im = cv2.imread(str(p))
+            if im is not None:
+                town_ideals.append(cv2.resize(im, (800, 600), interpolation=cv2.INTER_AREA))
+
     vid_path = root / "UW_Video" / "UW_walk_to_farm_gold.mp4"
     if vid_path.exists():
         cap = cv2.VideoCapture(str(vid_path))
         fps = max(1.0, cap.get(cv2.CAP_PROP_FPS))
-        for sec in (4, 8, 45, 55, 70, 85, 95, 108, 118):
+        for sec in (4, 8, 55, 70, 85, 95, 108, 118):
             cap.set(cv2.CAP_PROP_POS_FRAMES, int(sec * fps))
             ok, frame = cap.read()
             if ok and frame is not None:
-                daytime_ideals.append(cv2.resize(frame, (800, 600), interpolation=cv2.INTER_AREA))
+                daytime_open_ideals.append(cv2.resize(frame, (800, 600), interpolation=cv2.INTER_AREA))
+        for sec in (26, 28, 29, 30, 31, 33, 34, 35, 40, 44):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(sec * fps))
+            ok, frame = cap.read()
+            if ok and frame is not None:
+                town_ideals.append(cv2.resize(frame, (800, 600), interpolation=cv2.INTER_AREA))
         cap.release()
 
-    for im in daytime_ideals:
-        im800 = cv2.resize(im, (800, 600), interpolation=cv2.INTER_AREA)
-        samples.append((prep_rgb(im800), 1))  # IDEAL_POV (daytime)
-        # Daytime GROUND_TOO_HIGH: lower grass field stretched to full 3D viewport
-        grass_only = cv2.resize(im800[250:436, 0:800], (800, 600), interpolation=cv2.INTER_LINEAR)
+    for im800 in daytime_open_ideals:
+        samples.append((prep_rgb(im800), 1))  # IDEAL_POV (open grass/mountains)
+        # Daytime GROUND_TOO_HIGH: lower grass field stretched across 3D viewport
+        grass_only = cv2.resize(im800[260:436, 0:800], (800, 600), interpolation=cv2.INTER_LINEAR)
         samples.append((prep_rgb(grass_only), 2))
-        # Daytime SKY_TOO_LOW: upper sky pushed deep down to y=460 with thin ground strip at bottom
-        sky_top = cv2.resize(im800[0:155, 235:800], (800, 470), interpolation=cv2.INTER_LINEAR)
-        gnd_strip = cv2.resize(im800[230:310, 0:800], (800, 130), interpolation=cv2.INTER_LINEAR)
+        # Open-horizon SKY_TOO_LOW only (NEVER use town buildings or tall uphill trees as sky!)
+        sky_top = cv2.resize(im800[0:120, 240:800], (800, 455), interpolation=cv2.INTER_LINEAR)
+        gnd_strip = cv2.resize(im800[245:320, 0:800], (800, 145), interpolation=cv2.INTER_LINEAR)
         sky_heavy = np.vstack([sky_top, gnd_strip])
         samples.append((prep_rgb(sky_heavy), 0))
+
+    for im800 in town_ideals:
+        samples.append((prep_rgb(im800), 1))  # IDEAL_POV (town buildings & uphill trees)
+        # Synthesize top-down town cobblestone/road GROUND_TOO_HIGH from lower town floor band
+        cobble = cv2.resize(im800[290:435, 110:690], (800, 600), interpolation=cv2.INTER_LINEAR)
+        samples.append((prep_rgb(cobble), 2))
+
+    # Bright/day-shifted copies of true W6_sky_too_low so bright daytime sky is balanced
+    for p in sorted((root / "W6_sky_too_low").glob("*.png")):
+        im = cv2.imread(str(p))
+        if im is not None:
+            bright = np.clip(im.astype(np.float32) * 1.85 + 24.0, 0, 255).astype(np.uint8)
+            samples.append((prep_rgb(bright), 0))
 
     if len(samples) < 9:
         raise RuntimeError(f"Not enough POV samples found under {root}")

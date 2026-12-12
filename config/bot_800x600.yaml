@@ -30,7 +30,7 @@ models:
     npc_conf: 0.45
     iou_threshold: 0.45
     threads: 1
-    zoom_crop_size: [300, 400]  # [H, W] center crop zoom for small gold_bag
+    zoom_crop_size: [360, 520]  # [H, W] center crop zoom for scattered small gold_bag
   yolo_ui:
     path: "models/onnx/yolo_ui.onnx"
     imgsz: [480, 640]   # [H, W] 4:3 aligned
@@ -45,7 +45,10 @@ models:
   hud_ocr_ai:
     path: "models/onnx/hud_ocr.onnx"
     coords_roi: [4, 122, 100, 140]      # [x1, y1, x2, y2] exact coords box on native 800x600
-    gold_fallback_roi: [525, 535, 680, 560]
+    gold_fallback_roi: [499, 578, 659, 600]
+    gold_extra_rois:
+      - [499, 578, 659, 600]
+      - [499, 532, 659, 549]
     upscale_factor: 3
     min_confidence: 0.55
     threads: 1
@@ -64,6 +67,8 @@ maintenance:
   suicide_wait_sec: 16.0
   suicide_retry_sec: 22.0
   check_durability_key: "i"
+  repair_confirm_wait_sec: 1.4
+  max_gold_ocr_retries: 8
   npc_click_timeout_sec: 1.3
   max_npc_click_retries: 6
   gold_coin_buy_action: "right"   # right-click yellow Gold Coin (1 Billion) in Tunic tab
@@ -126,20 +131,22 @@ farming:
   combat_unengaged_timeout_sec: 9.0
   combat_max_lock_sec: 38.0
   combat_post_kill_wait_sec: 2.6
-  gold_bag_walk_conf: 0.45
+  gold_bag_walk_conf: 0.30
   loot_min_duration_sec: 1.4
   loot_press_e_duration_sec: 8.5
   loot_e_interval_sec: 0.20
-  loot_e_pickup_radius_px: 56.0
+  loot_e_pickup_radius_px: 18.0
   loot_scan_radius_px: 295.0
-  loot_walk_click_cooldown_sec: 0.90
-  pov_check_interval_sec: 0.9
-  pov_pitch_step_dy: 55
+  loot_walk_click_cooldown_sec: 0.48
+  pov_check_interval_sec: 0.45
+  pov_confirm_frames: 2
+  pov_pitch_min_confidence: 0.78
+  pov_pitch_step_dy: 42
   yaw_sweep_dx: 135
   yaw_sweep_interval_sec: 1.25
   max_idle_sweeps_before_recenter: 3
   weather_command: "/setweather 50"
-  weather_day_luma_threshold: 48.0
+  weather_day_luma_threshold: 40.0
   weather_refresh_cooldown_sec: 45.0
 
 ahk:
