@@ -1,0 +1,32 @@
+{
+  "tag": "stuck",
+  "timestamp": 303295.015,
+  "source_name": "mss",
+  "resolution": [
+    1024,
+    768
+  ],
+  "fsm_state": "RECOVER_STUCK",
+  "hp_ratio": 1.0,
+  "mp_ratio": 1.0,
+  "coords_raw": null,
+  "coords_smoothed": [
+    620.0,
+    1817.0
+  ],
+  "camera_heading_deg": -90.46,
+  "heading_source": "minimap",
+  "is_stuck": true,
+  "consecutive_stuck": 3,
+  "timings_ms": {
+    "hud_bars": 1.5,
+    "coords": 4.47,
+    "minimap": 17.84,
+    "hsv_conv": 2.54,
+    "gold_mobs": 19.44,
+    "gold_loot": 20.62,
+    "interface_mode": 2.31,
+    "total": 68.91
+  },
+  "last_action_summary": "click:left@(660,412)(walk->spot_center d=29.2)"
+}
