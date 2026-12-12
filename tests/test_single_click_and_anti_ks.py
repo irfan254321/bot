@@ -218,11 +218,14 @@ def test_hands_off_auto_chase_survives_damage_occlusion_flee_beyond_leash_and_lo
             )
             e_presses += sum(1 for a in acts_loot if isinstance(a, TapKeyIntent) and a.key == "e")
         assert e_presses >= 10
-        assert hfsm.farm.phase == FarmPhase.SCAN
+        assert hfsm.farm.phase in (FarmPhase.SCAN, FarmPhase.RETURN_TO_SPOT)
 
-        # 6. Now back in SCAN at (510, 1860) (dist=87.3 > 75) -> deferred LEASH_RETURN_WASD finally activates!
-        hfsm.step(PerceptionFrame(timestamp=31.8, coords=CoordReading(510, 1860, 0.99), pov=POVClass.IDEAL_POV))
-        assert hfsm.state == BotState.LEASH_RETURN_WASD
+        # 6. Now off-spot at (510, 1860) (dist=87.3 > 75) -> Mouse-Mode RETURN_TO_SPOT activates (0 ESC switches!)
+        acts_ret = hfsm.step(PerceptionFrame(timestamp=31.8, coords=CoordReading(510, 1860, 0.99), pov=POVClass.IDEAL_POV))
+        assert hfsm.state == BotState.FARM_MOUSE
+        assert hfsm.farm.phase == FarmPhase.RETURN_TO_SPOT
+        assert any(isinstance(a, ClickIntent) and "mouse_return" in a.reason for a in acts_ret)
+        assert not any(isinstance(a, TapKeyIntent) and a.key == "esc" for a in acts_ret)
     finally:
         db.close()
 
@@ -283,7 +286,7 @@ def test_gold_first_priority_idle_return_to_596_1845_and_setweather_50():
         hfsm.step(PerceptionFrame(timestamp=4.0, coords=CoordReading(598, 1846, 0.99), pov=POVClass.IDEAL_POV))
         assert hfsm.farm.phase == FarmPhase.SCAN
 
-        # 3. Idle at (635, 1785) (Gambar 1) with no valid monsters for 3 camera sweeps -> walks back to (596, 1845)
+        # 3. Idle at (635, 1785) (Gambar 1) with no valid monsters for 3 camera sweeps -> walks back in Mouse Mode (0 ESC!)
         for i in range(3):
             hfsm.step(
                 PerceptionFrame(
@@ -293,8 +296,10 @@ def test_gold_first_priority_idle_return_to_596_1845_and_setweather_50():
                 )
             )
         assert hfsm.farm.idle_sweeps >= 3
-        hfsm.step(PerceptionFrame(timestamp=14.5, coords=CoordReading(635, 1785, 0.99), pov=POVClass.IDEAL_POV))
-        assert hfsm.state == BotState.LEASH_RETURN_WASD
+        acts_idle_ret = hfsm.step(PerceptionFrame(timestamp=14.5, coords=CoordReading(635, 1785, 0.99), pov=POVClass.IDEAL_POV))
+        assert hfsm.state == BotState.FARM_MOUSE
+        assert hfsm.farm.phase == FarmPhase.RETURN_TO_SPOT
+        assert any(isinstance(a, ClickIntent) and "mouse_return" in a.reason for a in acts_idle_ret)
     finally:
         db.close()
 
@@ -331,5 +336,60 @@ def test_scattered_low_conf_gold_bags_walkthrough_and_post_town_proactive_weathe
             )
         )
         assert any(isinstance(a, ClickIntent) and a.reason == "walk_to_gold_bag" and a.x > 440 for a in acts_walk)
+    finally:
+        db.close()
+
+
+def test_missed_click_7s_stall_recovery_and_2min_anti_loop_watchdog():
+    from ryl_ai_bot.input.intents import MmbYawIntent
+
+    cfg = load_config("config/bot_800x600.yaml")
+    db = BotDatabase(":memory:")
+    try:
+        hfsm = BotHFSM(cfg, db)
+        hfsm.nav.known_interface_mode = "mouse"
+        hfsm.transition(BotState.FARM_MOUSE, 10.0)
+
+        # 1. Reproduces log 06:41:22..06:41:46: click mob#710 -> coords shift 602,1847 -> 596,1850 then stall with NO mob_hp_bar
+        acts_engage = hfsm.step(
+            PerceptionFrame(
+                timestamp=10.5,
+                coords=CoordReading(602, 1847, 0.99),
+                pov=POVClass.IDEAL_POV,
+                world_detections=[_mob(520, 260, tid=710)],
+            )
+        )
+        assert any(isinstance(a, ClickIntent) for a in acts_engage)
+        assert hfsm.farm.phase == FarmPhase.LOCKED_ATTACK
+
+        # Initial walk from missed click (t=12.0s) does NOT fake combat_engaged!
+        hfsm.step(
+            PerceptionFrame(
+                timestamp=12.0,
+                coords=CoordReading(596, 1850, 0.99),
+                pov=POVClass.IDEAL_POV,
+                world_detections=[_mob(520, 260, tid=710)],
+            )
+        )
+        assert hfsm.farm.combat_engaged is False
+
+        # Stopped moving for >= 4s and >= 7s total without mob_hp_bar -> aborts 38s freeze & returns to SCAN
+        hfsm.step(
+            PerceptionFrame(
+                timestamp=17.6,
+                coords=CoordReading(597, 1849, 0.99),
+                pov=POVClass.IDEAL_POV,
+                world_detections=[_mob(520, 260, tid=710)],
+            )
+        )
+        assert hfsm.farm.phase == FarmPhase.SCAN
+
+        # 2. 2-minute (120s) same-area anti-loop watchdog -> Stage 0 escape yaw+step, Stage 1 (+60s) -> /kill
+        acts_esc0 = hfsm.step(PerceptionFrame(timestamp=132.0, coords=CoordReading(597, 1849, 0.99), pov=POVClass.IDEAL_POV))
+        assert any(isinstance(a, MmbYawIntent) and a.reason == "anti_loop_yaw_escape" for a in acts_esc0)
+        assert any(isinstance(a, ClickIntent) and a.reason == "anti_loop_step_escape" for a in acts_esc0)
+
+        hfsm.step(PerceptionFrame(timestamp=193.0, coords=CoordReading(597, 1849, 0.99), pov=POVClass.IDEAL_POV))
+        assert hfsm.state == BotState.RECALL_SUICIDE_KILL
     finally:
         db.close()

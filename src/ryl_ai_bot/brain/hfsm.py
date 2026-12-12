@@ -7,7 +7,15 @@ from ryl_ai_bot.brain.navigation_wasd import NavigationController
 from ryl_ai_bot.brain.town_maintenance import TownMaintenanceController
 from ryl_ai_bot.config import BotConfig
 from ryl_ai_bot.db.database import BotDatabase
-from ryl_ai_bot.input.intents import ActionIntent, AutoLootEIntent, ChatCommandIntent, DoubleClickIntent
+from ryl_ai_bot.input.intents import (
+    ActionIntent,
+    AutoLootEIntent,
+    ChatCommandIntent,
+    ClickIntent,
+    DoubleClickIntent,
+    MmbYawIntent,
+    UnstickStrafeJumpIntent,
+)
 from ryl_ai_bot.models import BotState, PerceptionFrame, Point2D, UIClass, WorldClass
 
 
@@ -34,8 +42,59 @@ class BotHFSM:
         self._dead_last_corpse_ts: float = 0.0
         self._dead_clicks_sent: int = 0
         self._weather_pending_after_travel: bool = False
+        self._loop_anchor_coords: Point2D | None = None
+        self._loop_anchor_ts: float = 0.0
+        self._loop_anchor_kills: int = 0
+        self._loop_anchor_wp: int = 0
+        self._loop_recovery_stage: int = 0
         self.leash_recoveries: int = 0
         self.paused: bool = False
+
+    def _reset_loop_watchdog(self, coords: Point2D | None, now: float) -> None:
+        self._loop_anchor_coords = coords
+        self._loop_anchor_ts = now
+        self._loop_anchor_kills = self.farm.total_kills
+        self._loop_anchor_wp = self.nav.travel_wp_index
+        self._loop_recovery_stage = 0
+
+    def _check_anti_loop_watchdog(self, frame: PerceptionFrame, coords: Point2D | None) -> list[ActionIntent] | None:
+        """Guard against terrain loops: break free after 120s in same <=35u area with 0 progress; /kill at 180s."""
+        if coords is None or (frame.coords and frame.coords.is_predicted):
+            return None
+        now = frame.timestamp
+        loop_r = float(self.cfg.farming.get("loop_watchdog_radius", 35.0))
+        timeout_s = float(self.cfg.farming.get("loop_watchdog_timeout_sec", 120.0))
+        recall_extra_s = float(self.cfg.farming.get("loop_watchdog_recall_sec", 60.0))
+
+        if (
+            self._loop_anchor_coords is None
+            or self.farm.total_kills > self._loop_anchor_kills
+            or (self.state == BotState.TRAVEL_WASD_TO_SPOT and self.nav.travel_wp_index != self._loop_anchor_wp)
+            or self._loop_anchor_coords.distance_to(coords) > loop_r
+        ):
+            self._reset_loop_watchdog(coords, now)
+            return None
+
+        elapsed = now - self._loop_anchor_ts
+        if self._loop_recovery_stage == 0 and elapsed >= timeout_s:
+            self._loop_recovery_stage = 1
+            self._loop_anchor_ts = now
+            self.farm.owned_mob_ids.clear()
+            self.farm.stall_ignored_until.clear()
+            self.farm.phase = FarmPhase.SCAN
+            if self.nav.known_interface_mode == "mouse":
+                return [
+                    MmbYawIntent(dx=175, sx=400, sy=220, steps=6, reason="anti_loop_yaw_escape"),
+                    ClickIntent(x=540, y=225, button="left", hold_ms=75, reason="anti_loop_step_escape"),
+                ]
+            return [UnstickStrafeJumpIntent(strafe_key="d", hold_ms=520, reason="anti_loop_strafe_escape")]
+
+        if self._loop_recovery_stage >= 1 and elapsed >= recall_extra_s:
+            self._reset_loop_watchdog(coords, now)
+            self.maint.trigger_reason = "anti_loop_2m_recall"
+            self.transition(BotState.RECALL_SUICIDE_KILL, now, "anti_loop_2m_recall")
+            return self._set_auto_loot_e(False, "stop_e_anti_loop_kill") + self.nav.release_walk("stop_w_anti_loop")
+        return None
 
     def _set_auto_loot_e(self, enabled: bool, reason: str) -> list[ActionIntent]:
         if self.auto_loot_e_active == enabled:
@@ -71,6 +130,7 @@ class BotHFSM:
             self._dead_clicks_sent = 0
         if new_state == BotState.FARM_MOUSE:
             self.farm.reset()
+            self._reset_loop_watchdog(None, now)
         elif new_state == BotState.MAINTENANCE_WALK_MERCHANT:
             self.nav.reset_motion(now)
             self.maint.reset_maintenance(reason or "timer_3h")
@@ -80,6 +140,7 @@ class BotHFSM:
         elif new_state == BotState.TRAVEL_WASD_TO_SPOT:
             self.nav.reset_motion(now)
             self.nav.travel_wp_index = 0
+            self._reset_loop_watchdog(None, now)
         elif new_state == BotState.LEASH_RETURN_WASD:
             self.nav.reset_motion(now)
 
@@ -135,7 +196,7 @@ class BotHFSM:
 
         if self.state == BotState.DEAD_RESPAWN:
             if self.nav.is_in_city(coords):
-                self.nav.invalidate_after_respawn(now, settle_sec=2.0)
+                self.nav.invalidate_after_respawn(now, settle_sec=2.0, preserve_mode=True)
                 pk_win_sec = float(self.cfg.pk_guard.get("pk_window_minutes", 30.0)) * 60.0
                 max_pk = int(self.cfg.pk_guard.get("max_pk_deaths", 3))
                 recent_pk = self.db.count_recent_pk_deaths(now, pk_win_sec) + 1
@@ -205,8 +266,8 @@ class BotHFSM:
             return intents
 
         if self.state == BotState.MAINTENANCE_OPEN_MERCHANT:
-            mode_intents = self.nav.ensure_mode("mouse", now, frame)
-            if mode_intents or not self.nav.is_mode_ready("mouse", now, frame):
+            mode_intents = self.nav.ensure_mode("keyboard", now, frame)
+            if mode_intents or not self.nav.is_mode_ready("keyboard", now, frame):
                 return mode_intents
             intents, opened = self.maint.step_open_merchant(frame)
             if opened:
@@ -214,18 +275,20 @@ class BotHFSM:
             return intents
 
         if self.state == BotState.MAINTENANCE_REPAIR_ALL:
-            mode_intents = self.nav.ensure_mode("mouse", now, frame)
-            if mode_intents or not self.nav.is_mode_ready("mouse", now, frame):
-                return mode_intents
+            if not frame.has_open_ui_window():
+                mode_intents = self.nav.ensure_mode("keyboard", now, frame)
+                if mode_intents or not self.nav.is_mode_ready("keyboard", now, frame):
+                    return mode_intents
             intents, done = self.maint.step_repair_all(frame)
             if done:
                 self.transition(BotState.MAINTENANCE_BUY_GOLD_1B, now, "repair_done_check_gold")
             return intents
 
         if self.state == BotState.MAINTENANCE_BUY_GOLD_1B:
-            mode_intents = self.nav.ensure_mode("mouse", now, frame)
-            if mode_intents or not self.nav.is_mode_ready("mouse", now, frame):
-                return mode_intents
+            if not frame.has_open_ui_window():
+                mode_intents = self.nav.ensure_mode("keyboard", now, frame)
+                if mode_intents or not self.nav.is_mode_ready("keyboard", now, frame):
+                    return mode_intents
             intents, done = self.maint.step_buy_gold_1b(frame, self.session_id)
             if self.maint.need_reopen_merchant:
                 self.maint.need_reopen_merchant = False
@@ -247,6 +310,12 @@ class BotHFSM:
             mode_intents = self.nav.ensure_mode("keyboard", now, frame)
             if mode_intents or not self.nav.is_mode_ready("keyboard", now, frame):
                 return mode_intents
+            tab_off = self.maint.ensure_tab_cursor(frame, False, "disable_tab_cursor_travel")
+            if tab_off:
+                return tab_off
+            loop_acts = self._check_anti_loop_watchdog(frame, coords)
+            if loop_acts is not None:
+                return loop_acts
             wps = self.cfg.travel_waypoints
             if not wps:
                 self.transition(BotState.FARM_MOUSE, now, "no_waypoints")
@@ -269,6 +338,9 @@ class BotHFSM:
             mode_intents = self.nav.ensure_mode("keyboard", now, frame)
             if mode_intents or not self.nav.is_mode_ready("keyboard", now, frame):
                 return mode_intents
+            loop_acts = self._check_anti_loop_watchdog(frame, coords)
+            if loop_acts is not None:
+                return loop_acts
             leash_return_r = float(self.cfg.navigation.get("leash_return_radius", 18.0))
             intents, arrived = self.nav.steer_toward(
                 coords,
@@ -295,21 +367,24 @@ class BotHFSM:
             max_idle_sweeps = int(self.cfg.farming.get("max_idle_sweeps_before_recenter", 3))
             if coords is not None:
                 dist_spot = coords.distance_to(self._spot_center())
-                # Defer normal leash until SCAN so auto-chase kills fleeing mob & loots all 10 gold bags first
-                if dist_spot > hard_leash_r or (self.farm.phase == FarmPhase.SCAN and dist_spot > leash_r):
+                if dist_spot > hard_leash_r:
                     self.leash_recoveries += 1
-                    self.transition(BotState.LEASH_RETURN_WASD, now, "off_spot_leash_triggered")
-                    return self._set_auto_loot_e(False, "stop_e_for_leash")
-                # If no valid monsters found after sweeping camera, walk back to spot_center (596, 1845)
-                if self.farm.phase == FarmPhase.SCAN and self.farm.idle_sweeps >= max_idle_sweeps and dist_spot > 12.0:
-                    self.farm.idle_sweeps = 0
+                    self.transition(BotState.LEASH_RETURN_WASD, now, "hard_leash_triggered")
+                    return self._set_auto_loot_e(False, "stop_e_for_hard_leash")
+                # Short spot recenter / edge return stays in Mouse Mode (0 ESC mode switches!)
+                if self.farm.phase == FarmPhase.SCAN and (
+                    dist_spot > leash_r or (self.farm.idle_sweeps >= max_idle_sweeps and dist_spot > 12.0)
+                ):
                     self.leash_recoveries += 1
-                    self.transition(BotState.LEASH_RETURN_WASD, now, "no_mobs_return_to_spot_596_1845")
-                    return self._set_auto_loot_e(False, "stop_e_for_idle_return")
+                    self.farm.enter_return_to_spot(now, coords)
 
             mode_intents = self.nav.ensure_mode("mouse", now, frame)
             if mode_intents or not self.nav.is_mode_ready("mouse", now, frame):
                 return self._set_auto_loot_e(False, "stop_e_for_mode_sync") + mode_intents
+
+            loop_acts = self._check_anti_loop_watchdog(frame, coords)
+            if loop_acts is not None:
+                return loop_acts
 
             # Lock dark night weather (/setweather 50) automatically after town travel or whenever luma >= 40.0
             weather_cmd = str(self.cfg.farming.get("weather_command", "/setweather 50")).strip()
@@ -337,7 +412,7 @@ class BotHFSM:
 
         if self.state == BotState.RECALL_SUICIDE_KILL:
             if self.nav.is_in_city(coords):
-                self.nav.invalidate_after_respawn(now, settle_sec=2.0)
+                self.nav.invalidate_after_respawn(now, settle_sec=2.0, preserve_mode=True)
                 self.db.record_death(
                     session_id=self.session_id,
                     cause="SUICIDE_KILL",

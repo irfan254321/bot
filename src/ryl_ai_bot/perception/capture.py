@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -135,3 +136,91 @@ def get_cursor_showing() -> bool | None:
     if not windll.user32.GetCursorInfo(ctypes.byref(ci)):
         return None
     return bool(ci.flags & 0x00000001)
+
+
+def get_cursor_xy() -> tuple[int, int] | None:
+    """Return current screen (x, y) cursor position via Win32 GetCursorPos."""
+    import ctypes
+    from ctypes import wintypes
+
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return None
+
+    class POINT(ctypes.Structure):
+        _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+
+    pt = POINT()
+    if not windll.user32.GetCursorPos(ctypes.byref(pt)):
+        return None
+    return (int(pt.x), int(pt.y))
+
+
+class GauntletCursorDetector:
+    """Fast (<0.5ms) visual template detector for RYL's DirectX gauntlet cursor on 800x600 frames."""
+
+    def __init__(
+        self,
+        template_path: str | Path = "dataset/ui_seeds/cursor_gauntlet.png",
+        threshold: float = 0.55,
+    ) -> None:
+        self.template_path = Path(template_path)
+        self.threshold = float(threshold)
+        self._base_gray: np.ndarray | None = None
+        self._tried_load: bool = False
+
+    def _ensure_loaded(self) -> bool:
+        if self._base_gray is not None:
+            return True
+        if self._tried_load:
+            return False
+        self._tried_load = True
+        if not self.template_path.exists():
+            return False
+        import cv2
+
+        im = cv2.imread(str(self.template_path), cv2.IMREAD_GRAYSCALE)
+        if im is not None and im.size > 0:
+            self._base_gray = im
+            return True
+        return False
+
+    def match_score_at(self, bgr: np.ndarray, cx: int, cy: int) -> float:
+        """Compute max TM_CCOEFF_NORMED score in a local patch around (cx, cy)."""
+        if not self._ensure_loaded() or bgr.size == 0:
+            return 0.0
+        import cv2
+
+        assert self._base_gray is not None
+        fh, fw = bgr.shape[:2]
+        x1, y1 = max(0, int(cx) - 24), max(0, int(cy) - 24)
+        x2, y2 = min(fw, int(cx) + 48), min(fh, int(cy) + 48)
+        if (x2 - x1) < 34 or (y2 - y1) < 26:
+            return 0.0
+        roi_g = cv2.cvtColor(bgr[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+        if float(roi_g.std()) < 6.0:
+            return 0.0
+
+        th0, tw0 = self._base_gray.shape[:2]
+        best = 0.0
+        for w in (26, 28, 30):
+            h = max(12, int(round(th0 * (w / max(1, tw0)))))
+            if roi_g.shape[0] < h or roi_g.shape[1] < w:
+                continue
+            tpl = cv2.resize(self._base_gray, (w, h), interpolation=cv2.INTER_AREA)
+            res = cv2.matchTemplate(roi_g, tpl, cv2.TM_CCOEFF_NORMED)
+            _, mx, _, _ = cv2.minMaxLoc(res)
+            if np.isfinite(mx):
+                best = max(best, float(mx))
+        return best
+
+    def is_visible(self, bgr: np.ndarray, cursor_xy: tuple[int, int] | None = None) -> bool | None:
+        if not self._ensure_loaded():
+            return None
+        xy = cursor_xy if cursor_xy is not None else get_cursor_xy()
+        if xy is None:
+            return None
+        cx, cy = xy
+        if cx < 16 or cx > 784 or cy < 16 or cy > 584:
+            return None
+        return self.match_score_at(bgr, cx, cy) >= self.threshold

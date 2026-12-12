@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from ryl_ai_bot.brain.combat_mouse import FarmPhase
 from ryl_ai_bot.brain.hfsm import BotHFSM
 from ryl_ai_bot.config import load_config
 from ryl_ai_bot.db.database import BotDatabase
 from ryl_ai_bot.input.intents import (
+    ClickIntent,
     HoldKeyIntent,
     MmbPitchIntent,
+    MmbYawIntent,
     MouseLookIntent,
     TapKeyIntent,
     UnstickStrafeJumpIntent,
@@ -67,23 +70,33 @@ def test_pov_pitch_correction_and_wasd_leash_return():
         assert len(acts_ground) == 1
         assert isinstance(acts_ground[0], MmbPitchIntent) and acts_ground[0].dy < 0
 
-        # 3. Normal spot edge (580, 1846 -> dist=71.8 <= 75.0) stays in FARM_MOUSE without mode thrashing
+        # 3. Normal spot edge (580, 1846 -> dist <= 75.0) stays in FARM_MOUSE without mode thrashing
         hfsm.step(PerceptionFrame(timestamp=12.5, coords=CoordReading(580, 1846, 0.99)))
         assert hfsm.state == BotState.FARM_MOUSE
 
-        # 4. Drift > 75 units off spot in SCAN (715, 1789) -> LEASH_RETURN_WASD -> toggle ESC -> walk WASD -> return
-        hfsm.step(PerceptionFrame(timestamp=13.0, coords=CoordReading(715, 1789, 0.99)))
+        # 4. Drift > 75 & <= 145 units off spot in SCAN (715, 1789) -> stays in FARM_MOUSE (RETURN_TO_SPOT, 0 ESC!)
+        acts_ret = hfsm.step(PerceptionFrame(timestamp=13.0, coords=CoordReading(715, 1789, 0.99)))
+        assert hfsm.state == BotState.FARM_MOUSE
+        assert hfsm.farm.phase == FarmPhase.RETURN_TO_SPOT
+        assert any(isinstance(a, ClickIntent) and "mouse_return" in a.reason for a in acts_ret)
+        assert not any(isinstance(a, TapKeyIntent) and a.key == "esc" for a in acts_ret)
+
+        hfsm.step(PerceptionFrame(timestamp=13.8, coords=CoordReading(598, 1844, 0.99)))
+        assert hfsm.farm.phase == FarmPhase.SCAN
+
+        # 5. Extreme drift > 145 units (820, 1845) -> LEASH_RETURN_WASD -> toggle ESC -> walk WASD -> return
+        hfsm.step(PerceptionFrame(timestamp=14.0, coords=CoordReading(820, 1845, 0.99)))
         assert hfsm.state == BotState.LEASH_RETURN_WASD
 
-        acts_mode = hfsm.step(PerceptionFrame(timestamp=13.2, coords=CoordReading(715, 1789, 0.99)))
+        acts_mode = hfsm.step(PerceptionFrame(timestamp=14.2, coords=CoordReading(820, 1845, 0.99)))
         assert any(isinstance(a, TapKeyIntent) and a.key == "esc" for a in acts_mode)
 
         # Simulate keyboard banner observed and walking back to spot center (also fixes GROUND_TOO_HIGH via MouseLook)
         kb_banner = Detection(label=UIClass.BANNER_MODE_KEYBOARD.value, confidence=0.95, bbox=BBox(260, 45, 540, 95))
         acts_walk = hfsm.step(
             PerceptionFrame(
-                timestamp=13.5,
-                coords=CoordReading(715, 1789, 0.99),
+                timestamp=14.5,
+                coords=CoordReading(820, 1845, 0.99),
                 pov=POVClass.GROUND_TOO_HIGH,
                 ui_detections=[kb_banner],
             )
@@ -92,7 +105,7 @@ def test_pov_pitch_correction_and_wasd_leash_return():
         assert any(isinstance(a, MouseLookIntent) and a.dy < 0 for a in acts_walk)
 
         # Arrived back near spot center (596, 1845) -> returns to FARM_MOUSE
-        hfsm.step(PerceptionFrame(timestamp=15.0, coords=CoordReading(598, 1844, 0.99)))
+        hfsm.step(PerceptionFrame(timestamp=16.0, coords=CoordReading(598, 1844, 0.99)))
         assert hfsm.state == BotState.FARM_MOUSE
     finally:
         db.close()
@@ -144,7 +157,7 @@ def test_unknown_boot_mode_probes_esc_and_verifies_banner():
         acts_wait = hfsm.step(PerceptionFrame(timestamp=1.8, coords=CoordReading(625, 1790, 0.99)))
         assert acts_wait == []
 
-        # Keyboard banner pops up -> still not mouse mode, toggles ESC once more after cooldown (>= 1.65s)
+        # Keyboard banner pops up -> still not mouse mode, toggles ESC once more after cooldown (>= 2.6s)
         kb_banner = Detection(label=UIClass.BANNER_MODE_KEYBOARD.value, confidence=0.92, bbox=BBox(260, 40, 540, 85))
         hfsm.step(
             PerceptionFrame(
@@ -156,14 +169,14 @@ def test_unknown_boot_mode_probes_esc_and_verifies_banner():
         assert hfsm.nav.known_interface_mode == "keyboard"
         assert not hfsm.nav.is_awaiting_mode_banner
 
-        acts2 = hfsm.step(PerceptionFrame(timestamp=2.8, coords=CoordReading(625, 1790, 0.99)))
+        acts2 = hfsm.step(PerceptionFrame(timestamp=3.8, coords=CoordReading(625, 1790, 0.99)))
         assert len(acts2) == 1 and isinstance(acts2[0], TapKeyIntent) and acts2[0].key == "esc"
 
         # Mouse banner pops up -> mode locked; MMB/cursor jitter never wipes known mode
         m_banner = Detection(label=UIClass.BANNER_MODE_MOUSE.value, confidence=0.94, bbox=BBox(260, 40, 540, 85))
         hfsm.step(
             PerceptionFrame(
-                timestamp=3.0,
+                timestamp=4.0,
                 coords=CoordReading(625, 1790, 0.99),
                 ui_detections=[m_banner],
             )
@@ -225,7 +238,7 @@ def test_post_kill_respawn_settle_zero_move_self_heal_and_pov_2frame_consensus()
     cfg = load_config("config/bot_800x600.yaml")
     db = BotDatabase(":memory:")
     try:
-        # 1. Arriving in city after /kill invalidates stale mode/heading & waits 2.0s city splash before ESC probe
+        # 1. Arriving in city after /kill preserves mode ('mouse'), resets heading & waits 2.0s splash before 1x ESC -> keyboard
         hfsm = BotHFSM(cfg, db)
         db.update_maintenance_checkpoint(now=200_000.0 - 4 * 3600.0, gold_balance=0)
         hfsm.nav.known_interface_mode = "mouse"
@@ -233,7 +246,7 @@ def test_post_kill_respawn_settle_zero_move_self_heal_and_pov_2frame_consensus()
         hfsm.transition(BotState.RECALL_SUICIDE_KILL, 200_100.0)
         hfsm.step(PerceptionFrame(timestamp=200_115.0, coords=CoordReading(1081, 2634, 0.99)))
         assert hfsm.state == BotState.TOWN_DECIDER
-        assert hfsm.nav.known_interface_mode is None
+        assert hfsm.nav.known_interface_mode == "mouse"
         assert hfsm.nav.heading_deg is None
 
         hfsm.step(PerceptionFrame(timestamp=200_115.1, coords=CoordReading(1081, 2634, 0.99)))
@@ -241,9 +254,9 @@ def test_post_kill_respawn_settle_zero_move_self_heal_and_pov_2frame_consensus()
         # Still inside 2.0s respawn settle window -> waits without firing ESC prematurely
         acts_wait = hfsm.step(PerceptionFrame(timestamp=200_116.2, coords=CoordReading(1081, 2634, 0.99)))
         assert acts_wait == []
-        # After settle window (>200_117.0s) -> probes ESC
+        # After settle window (>200_117.0s) -> sends single clean switch_to_keyboard ESC
         acts_probe = hfsm.step(PerceptionFrame(timestamp=200_117.2, coords=CoordReading(1081, 2634, 0.99)))
-        assert any(isinstance(a, TapKeyIntent) and a.key == "esc" for a in acts_probe)
+        assert any(isinstance(a, TapKeyIntent) and a.key == "esc" and a.reason == "switch_to_keyboard" for a in acts_probe)
     finally:
         db.close()
 
@@ -289,3 +302,27 @@ def test_post_kill_respawn_settle_zero_move_self_heal_and_pov_2frame_consensus()
     masked = mask_pov_hud_120x160(ones)
     assert float(masked[110:120, :, :].sum()) == 0.0
     assert blank.shape[0] == 600
+
+    # 4. fast_mode_probe skips hud_ocr & cursor detector rejects empty grass while scoring real cursor template
+    import cv2
+    from ryl_ai_bot.perception.capture import GauntletCursorDetector
+
+    ocr_called = False
+
+    def _fail_if_called(*_a, **_kw):
+        nonlocal ocr_called
+        ocr_called = True
+
+    pipe.hud_ocr.read_coords = _fail_if_called  # type: ignore[method-assign]
+    pipe.process(dummy_bgr, 3.0, BotState.FARM_MOUSE, fast_mode_probe=True)
+    assert not ocr_called
+
+    cd = GauntletCursorDetector("dataset/ui_seeds/cursor_gauntlet.png", threshold=0.55)
+    w6 = cv2.imread("dataset/raw_800x600/W6_ideal_pov/W6_ideal_pov_1797064181123.png")
+    assert cd.is_visible(w6, (400, 220)) is False
+    # Composite gauntlet cursor template onto W6 at (400, 220) -> detected!
+    tpl = cv2.imread("dataset/ui_seeds/cursor_gauntlet.png")
+    with_cur = w6.copy()
+    th, tw = tpl.shape[:2]
+    with_cur[215:215 + th, 395:395 + tw] = tpl
+    assert cd.is_visible(with_cur, (400, 220)) is True

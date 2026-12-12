@@ -163,6 +163,21 @@ class BotRuntimeEngine:
         for intent in intents:
             executed = self.driver.execute(intent)
             logger.info("Intent (%s): %s [%s]", "OK" if executed else "BLOCKED", type(intent).__name__, intent.reason)
+            if (
+                executed
+                and self.live
+                and getattr(intent, "key", None) == "esc"
+                and (intent.reason.startswith("switch_to_") or intent.reason.startswith("probe_mode_esc"))
+            ):
+                # Capture high-speed UI-only burst so the ~1.5s INTERFACE TYPE banner is never missed by 2s full-tick latency
+                for _ in range(6):
+                    time.sleep(0.15)
+                    burst_img = self.capture.grab_region(0, 0)
+                    ui_dets = self.perception.yolo_ui.detect(burst_img.bgr)
+                    self.hfsm.nav.observe_frame(PerceptionFrame(timestamp=time.time(), ui_detections=ui_dets))
+                    if not self.hfsm.nav.is_awaiting_mode_banner:
+                        logger.info("Mode banner confirmed via fast burst -> %s", self.hfsm.nav.known_interface_mode)
+                        break
         if (now - self._last_heartbeat_ts) >= 3.0:
             self._last_heartbeat_ts = now
             c_str = f"({int(frame.coords.x)},{int(frame.coords.y)})" if frame.coords else "None"

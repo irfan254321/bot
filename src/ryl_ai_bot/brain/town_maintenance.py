@@ -7,7 +7,7 @@ import logging
 from ryl_ai_bot.brain.navigation_wasd import NavigationController
 from ryl_ai_bot.config import BotConfig
 from ryl_ai_bot.db.database import BotDatabase
-from ryl_ai_bot.input.intents import ActionIntent, ClickIntent, MmbPitchIntent, MmbYawIntent, NpcClickIntent, TapKeyIntent
+from ryl_ai_bot.input.intents import ActionIntent, ClickIntent, MmbPitchIntent, MmbYawIntent, MouseLookIntent, NpcClickIntent, TapKeyIntent
 from ryl_ai_bot.models import PerceptionFrame, Point2D, POVClass, UIClass, WorldClass
 
 logger = logging.getLogger(__name__)
@@ -34,6 +34,8 @@ class TownMaintenanceController:
         self.shop_missing_streak: int = 0
         self.shop_reopen_attempts: int = 0
         self.need_reopen_merchant: bool = False
+        self.last_tab_toggle_ts: float = -999.0
+        self.assumed_tab_cursor: bool = False
         self.trigger_reason: str = "timer_3h"
         self.teleport_npc_retries: int = 0
 
@@ -52,11 +54,34 @@ class TownMaintenanceController:
         self.shop_missing_streak = 0
         self.shop_reopen_attempts = 0
         self.need_reopen_merchant = False
+        self.assumed_tab_cursor = False
         self.trigger_reason = trigger_reason
 
     def reset_teleport(self) -> None:
         self.last_action_ts = -999.0
         self.teleport_npc_retries = 0
+
+    def is_cursor_active(self, frame: PerceptionFrame) -> bool:
+        """Use GauntletCursorDetector truth when available; otherwise track 1x Tab toggle state."""
+        if frame.cursor_showing is not None:
+            self.assumed_tab_cursor = bool(frame.cursor_showing)
+            return bool(frame.cursor_showing)
+        return self.assumed_tab_cursor
+
+    def ensure_tab_cursor(self, frame: PerceptionFrame, want_visible: bool, reason: str) -> list[ActionIntent]:
+        """Toggle Tab once in Keyboard Mode when cursor visibility does not match want_visible."""
+        if self.nav.known_interface_mode != "keyboard":
+            return []
+        if frame.has_open_ui_window():
+            return []
+        now = frame.timestamp
+        if self.is_cursor_active(frame) == want_visible:
+            return []
+        if (now - self.last_tab_toggle_ts) < 0.90:
+            return []
+        self.last_tab_toggle_ts = now
+        self.assumed_tab_cursor = want_visible
+        return [TapKeyIntent(key="tab", hold_ms=55, reason=reason)]
 
     def step_walk_to_merchant(self, frame: PerceptionFrame) -> tuple[list[ActionIntent], bool]:
         coords = Point2D(frame.coords.x, frame.coords.y) if frame.coords else None
@@ -112,6 +137,11 @@ class TownMaintenanceController:
         # Detect General Items Merchant 3D body directly via yolo_world
         npc = frame.best_world(WorldClass.NPC_MERCHANT)
         if npc is not None:
+            # In Keyboard Mode, press Tab 1x so gauntlet cursor appears before hovering & clicking NPC
+            tab_intents = self.ensure_tab_cursor(frame, True, "enable_tab_cursor_merchant")
+            if tab_intents:
+                self.last_action_ts = now
+                return (tab_intents, False)
             self.last_action_ts = now
             self.npc_retries += 1
             spiral_offsets = [(0, 0), (0, -8), (8, 0), (-8, 0), (0, 8)]
@@ -210,6 +240,7 @@ class TownMaintenanceController:
             coins_bought=self.coins_bought,
         )
         self.last_action_ts = now
+        self.assumed_tab_cursor = False
         self.nav.notify_ui_closed_with_esc(now)
         return ([TapKeyIntent(key="esc", hold_ms=55, reason=reason)], True)
 
@@ -303,11 +334,17 @@ class TownMaintenanceController:
         return ([], False)
 
     def step_teleport_addon_keep(self, frame: PerceptionFrame) -> tuple[list[ActionIntent], bool]:
-        """Walk (Keyboard Mode) to Addon Keep Teleport -> switch to Mouse Mode -> Hover-Settle Click -> Teleport."""
+        """Walk in Keyboard Mode to Addon Keep Teleport -> press Tab 1x for cursor -> Click -> Teleport."""
         now = frame.timestamp
         coords = Point2D(frame.coords.x, frame.coords.y) if frame.coords else None
         if self.nav.is_near_addon_keep(coords):
+            self.assumed_tab_cursor = False
             return (self.nav.release_walk("landed_addon_keep"), True)
+
+        # Stay in Keyboard Mode throughout town walk + teleport!
+        mode_intents = self.nav.ensure_mode("keyboard", now, frame)
+        if mode_intents or not self.nav.is_mode_ready("keyboard", now, frame):
+            return (mode_intents, False)
 
         dest = frame.best_ui(UIClass.MENU_TELEPORT_DEST)
         talk_ok = frame.best_ui(UIClass.DIALOG_OK_BTN)
@@ -317,17 +354,13 @@ class TownMaintenanceController:
         near_tp = coords is not None and coords.distance_to(target) <= radius
 
         if not near_tp and dest is None and talk_ok is None:
-            mode_intents = self.nav.ensure_mode("keyboard", now, frame)
-            if mode_intents or not self.nav.is_mode_ready("keyboard", now, frame):
-                return (mode_intents, False)
+            tab_off = self.ensure_tab_cursor(frame, False, "disable_tab_cursor_before_tp_walk")
+            if tab_off:
+                return (tab_off, False)
             walk_intents, _ = self.nav.steer_toward(coords, target, "addon_keep_teleporter", now, radius, frame=frame)
             return (walk_intents, False)
 
         stop_intents = self.nav.release_walk("arrived_addon_keep_teleporter")
-        mode_intents = self.nav.ensure_mode("mouse", now, frame)
-        if mode_intents or not self.nav.is_mode_ready("mouse", now, frame):
-            return (stop_intents + mode_intents, False)
-
         if (now - self.last_action_ts) < 0.75:
             return (stop_intents, False)
 
@@ -365,6 +398,10 @@ class TownMaintenanceController:
 
         npc = frame.best_world(WorldClass.NPC_TELEPORTER)
         if npc is not None:
+            tab_on = self.ensure_tab_cursor(frame, True, "enable_tab_cursor_teleporter")
+            if tab_on:
+                self.last_action_ts = now
+                return (stop_intents + tab_on, False)
             self.last_action_ts = now
             self.teleport_npc_retries += 1
             spiral_offsets = [(0, 0), (0, -6), (6, 0), (-6, 0), (0, 6)]
@@ -385,7 +422,7 @@ class TownMaintenanceController:
             )
 
         if not frame.has_open_ui_window() and (now - self.nav._last_pitch_fix_ts) >= 1.15:
-            pitch_step = int(self.cfg.farming.get("pov_pitch_step_dy", 42))
+            pitch_step = int(self.cfg.farming.get("pov_pitch_step_dy", 58))
             if frame.pov == POVClass.GROUND_TOO_HIGH:
                 self.nav._last_pitch_fix_ts = now
                 return (stop_intents + [MmbPitchIntent(dy=-pitch_step, sx=400, sy=220, steps=5, reason="town_teleporter_pov_up")], False)
@@ -393,5 +430,8 @@ class TownMaintenanceController:
                 self.nav._last_pitch_fix_ts = now
                 return (stop_intents + [MmbPitchIntent(dy=pitch_step, sx=400, sy=220, steps=5, reason="town_teleporter_pov_down")], False)
 
+        # Rotate view cleanly in Keyboard Mode (MouseLook when cursor hidden, MMB_YAW if Tab cursor is on)
         self.last_action_ts = now
-        return (stop_intents + [MmbYawIntent(dx=75, sx=400, sy=220, steps=4, reason="find_teleporter_yaw")], False)
+        if self.is_cursor_active(frame):
+            return (stop_intents + [MmbYawIntent(dx=75, sx=400, sy=220, steps=4, reason="find_teleporter_yaw")], False)
+        return (stop_intents + [MouseLookIntent(dx=75, dy=0, steps=4, reason="find_teleporter_mouselook")], False)

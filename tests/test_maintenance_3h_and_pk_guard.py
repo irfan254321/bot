@@ -152,36 +152,38 @@ def test_full_3h_maintenance_repair_and_right_click_gold_coin_1b(tmp_path: Path)
         hfsm.step(PerceptionFrame(timestamp=t0 + 16.6, coords=CoordReading(1075, 2631, 0.99)))
         assert hfsm.state == BotState.MAINTENANCE_WALK_MERCHANT
 
-        # Arrives at General Items Merchant (991, 2669) in Keyboard Mode -> switches to Mouse Mode first
+        # Arrives at General Items Merchant (991, 2669) in Keyboard Mode -> stays in Keyboard Mode & toggles Tab 1x!
         hfsm.nav.known_interface_mode = "keyboard"
         hfsm.step(PerceptionFrame(timestamp=t0 + 20.0, coords=CoordReading(991, 2669, 0.99)))
         assert hfsm.state == BotState.MAINTENANCE_OPEN_MERCHANT
 
-        acts_to_mouse = hfsm.step(
+        acts_tab = hfsm.step(
             PerceptionFrame(
                 timestamp=t0 + 20.3,
                 coords=CoordReading(991, 2669, 0.99),
+                cursor_showing=False,
                 world_detections=[_world(WorldClass.NPC_MERCHANT, 420, 310)],
             )
         )
-        assert any(isinstance(a, TapKeyIntent) and a.key == "esc" for a in acts_to_mouse)
+        assert any(isinstance(a, TapKeyIntent) and a.key == "tab" for a in acts_tab)
+        assert not any(isinstance(a, TapKeyIntent) and a.key == "esc" for a in acts_tab)
 
-        # Mouse banner observed -> Hover-Settle Click Merchant NPC
+        # Cursor now visible via Tab in Keyboard Mode -> Hover-Settle Click Merchant NPC
         acts_npc = hfsm.step(
             PerceptionFrame(
-                timestamp=t0 + 21.0,
+                timestamp=t0 + 21.3,
                 coords=CoordReading(991, 2669, 0.99),
+                cursor_showing=True,
                 world_detections=[_world(WorldClass.NPC_MERCHANT, 420, 310)],
-                ui_detections=[_ui(UIClass.BANNER_MODE_MOUSE, 400, 90)],
             )
         )
-        assert hfsm.nav.known_interface_mode == "mouse"
+        assert hfsm.nav.known_interface_mode == "keyboard"
         assert any(isinstance(a, NpcClickIntent) for a in acts_npc)
 
         # Accidental Talk dialog -> click OK
         acts_ok = hfsm.step(
             PerceptionFrame(
-                timestamp=t0 + 22.0,
+                timestamp=t0 + 22.1,
                 coords=CoordReading(991, 2669, 0.99),
                 ui_detections=[_ui(UIClass.DIALOG_OK_BTN, 400, 350)],
             )
@@ -265,6 +267,29 @@ def test_full_3h_maintenance_repair_and_right_click_gold_coin_1b(tmp_path: Path)
         )
         assert any(isinstance(a, TapKeyIntent) and a.key == "esc" for a in acts_done)
         assert hfsm.state == BotState.TELEPORT_ADDON_KEEP
+
+        # At Addon Keep Teleporter (1058, 2624): stays in Keyboard Mode, toggles Tab 1x for cursor, clicks NPC -> dest
+        acts_tp_tab = hfsm.step(
+            PerceptionFrame(
+                timestamp=t0 + 32.0,
+                coords=CoordReading(1058, 2624, 0.99),
+                cursor_showing=False,
+                world_detections=[_world(WorldClass.NPC_TELEPORTER, 410, 300)],
+            )
+        )
+        assert any(isinstance(a, TapKeyIntent) and a.key == "tab" for a in acts_tp_tab)
+        assert hfsm.nav.known_interface_mode == "keyboard"
+
+        acts_tp_npc = hfsm.step(
+            PerceptionFrame(
+                timestamp=t0 + 33.1,
+                coords=CoordReading(1058, 2624, 0.99),
+                cursor_showing=True,
+                world_detections=[_world(WorldClass.NPC_TELEPORTER, 410, 300)],
+            )
+        )
+        assert any(isinstance(a, NpcClickIntent) for a in acts_tp_npc)
+        assert hfsm.nav.known_interface_mode == "keyboard"
     finally:
         db.close()
 
@@ -319,9 +344,9 @@ def test_maintenance_no_i_spam_no_repair_toast_reopen_and_multi_roi_ocr(tmp_path
         assert g_u2 is not None and g_u2.amount == 129_739_602
         assert g_u3 is not None and g_u3.amount == 1_129_739_602
 
-        # 2. Verify 'No equipment to repair.' toast (no BTN_CONFIRM_YES after 1.4s) advances cleanly
+        # 2. Verify 'No equipment to repair.' toast (no BTN_CONFIRM_YES after 1.4s) advances cleanly in Keyboard Mode
         hfsm = BotHFSM(cfg, db)
-        hfsm.nav.known_interface_mode = "mouse"
+        hfsm.nav.known_interface_mode = "keyboard"
         hfsm.transition(BotState.MAINTENANCE_REPAIR_ALL, 100.0)
         acts_rep = hfsm.step(PerceptionFrame(timestamp=101.0, ui_detections=[_ui(UIClass.BTN_REPAIR_ALL, 405, 542)]))
         assert any(isinstance(a, ClickIntent) and a.reason == "click_repair_all" for a in acts_rep)

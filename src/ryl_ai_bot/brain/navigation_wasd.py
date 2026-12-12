@@ -57,9 +57,15 @@ class NavigationController:
         self.ui_close_grace_until = max(self.ui_close_grace_until, now + 0.55)
         self._last_mode_toggle_ts = now
 
-    def invalidate_after_respawn(self, now: float, settle_sec: float = 2.0) -> None:
-        """Clear cached mode & heading after /kill, death respawn, or teleport where client resets mode/POV."""
-        self.known_interface_mode = None
+    def invalidate_after_respawn(
+        self,
+        now: float,
+        settle_sec: float = 2.0,
+        preserve_mode: bool = False,
+    ) -> None:
+        """Reset heading & wait out city splash after /kill or respawn; preserve mode when client keeps it."""
+        if not preserve_mode:
+            self.known_interface_mode = None
         self.heading_deg = None
         self.awaiting_mode_banner_until = 0.0
         self._unsolicited_banner_mode = None
@@ -148,8 +154,11 @@ class NavigationController:
         now: float,
         frame: PerceptionFrame | None = None,
     ) -> list[ActionIntent]:
-        """Verify or toggle ESC to reach target_mode, closing blocking UI modals first."""
+        """Verify or toggle ESC to reach target_mode, closing blocking UI modals first if switching modes."""
         if now < self.ui_close_grace_until or now < self.respawn_settle_until:
+            return []
+
+        if self.known_interface_mode == target_mode:
             return []
 
         if target_mode == "keyboard" and frame is not None and frame.has_open_ui_window():
@@ -161,9 +170,6 @@ class NavigationController:
                 ]
             return []
 
-        if self.known_interface_mode == target_mode:
-            return []
-
         # If a shop/dialog UI is already open during a Mouse Mode UI state, cursor is active; don't press ESC
         if target_mode == "mouse" and frame is not None and frame.has_open_ui_window() and self.known_interface_mode is None:
             return []
@@ -171,9 +177,9 @@ class NavigationController:
         if now < self.awaiting_mode_banner_until:
             return []
 
-        if (now - self._last_mode_toggle_ts) >= 1.65:
+        if (now - self._last_mode_toggle_ts) >= 2.60:
             self._last_mode_toggle_ts = now
-            self.awaiting_mode_banner_until = now + 1.55
+            self.awaiting_mode_banner_until = now + 2.40
             reason = (
                 f"probe_mode_esc_for_{target_mode}"
                 if self.known_interface_mode is None
@@ -192,10 +198,10 @@ class NavigationController:
         """True only when mode matches target_mode (never execute actions while awaiting ESC banner)."""
         if now < self.ui_close_grace_until or now < self.respawn_settle_until:
             return False
-        if target_mode == "keyboard" and frame is not None and frame.has_open_ui_window():
-            return False
         if self.known_interface_mode == target_mode:
             return True
+        if target_mode == "keyboard" and frame is not None and frame.has_open_ui_window():
+            return False
         if target_mode == "mouse" and frame is not None and frame.has_open_ui_window() and self.known_interface_mode is None:
             return True
         return False

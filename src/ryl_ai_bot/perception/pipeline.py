@@ -7,7 +7,7 @@ import numpy as np
 from ryl_ai_bot.config import BotConfig
 from ryl_ai_bot.models import BotState, Detection, PerceptionFrame, POVClass, UIClass, WorldClass
 from ryl_ai_bot.perception.bytetrack import ByteTracker
-from ryl_ai_bot.perception.capture import compute_mean_luma, get_cursor_showing
+from ryl_ai_bot.perception.capture import GauntletCursorDetector, compute_mean_luma
 from ryl_ai_bot.perception.hud_reader import OpenVinoHudOcr
 from ryl_ai_bot.perception.openvino_yolo import UI_CLASSES, WORLD_CLASSES, OpenVinoYoloDetector
 from ryl_ai_bot.perception.pov_classifier import OpenVinoPovClassifier
@@ -93,6 +93,7 @@ class PerceptionPipeline:
             threads=int(ocr_cfg["threads"]),
         )
         self.tracker = ByteTracker()
+        self.cursor_detector = GauntletCursorDetector()
         self._last_pov_check_ts = -999.0
         self._cached_pov: tuple[POVClass, float] = (POVClass.UNKNOWN, 0.0)
         self._raw_pov_streak_cls: POVClass = POVClass.UNKNOWN
@@ -111,7 +112,7 @@ class PerceptionPipeline:
     ) -> PerceptionFrame:
         fh, fw = bgr.shape[:2]
         luma = compute_mean_luma(bgr)
-        coords = self.hud_ocr.read_coords(bgr, now)
+        coords = None if fast_mode_probe else self.hud_ocr.read_coords(bgr, now)
 
         world_dets: list[Detection] = []
         if not fast_mode_probe and state in WORLD_ACTIVE_STATES:
@@ -181,6 +182,16 @@ class PerceptionPipeline:
                     extra_rois=extra_rois,  # type: ignore[arg-type]
                 )
 
+        cursor_vis: bool | None = None
+        if not fast_mode_probe and state in (
+            BotState.MAINTENANCE_OPEN_MERCHANT,
+            BotState.MAINTENANCE_REPAIR_ALL,
+            BotState.MAINTENANCE_BUY_GOLD_1B,
+            BotState.TELEPORT_ADDON_KEEP,
+            BotState.TRAVEL_WASD_TO_SPOT,
+        ):
+            cursor_vis = self.cursor_detector.is_visible(bgr)
+
         return PerceptionFrame(
             timestamp=now,
             frame_width=fw,
@@ -190,7 +201,7 @@ class PerceptionPipeline:
             gold=gold,
             pov=pov,
             pov_confidence=pov_conf,
-            cursor_showing=get_cursor_showing(),
+            cursor_showing=cursor_vis,
             world_detections=world_dets,
             ui_detections=ui_dets,
         )

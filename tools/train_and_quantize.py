@@ -170,11 +170,25 @@ def train_pov_cnn(data_root: str, epochs: int, out_dir: Path) -> None:
         # Daytime GROUND_TOO_HIGH: lower grass field stretched across 3D viewport
         grass_only = cv2.resize(im800[260:436, 0:800], (800, 600), interpolation=cv2.INTER_LINEAR)
         samples.append((prep_rgb(grass_only), 2))
-        # Open-horizon SKY_TOO_LOW only (NEVER use town buildings or tall uphill trees as sky!)
-        sky_top = cv2.resize(im800[0:120, 240:800], (800, 455), interpolation=cv2.INTER_LINEAR)
-        gnd_strip = cv2.resize(im800[245:320, 0:800], (800, 145), interpolation=cv2.INTER_LINEAR)
-        sky_heavy = np.vstack([sky_top, gnd_strip])
-        samples.append((prep_rgb(sky_heavy), 0))
+        # Progressive open-horizon SKY_TOO_LOW ("mendongak ke atas") across daytime horizon y=205..410
+        for sky_h in (205, 250, 305, 365, 420):
+            sky_top = cv2.resize(im800[0:105, 240:800], (800, sky_h), interpolation=cv2.INTER_LINEAR)
+            gnd_strip = cv2.resize(im800[215:365, 0:800], (800, 600 - sky_h), interpolation=cv2.INTER_LINEAR)
+            samples.append((prep_rgb(np.vstack([sky_top, gnd_strip])), 0))
+
+    # Also synthesize progressive night SKY_TOO_LOW (y=205..340) from W6_sky_too_low + W6_ideal_pov
+    night_ideal_paths = sorted((root / "W6_ideal_pov").glob("*.png"))
+    night_sky_paths = sorted((root / "W6_sky_too_low").glob("*.png"))
+    if night_ideal_paths and night_sky_paths:
+        for idx, n_sky_p in enumerate(night_sky_paths):
+            n_sky = cv2.imread(str(n_sky_p))
+            n_ideal = cv2.imread(str(night_ideal_paths[idx % len(night_ideal_paths)]))
+            if n_sky is None or n_ideal is None:
+                continue
+            for sky_h in (205, 255, 315):
+                s_band = cv2.resize(n_sky[0:220, 235:800], (800, sky_h), interpolation=cv2.INTER_LINEAR)
+                g_band = cv2.resize(n_ideal[145:435, 0:800], (800, 600 - sky_h), interpolation=cv2.INTER_LINEAR)
+                samples.append((prep_rgb(np.vstack([s_band, g_band])), 0))
 
     for im800 in town_ideals:
         samples.append((prep_rgb(im800), 1))  # IDEAL_POV (town buildings & uphill trees)
