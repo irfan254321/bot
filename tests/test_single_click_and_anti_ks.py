@@ -7,7 +7,7 @@ from ryl_ai_bot.brain.combat_mouse import FarmPhase, MouseFarmController
 from ryl_ai_bot.brain.hfsm import BotHFSM
 from ryl_ai_bot.config import load_config
 from ryl_ai_bot.db.database import BotDatabase
-from ryl_ai_bot.input.intents import ChatCommandIntent, ClickIntent, TapKeyIntent
+from ryl_ai_bot.input.intents import AutoLootEIntent, ChatCommandIntent, ClickIntent, TapKeyIntent
 from ryl_ai_bot.models import BBox, BotState, CoordReading, Detection, PerceptionFrame, POVClass, WorldClass
 from ryl_ai_bot.perception.bytetrack import ByteTracker
 
@@ -149,7 +149,9 @@ def test_hands_off_auto_chase_survives_damage_occlusion_flee_beyond_leash_and_lo
                 world_detections=[_mob(450, 285, tid=1), _mob(270, 240, tid=2)],
             )
         )
-        assert len(acts_engage) == 1 and isinstance(acts_engage[0], ClickIntent)
+        assert len(acts_engage) == 2
+        assert isinstance(acts_engage[0], AutoLootEIntent) and acts_engage[0].enabled is True
+        assert isinstance(acts_engage[1], ClickIntent)
         assert hfsm.farm.phase == FarmPhase.LOCKED_ATTACK
 
         # 2. Big damage numbers hide mob #1 body for 1.5s while central 64px mob_hp_bar is active -> ZERO actions
@@ -248,13 +250,15 @@ def test_gold_first_priority_idle_return_to_596_1845_and_setweather_50():
         hfsm = BotHFSM(cfg, db)
         assert hfsm._spot_center().x == 596.0 and hfsm._spot_center().y == 1845.0
 
-        # 1. Daylight brightness (mean_luma=72.0 >= 48.0) triggers /setweather 50 to restore night mode
+        # 1. Farming activates continuous E, then daylight brightness pauses E right before /setweather 50 and resumes E after
         hfsm.nav.known_interface_mode = "mouse"
-        hfsm.step(PerceptionFrame(timestamp=1.0, coords=CoordReading(596, 1845, 0.99)))
+        hfsm.step(PerceptionFrame(timestamp=0.5, coords=CoordReading(596, 1845, 0.99)))
         assert hfsm.state == BotState.FARM_MOUSE
+        acts_on = hfsm.step(PerceptionFrame(timestamp=1.0, coords=CoordReading(596, 1845, 0.99), mean_luma=32.0))
+        assert any(isinstance(a, AutoLootEIntent) and a.enabled is True for a in acts_on)
         acts_weather = hfsm.step(PerceptionFrame(timestamp=1.2, coords=CoordReading(596, 1845, 0.99), mean_luma=72.0))
-        assert len(acts_weather) == 1
-        assert isinstance(acts_weather[0], ChatCommandIntent) and acts_weather[0].command == "/setweather 50"
+        assert any(isinstance(a, AutoLootEIntent) and a.enabled is False for a in acts_weather)
+        assert any(isinstance(a, ChatCommandIntent) and a.command == "/setweather 50" for a in acts_weather)
 
         # 2. Gold-First in SCAN: both a monster AND distant gold bags (~145px from feet, like Gambar 2) are visible ->
         #    MUST walk to gold bag FIRST instead of clicking the monster!

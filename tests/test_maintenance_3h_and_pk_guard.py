@@ -9,6 +9,7 @@ from ryl_ai_bot.config import load_config
 from ryl_ai_bot.db.database import BotDatabase
 from ryl_ai_bot.input.ahk_client import format_ahk_command
 from ryl_ai_bot.input.intents import (
+    AutoLootEIntent,
     ChatCommandIntent,
     ClickIntent,
     DoubleClickIntent,
@@ -45,17 +46,53 @@ def test_pk_death_double_click_skips_maintenance_when_under_3h_and_triggers_10m_
 
         hfsm = BotHFSM(cfg, db)
         hfsm.transition(BotState.FARM_MOUSE, t0)
+        hfsm.nav.known_interface_mode = "mouse"
 
-        # 1st PK death -> Double-click respawn -> town -> skips maintenance -> TELEPORT_ADDON_KEEP
+        # False stray corpse away from self (160, 220) or single-frame glitch NEVER triggers DEAD_RESPAWN
         hfsm.step(
             PerceptionFrame(
-                timestamp=t0 + 1.0,
+                timestamp=t0 + 0.5,
+                coords=CoordReading(625, 1789, 0.99),
+                world_detections=[_world(WorldClass.PLAYER_CORPSE, 160, 220)],
+            )
+        )
+        assert hfsm.state == BotState.FARM_MOUSE
+        hfsm.step(
+            PerceptionFrame(
+                timestamp=t0 + 0.7,
                 coords=CoordReading(625, 1789, 0.99),
                 world_detections=[_world(WorldClass.PLAYER_CORPSE, 400, 312)],
             )
         )
+        assert hfsm.state == BotState.FARM_MOUSE
+
+        # 1st real PK death (3 consecutive centered corpse frames without standing self) -> DEAD_RESPAWN
+        for j in range(3):
+            hfsm.step(
+                PerceptionFrame(
+                    timestamp=t0 + 1.0 + j * 0.1,
+                    coords=CoordReading(625, 1789, 0.99),
+                    world_detections=[_world(WorldClass.PLAYER_CORPSE, 400, 312)],
+                )
+            )
         assert hfsm.state == BotState.DEAD_RESPAWN
-        acts_dead = hfsm.step(PerceptionFrame(timestamp=t0 + 2.0, coords=CoordReading(625, 1789, 0.99)))
+
+        # If coordinates keep moving (>= 2 units -> alive & walking!), DEAD_RESPAWN aborts back to FARM_MOUSE
+        hfsm.step(PerceptionFrame(timestamp=t0 + 1.4, coords=CoordReading(625, 1789, 0.99)))
+        hfsm.step(PerceptionFrame(timestamp=t0 + 1.6, coords=CoordReading(625, 1793, 0.99)))
+        assert hfsm.state == BotState.FARM_MOUSE
+
+        # Re-enter real static death (coords do not move) -> Double-click respawn -> town -> TELEPORT_ADDON_KEEP
+        for j in range(3):
+            hfsm.step(
+                PerceptionFrame(
+                    timestamp=t0 + 2.0 + j * 0.1,
+                    coords=CoordReading(625, 1789, 0.99),
+                    world_detections=[_world(WorldClass.PLAYER_CORPSE, 400, 312)],
+                )
+            )
+        assert hfsm.state == BotState.DEAD_RESPAWN
+        acts_dead = hfsm.step(PerceptionFrame(timestamp=t0 + 3.6, coords=CoordReading(625, 1789, 0.99)))
         assert any(isinstance(a, DoubleClickIntent) for a in acts_dead)
 
         # Spawned in city (1075, 2631)
@@ -68,13 +105,14 @@ def test_pk_death_double_click_skips_maintenance_when_under_3h_and_triggers_10m_
         for i in range(3):
             ts = t0 + 20.0 + i * 10.0
             hfsm.transition(BotState.FARM_MOUSE, ts)
-            hfsm.step(
-                PerceptionFrame(
-                    timestamp=ts + 1.0,
-                    coords=CoordReading(625, 1789, 0.99),
-                    world_detections=[_world(WorldClass.PLAYER_CORPSE, 400, 312)],
+            for j in range(3):
+                hfsm.step(
+                    PerceptionFrame(
+                        timestamp=ts + 1.0 + j * 0.1,
+                        coords=CoordReading(625, 1789, 0.99),
+                        world_detections=[_world(WorldClass.PLAYER_CORPSE, 400, 312)],
+                    )
                 )
-            )
             hfsm.step(PerceptionFrame(timestamp=ts + 2.0, coords=CoordReading(1075, 2631, 0.99)))
 
         assert hfsm.state == BotState.PK_COOLDOWN_10M
@@ -244,8 +282,11 @@ def test_full_3h_maintenance_repair_and_right_click_gold_coin_1b(tmp_path: Path)
 def test_ahk_bridge_protocol_and_wire_formatting():
     cfg = load_config("config/bot_800x600.yaml")
     ahk_src = Path("ahk/vm_input_bridge.ahk").read_text(encoding="utf-8")
-    for token in ("NPC_CLICK", "DOUBLE_CLICK", "MMB_YAW", "MMB_PITCH", "MOUSE_LOOK", "UNSTICK_STRAFE_JUMP", "CHAT_CMD"):
+    for token in ("NPC_CLICK", "DOUBLE_CLICK", "MMB_YAW", "MMB_PITCH", "MOUSE_LOOK", "UNSTICK_STRAFE_JUMP", "CHAT_CMD", "AUTO_E"):
         assert token in ahk_src
+
+    assert format_ahk_command(AutoLootEIntent(enabled=True), cfg) == "AUTO_E|ON"
+    assert format_ahk_command(AutoLootEIntent(enabled=False), cfg) == "AUTO_E|OFF"
 
     assert format_ahk_command(NpcClickIntent(x=420, y=300), cfg) == "NPC_CLICK|420|300|85|95"
     assert format_ahk_command(DoubleClickIntent(x=400, y=300), cfg) == "DOUBLE_CLICK|400|300|75"

@@ -10,6 +10,7 @@ from typing import Protocol
 from ryl_ai_bot.config import BotConfig
 from ryl_ai_bot.input.intents import (
     ActionIntent,
+    AutoLootEIntent,
     ChatCommandIntent,
     ClickIntent,
     DoubleClickIntent,
@@ -66,6 +67,8 @@ def format_ahk_command(intent: ActionIntent, cfg: BotConfig) -> str | None:
     if isinstance(intent, ChatCommandIntent):
         clean_cmd = intent.command.replace("|", " ").strip()
         return f"CHAT_CMD|{clean_cmd}"
+    if isinstance(intent, AutoLootEIntent):
+        return f"AUTO_E|{'ON' if intent.enabled else 'OFF'}"
     return None
 
 

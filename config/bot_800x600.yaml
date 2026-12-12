@@ -126,6 +126,7 @@ farming:
   combat_unengaged_timeout_sec: 9.0
   combat_max_lock_sec: 38.0
   combat_post_kill_wait_sec: 2.6
+  gold_bag_walk_conf: 0.45
   loot_min_duration_sec: 1.4
   loot_press_e_duration_sec: 8.5
   loot_e_interval_sec: 0.20

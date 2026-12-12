@@ -198,6 +198,7 @@ class BotRuntimeEngine:
                     break
                 if "pause" in triggers:
                     self.hfsm.paused = not self.hfsm.paused
+                    self.hfsm.auto_loot_e_active = False
                     self.driver.release_all()
                     beep_cue(660 if self.hfsm.paused else 990, 90)
                     logger.info("Bot paused=%s", self.hfsm.paused)
@@ -208,6 +209,9 @@ class BotRuntimeEngine:
 
                 require_focus = bool(self.cfg.vm_display.get("require_focus", True))
                 if self.live and require_focus and not self.window_guard.is_game_focused():
+                    if self.hfsm.auto_loot_e_active:
+                        self.hfsm.auto_loot_e_active = False
+                        self.driver.release_all()
                     if (now - self._last_focus_log_ts) >= 3.0:
                         self._last_focus_log_ts = now
                         _, fg_title, fg_proc = self.window_guard.get_foreground_info()

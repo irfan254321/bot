@@ -101,8 +101,11 @@ class MouseFarmController:
         ]
 
         bags: list[tuple[float, Detection]] = []
+        min_walk_conf = float(self.cfg.farming.get("gold_bag_walk_conf", 0.45))
         for bag in frame.find_world(WorldClass.GOLD_BAG):
-            if bag.confidence < 0.30:
+            if bag.confidence < min_walk_conf:
+                continue
+            if bag.bbox.cy < 185.0:
                 continue
             dist_feet = math.hypot(bag.bbox.cx - feet.x, bag.bbox.cy - feet.y)
             if dist_feet > scan_r:
@@ -386,7 +389,7 @@ class MouseFarmController:
                 self.initial_bag_positions = [
                     Point2D(b.bbox.cx, b.bbox.cy)
                     for b in frame.find_world(WorldClass.GOLD_BAG)
-                    if b.confidence >= 0.35
+                    if b.confidence >= float(self.cfg.farming.get("gold_bag_walk_conf", 0.45))
                 ]
                 self.lock_start_coords = cur_coords
                 self.last_obs_coords = cur_coords

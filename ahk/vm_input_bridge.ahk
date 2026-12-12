@@ -26,16 +26,20 @@ SetWinDelay -1
 ;   KEY_UP|<key>
 ;   UNSTICK_STRAFE_JUMP|<strafe_key>|<hold_ms>
 ;   CHAT_CMD|<text>
+;   AUTO_E|ON|OFF
 ;   RELEASE_ALL
 ;   QUIT
 ; =============================================================================
 
 global gHeldKeys := Map()
 global gHeldButtons := Map()
+global gAutoLootE := false
+global gInCommand := false
 global gStdIn := FileOpen("*", "r", "UTF-8")
 global gStdOut := FileOpen("*", "w", "UTF-8")
 
 OnExit(CleanupAllInputs)
+SetTimer(AutoLootETick, 125)
 WriteReply("READY|AHK_V2")
 
 while true {
@@ -62,9 +66,12 @@ while true {
         break
     }
     try {
+        gInCommand := true
         resp := HandleCommand(line)
+        gInCommand := false
         WriteReply(resp)
     } catch as err {
+        gInCommand := false
         WriteReply("ERR|" . StrReplace(err.Message, "`n", " "))
     }
 }
@@ -106,6 +113,21 @@ ReleaseHeldKeys() {
         try SendEvent("{" . key . " up}")
     }
     gHeldKeys.Clear()
+}
+
+AutoLootETick() {
+    global gAutoLootE, gInCommand
+    if (!gAutoLootE || gInCommand) {
+        return
+    }
+    if !(WinActive("ahk_exe Minia.exe") || WinActive("Risk Your Life") || WinActive("ahk_exe Client.exe")) {
+        return
+    }
+    try {
+        SendEvent("{e down}")
+        Sleep 22
+        SendEvent("{e up}")
+    }
 }
 
 DoRelativeDrag(sx, sy, dx, dy, steps) {
@@ -150,6 +172,12 @@ HandleCommand(line) {
         return "OK|RELEASE_ALL"
     }
 
+    if (cmd = "AUTO_E" && parts.Length >= 2) {
+        global gAutoLootE
+        gAutoLootE := (StrUpper(Trim(parts[2])) = "ON")
+        return "OK|AUTO_E|" . (gAutoLootE ? "ON" : "OFF")
+    }
+
     if (cmd = "MOVE" && parts.Length >= 3) {
         x := Integer(parts[2])
         y := Integer(parts[3])
@@ -160,6 +188,8 @@ HandleCommand(line) {
     ; Hover-Settle Click for 3D DirectX NPCs:
     ; Move -> smooth hover sweep (+3px/-3px via mouse_event) -> wait hoverMs for '...' raycast -> left click
     if (cmd = "NPC_CLICK" && parts.Length >= 5) {
+        global gAutoLootE
+        gAutoLootE := false
         x := Integer(parts[2])
         y := Integer(parts[3])
         hoverMs := Max(60, Integer(parts[4]))
@@ -203,6 +233,8 @@ HandleCommand(line) {
     }
 
     if (cmd = "DOUBLE_CLICK" && parts.Length >= 4) {
+        global gAutoLootE
+        gAutoLootE := false
         x := Integer(parts[2])
         y := Integer(parts[3])
         holdMs := Max(15, Integer(parts[4]))
@@ -314,6 +346,8 @@ HandleCommand(line) {
     }
 
     if (cmd = "CHAT_CMD" && parts.Length >= 2) {
+        global gAutoLootE
+        gAutoLootE := false
         text := parts[2]
         ReleaseHeldKeys()
         Sleep 250
@@ -330,7 +364,8 @@ HandleCommand(line) {
 }
 
 CleanupAllInputs(reason := "", code := 0) {
-    global gHeldKeys, gHeldButtons
+    global gHeldKeys, gHeldButtons, gAutoLootE
+    gAutoLootE := false
     ReleaseHeldKeys()
     for btn, _ in gHeldButtons {
         try Click(btn . " Up")

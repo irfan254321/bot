@@ -86,3 +86,8 @@ class ChatCommandIntent(ActionIntent):
 @dataclass(slots=True)
 class ReleaseAllIntent(ActionIntent):
     pass
+
+
+@dataclass(slots=True)
+class AutoLootEIntent(ActionIntent):
+    enabled: bool = True

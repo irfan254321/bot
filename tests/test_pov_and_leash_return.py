@@ -52,8 +52,9 @@ def test_pov_pitch_correction_and_wasd_leash_return():
                 pov=POVClass.SKY_TOO_LOW,
             )
         )
-        assert len(acts_sky) == 1
-        assert isinstance(acts_sky[0], MmbPitchIntent) and acts_sky[0].dy > 0
+        assert len(acts_sky) == 2
+        assert acts_sky[0].enabled is True
+        assert isinstance(acts_sky[1], MmbPitchIntent) and acts_sky[1].dy > 0
 
         # 2. GROUND_TOO_HIGH (Gambar 14) -> MmbPitchIntent(-dy)
         acts_ground = hfsm.step(

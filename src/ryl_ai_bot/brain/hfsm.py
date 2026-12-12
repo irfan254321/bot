@@ -7,7 +7,7 @@ from ryl_ai_bot.brain.navigation_wasd import NavigationController
 from ryl_ai_bot.brain.town_maintenance import TownMaintenanceController
 from ryl_ai_bot.config import BotConfig
 from ryl_ai_bot.db.database import BotDatabase
-from ryl_ai_bot.input.intents import ActionIntent, ChatCommandIntent, DoubleClickIntent
+from ryl_ai_bot.input.intents import ActionIntent, AutoLootEIntent, ChatCommandIntent, DoubleClickIntent
 from ryl_ai_bot.models import BotState, PerceptionFrame, Point2D, UIClass, WorldClass
 
 
@@ -28,14 +28,46 @@ class BotHFSM:
         self.last_respawn_click_ts: float = -999.0
         self.last_kill_cmd_ts: float = -999.0
         self.last_weather_cmd_ts: float = -999.0
+        self.auto_loot_e_active: bool = False
+        self._corpse_confirm_streak: int = 0
+        self._dead_enter_coords: Point2D | None = None
+        self._dead_last_corpse_ts: float = 0.0
+        self._dead_clicks_sent: int = 0
         self.leash_recoveries: int = 0
         self.paused: bool = False
+
+    def _set_auto_loot_e(self, enabled: bool, reason: str) -> list[ActionIntent]:
+        if self.auto_loot_e_active == enabled:
+            return []
+        self.auto_loot_e_active = enabled
+        return [AutoLootEIntent(enabled=enabled, reason=reason)]
+
+    def _has_centered_self_corpse(self, frame: PerceptionFrame) -> bool:
+        """Require centered PLAYER_CORPSE (conf >= 0.62) without a standing PLAYER on top of self."""
+        px, py = self.cfg.farming.get("player_center", [400, 312])
+        min_conf = float(self.cfg.pk_guard.get("corpse_conf_threshold", 0.62))
+        corpse_near_self = any(
+            d.confidence >= min_conf and Point2D(d.bbox.cx, d.bbox.cy).distance_to(Point2D(float(px), float(py))) <= 95.0
+            for d in frame.find_world(WorldClass.PLAYER_CORPSE)
+        )
+        if not corpse_near_self:
+            return False
+        standing_self = any(
+            d.confidence >= 0.65 and Point2D(d.bbox.cx, d.bbox.cy).distance_to(Point2D(float(px), float(py))) <= 65.0
+            for d in frame.find_world(WorldClass.PLAYER)
+        )
+        return not standing_self
 
     def transition(self, new_state: BotState, now: float, reason: str = "") -> None:
         if new_state == self.state:
             return
         self.state = new_state
         self.state_entered_ts = now
+        self._corpse_confirm_streak = 0
+        if new_state == BotState.DEAD_RESPAWN:
+            self._dead_enter_coords = None
+            self._dead_last_corpse_ts = now
+            self._dead_clicks_sent = 0
         if new_state == BotState.FARM_MOUSE:
             self.farm.reset()
         elif new_state == BotState.MAINTENANCE_WALK_MERCHANT:
@@ -78,11 +110,16 @@ class BotHFSM:
         self.nav.observe_frame(frame)
         coords = Point2D(frame.coords.x, frame.coords.y) if frame.coords else None
 
-        # Global PK / Death Interrupt (except when intentionally waiting on /kill suicide recall)
+        # Global PK / Death Interrupt (must be centered corpse for >= 3 consecutive frames without standing self)
         if self.state not in (BotState.DEAD_RESPAWN, BotState.RECALL_SUICIDE_KILL, BotState.PK_COOLDOWN_10M):
-            if frame.best_world(WorldClass.PLAYER_CORPSE) is not None:
-                self.transition(BotState.DEAD_RESPAWN, now, "player_corpse_detected")
-                return self.nav.release_walk("dead_stop")
+            if self._has_centered_self_corpse(frame):
+                self._corpse_confirm_streak += 1
+                need_frames = int(self.cfg.pk_guard.get("corpse_confirm_frames", 3))
+                if self._corpse_confirm_streak >= need_frames:
+                    self.transition(BotState.DEAD_RESPAWN, now, "player_corpse_detected")
+                    return self._set_auto_loot_e(False, "dead_stop_e") + self.nav.release_walk("dead_stop")
+            else:
+                self._corpse_confirm_streak = 0
 
         if self.state == BotState.BOOT_CALIBRATE:
             if coords is None:
@@ -118,11 +155,28 @@ class BotHFSM:
                     self.transition(BotState.PK_COOLDOWN_10M, now, "pk_over_3_deaths")
                 else:
                     self.transition(BotState.TOWN_DECIDER, now, "respawned_in_city")
+                return self._set_auto_loot_e(False, "respawn_stop_e")
+
+            # Recovery guard: a real dead corpse cannot walk — if coordinates move >= 2 units or corpse vanishes after 3 tries, abort!
+            if coords is not None and not (frame.coords and frame.coords.is_predicted):
+                if self._dead_enter_coords is None:
+                    self._dead_enter_coords = coords
+                elif self._dead_enter_coords.distance_to(coords) >= 2.0:
+                    self.transition(BotState.FARM_MOUSE, now, "false_dead_coords_moved")
+                    return self._set_auto_loot_e(False, "recover_from_false_dead")
+
+            if self._has_centered_self_corpse(frame):
+                self._dead_last_corpse_ts = now
+            elif self._dead_clicks_sent >= 3 and (now - self._dead_last_corpse_ts) >= 2.0:
+                self.transition(BotState.FARM_MOUSE, now, "false_dead_corpse_gone")
                 return []
 
             if (now - self.last_respawn_click_ts) >= 2.0:
                 self.last_respawn_click_ts = now
-                return [DoubleClickIntent(x=400, y=300, hold_ms=75, reason="dead_double_left_click_respawn")]
+                self._dead_clicks_sent += 1
+                return self._set_auto_loot_e(False, "dead_click_stop_e") + [
+                    DoubleClickIntent(x=400, y=300, hold_ms=75, reason="dead_double_left_click_respawn")
+                ]
             return []
 
         if self.state == BotState.PK_COOLDOWN_10M:
@@ -226,7 +280,7 @@ class BotHFSM:
                 self.maint.trigger_reason = reason
                 self.force_maintenance_requested = False
                 self.transition(BotState.RECALL_SUICIDE_KILL, now, reason)
-                return self.nav.release_walk("recall_stop")
+                return self._set_auto_loot_e(False, "stop_e_before_kill") + self.nav.release_walk("recall_stop")
 
             leash_r = float(self.cfg.navigation.get("leash_radius", 75.0))
             hard_leash_r = float(self.cfg.navigation.get("hard_leash_radius", 145.0))
@@ -237,17 +291,17 @@ class BotHFSM:
                 if dist_spot > hard_leash_r or (self.farm.phase == FarmPhase.SCAN and dist_spot > leash_r):
                     self.leash_recoveries += 1
                     self.transition(BotState.LEASH_RETURN_WASD, now, "off_spot_leash_triggered")
-                    return []
+                    return self._set_auto_loot_e(False, "stop_e_for_leash")
                 # If no valid monsters found after sweeping camera, walk back to spot_center (596, 1845)
                 if self.farm.phase == FarmPhase.SCAN and self.farm.idle_sweeps >= max_idle_sweeps and dist_spot > 12.0:
                     self.farm.idle_sweeps = 0
                     self.leash_recoveries += 1
                     self.transition(BotState.LEASH_RETURN_WASD, now, "no_mobs_return_to_spot_596_1845")
-                    return []
+                    return self._set_auto_loot_e(False, "stop_e_for_idle_return")
 
             mode_intents = self.nav.ensure_mode("mouse", now, frame)
             if mode_intents or not self.nav.is_mode_ready("mouse", now, frame):
-                return mode_intents
+                return self._set_auto_loot_e(False, "stop_e_for_mode_sync") + mode_intents
 
             # Lock dark night weather (/setweather 50) automatically whenever daylight brightness appears
             weather_cmd = str(self.cfg.farming.get("weather_command", "/setweather 50")).strip()
@@ -260,9 +314,16 @@ class BotHFSM:
                 and frame.mean_luma >= day_luma_thr
             ):
                 self.last_weather_cmd_ts = now
-                return [ChatCommandIntent(command=weather_cmd, reason="set_night_weather_50")]
+                return self._set_auto_loot_e(False, "stop_e_before_setweather") + [
+                    ChatCommandIntent(command=weather_cmd, reason="set_night_weather_50")
+                ]
 
-            return self.farm.step(frame)
+            # Keep continuous E-loot active throughout farming until /kill or /setweather 50!
+            e_prefix: list[ActionIntent] = []
+            if (now - self.last_weather_cmd_ts) >= 0.85:
+                e_prefix = self._set_auto_loot_e(True, "continuous_farm_e_on")
+
+            return e_prefix + self.farm.step(frame)
 
         if self.state == BotState.RECALL_SUICIDE_KILL:
             if self.nav.is_in_city(coords):
@@ -275,13 +336,15 @@ class BotHFSM:
                     cooldown_triggered_sec=0,
                 )
                 self.transition(BotState.TOWN_DECIDER, now, "suicide_arrived_city")
-                return []
+                return self._set_auto_loot_e(False, "stop_e_in_city")
 
             retry_sec = float(self.cfg.maintenance.get("suicide_retry_sec", 22.0))
             if (now - self.state_entered_ts) >= 0.30 and (now - self.last_kill_cmd_ts) >= retry_sec:
                 self.last_kill_cmd_ts = now
                 cmd = str(self.cfg.maintenance.get("suicide_command", "/kill"))
-                return [ChatCommandIntent(command=cmd, reason="3h_maintenance_recall_kill")]
-            return []
+                return self._set_auto_loot_e(False, "stop_e_before_kill_cmd") + [
+                    ChatCommandIntent(command=cmd, reason="3h_maintenance_recall_kill")
+                ]
+            return self._set_auto_loot_e(False, "stop_e_waiting_kill")
 
         return []
