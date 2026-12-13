@@ -46,6 +46,7 @@ class NavigationController:
         self._unsolicited_banner_mode: str | None = None
         self._unsolicited_banner_streak: int = 0
         self._zero_move_origin: Point2D | None = None
+        self._esc_to_mouse_sent: bool = False
         self.travel_wp_index: int = 0
 
     @property
@@ -70,6 +71,7 @@ class NavigationController:
         self.awaiting_mode_banner_until = 0.0
         self._unsolicited_banner_mode = None
         self._unsolicited_banner_streak = 0
+        self._esc_to_mouse_sent = False
         self.respawn_settle_until = max(self.respawn_settle_until, now + settle_sec)
         self.reset_motion(now)
 
@@ -108,15 +110,20 @@ class NavigationController:
             if self.is_awaiting_mode_banner or self.known_interface_mode is None:
                 self.known_interface_mode = detected_mode
                 self.awaiting_mode_banner_until = 0.0
+                self._esc_to_mouse_sent = False
                 self._unsolicited_banner_mode = None
                 self._unsolicited_banner_streak = 0
-            elif detected_mode != self.known_interface_mode and detected_conf >= 0.78:
+            elif (
+                not self._holding_w
+                and detected_mode != self.known_interface_mode
+                and detected_conf >= 0.85
+            ):
                 if self._unsolicited_banner_mode == detected_mode:
                     self._unsolicited_banner_streak += 1
                 else:
                     self._unsolicited_banner_mode = detected_mode
                     self._unsolicited_banner_streak = 1
-                if self._unsolicited_banner_streak >= 2:
+                if self._unsolicited_banner_streak >= 3:
                     self.known_interface_mode = detected_mode
                     self._unsolicited_banner_mode = None
                     self._unsolicited_banner_streak = 0
@@ -154,39 +161,56 @@ class NavigationController:
         now: float,
         frame: PerceptionFrame | None = None,
     ) -> list[ActionIntent]:
-        """Verify or toggle ESC to reach target_mode, closing blocking UI modals first if switching modes."""
+        """Switch Mouse->Keyboard via W (0 ESC!) and Keyboard->Mouse via deterministic W->ESC once."""
         if now < self.ui_close_grace_until or now < self.respawn_settle_until:
             return []
 
         if self.known_interface_mode == target_mode:
+            self._esc_to_mouse_sent = False
             return []
 
-        if target_mode == "keyboard" and frame is not None and frame.has_open_ui_window():
-            if (now - self._last_mode_toggle_ts) >= 0.65:
-                self._last_mode_toggle_ts = now
-                self.ui_close_grace_until = now + 0.50
-                return self.release_walk("release_before_close_ui") + [
-                    TapKeyIntent(key="esc", hold_ms=55, reason="close_open_ui_before_keyboard_mode")
-                ]
-            return []
+        if target_mode == "keyboard":
+            self._esc_to_mouse_sent = False
+            if frame is not None and frame.has_open_ui_window():
+                if (now - self._last_mode_toggle_ts) >= 0.65:
+                    self._last_mode_toggle_ts = now
+                    self.ui_close_grace_until = now + 0.50
+                    return self.release_walk("release_before_close_ui") + [
+                        TapKeyIntent(key="esc", hold_ms=55, reason="close_open_ui_before_keyboard_mode")
+                    ]
+                return []
+            # In RYL, pressing W (WASD) natively switches Mouse Mode -> Keyboard Mode without pressing ESC!
+            self.known_interface_mode = "keyboard"
+            self.awaiting_mode_banner_until = 0.0
+            self.ui_close_grace_until = now + 0.18
+            return [TapKeyIntent(key="w", hold_ms=55, reason="switch_to_keyboard_wasd")]
 
-        # If a shop/dialog UI is already open during a Mouse Mode UI state, cursor is active; don't press ESC
-        if target_mode == "mouse" and frame is not None and frame.has_open_ui_window() and self.known_interface_mode is None:
+        # target_mode == "mouse" (spot farming ONLY)
+        if frame is not None and frame.has_open_ui_window() and self.known_interface_mode is None:
             return []
 
         if now < self.awaiting_mode_banner_until:
             return []
 
+        # If mode is unknown at start, tap W first so client is deterministically in Keyboard Mode (never blind ESC spam)
+        if self.known_interface_mode is None:
+            self.known_interface_mode = "keyboard"
+            self._esc_to_mouse_sent = False
+            self.ui_close_grace_until = now + 0.22
+            return [TapKeyIntent(key="w", hold_ms=55, reason="reset_to_keyboard_before_mouse")]
+
+        # We already pressed W -> ESC and 2.4s passed without Keyboard banner -> finalize as Mouse Mode cleanly (no loop!)
+        if self._esc_to_mouse_sent:
+            self._esc_to_mouse_sent = False
+            self.known_interface_mode = "mouse"
+            return []
+
         if (now - self._last_mode_toggle_ts) >= 2.60:
             self._last_mode_toggle_ts = now
+            self._esc_to_mouse_sent = True
             self.awaiting_mode_banner_until = now + 2.40
-            reason = (
-                f"probe_mode_esc_for_{target_mode}"
-                if self.known_interface_mode is None
-                else f"switch_to_{target_mode}"
-            )
-            prefix = self.release_walk("stop_walk_for_mode_switch") if target_mode == "mouse" else []
-            return prefix + [TapKeyIntent(key="esc", hold_ms=55, reason=reason)]
+            prefix = self.release_walk("stop_walk_for_mode_switch")
+            return prefix + [TapKeyIntent(key="esc", hold_ms=55, reason="switch_to_mouse")]
         return []
 
     def is_mode_ready(

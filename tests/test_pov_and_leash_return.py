@@ -84,21 +84,19 @@ def test_pov_pitch_correction_and_wasd_leash_return():
         hfsm.step(PerceptionFrame(timestamp=13.8, coords=CoordReading(598, 1844, 0.99)))
         assert hfsm.farm.phase == FarmPhase.SCAN
 
-        # 5. Extreme drift > 145 units (820, 1845) -> LEASH_RETURN_WASD -> toggle ESC -> walk WASD -> return
+        # 5. Extreme drift > 145 units (820, 1845) -> LEASH_RETURN_WASD -> tap W to enter Keyboard Mode (0 ESC!) -> walk WASD -> return
         hfsm.step(PerceptionFrame(timestamp=14.0, coords=CoordReading(820, 1845, 0.99)))
         assert hfsm.state == BotState.LEASH_RETURN_WASD
 
         acts_mode = hfsm.step(PerceptionFrame(timestamp=14.2, coords=CoordReading(820, 1845, 0.99)))
-        assert any(isinstance(a, TapKeyIntent) and a.key == "esc" for a in acts_mode)
+        assert any(isinstance(a, TapKeyIntent) and a.key == "w" and a.reason == "switch_to_keyboard_wasd" for a in acts_mode)
+        assert not any(isinstance(a, TapKeyIntent) and a.key == "esc" for a in acts_mode)
 
-        # Simulate keyboard banner observed and walking back to spot center (also fixes GROUND_TOO_HIGH via MouseLook)
-        kb_banner = Detection(label=UIClass.BANNER_MODE_KEYBOARD.value, confidence=0.95, bbox=BBox(260, 45, 540, 95))
         acts_walk = hfsm.step(
             PerceptionFrame(
                 timestamp=14.5,
                 coords=CoordReading(820, 1845, 0.99),
                 pov=POVClass.GROUND_TOO_HIGH,
-                ui_detections=[kb_banner],
             )
         )
         assert any(isinstance(a, HoldKeyIntent) and a.key == "w" and a.hold for a in acts_walk)
@@ -146,46 +144,35 @@ def test_unknown_boot_mode_probes_esc_and_verifies_banner():
         hfsm.transition(BotState.FARM_MOUSE, 1.0)
         assert hfsm.nav.known_interface_mode is None
 
-        # Unknown mode -> probes ESC instead of clicking mobs blindly in Keyboard Mode
+        # 1. Unknown boot mode -> deterministic W tap first (guarantees Keyboard Mode without blind ESC loop)
         acts1 = hfsm.step(PerceptionFrame(timestamp=1.1, coords=CoordReading(625, 1790, 0.99)))
         assert len(acts1) == 1
-        assert isinstance(acts1[0], TapKeyIntent) and acts1[0].key == "esc"
-        assert hfsm.nav.known_interface_mode is None
+        assert isinstance(acts1[0], TapKeyIntent) and acts1[0].key == "w"
+        assert hfsm.nav.known_interface_mode == "keyboard"
+
+        # 2. After short settle (>= 0.22s), sends single ESC to enter Mouse Mode
+        acts2 = hfsm.step(PerceptionFrame(timestamp=1.4, coords=CoordReading(625, 1790, 0.99)))
+        assert len(acts2) == 1 and isinstance(acts2[0], TapKeyIntent) and acts2[0].key == "esc"
         assert hfsm.nav.is_awaiting_mode_banner
 
-        # While awaiting banner (< 1.55s), bot does NOT spam ESC every tick
-        acts_wait = hfsm.step(PerceptionFrame(timestamp=1.8, coords=CoordReading(625, 1790, 0.99)))
+        # While awaiting banner, bot does NOT spam ESC every tick
+        acts_wait = hfsm.step(PerceptionFrame(timestamp=2.2, coords=CoordReading(625, 1790, 0.99)))
         assert acts_wait == []
-
-        # Keyboard banner pops up -> still not mouse mode, toggles ESC once more after cooldown (>= 2.6s)
-        kb_banner = Detection(label=UIClass.BANNER_MODE_KEYBOARD.value, confidence=0.92, bbox=BBox(260, 40, 540, 85))
-        hfsm.step(
-            PerceptionFrame(
-                timestamp=1.9,
-                coords=CoordReading(625, 1790, 0.99),
-                ui_detections=[kb_banner],
-            )
-        )
-        assert hfsm.nav.known_interface_mode == "keyboard"
-        assert not hfsm.nav.is_awaiting_mode_banner
-
-        acts2 = hfsm.step(PerceptionFrame(timestamp=3.8, coords=CoordReading(625, 1790, 0.99)))
-        assert len(acts2) == 1 and isinstance(acts2[0], TapKeyIntent) and acts2[0].key == "esc"
 
         # Mouse banner pops up -> mode locked; MMB/cursor jitter never wipes known mode
         m_banner = Detection(label=UIClass.BANNER_MODE_MOUSE.value, confidence=0.94, bbox=BBox(260, 40, 540, 85))
         hfsm.step(
             PerceptionFrame(
-                timestamp=4.0,
+                timestamp=2.4,
                 coords=CoordReading(625, 1790, 0.99),
                 ui_detections=[m_banner],
             )
         )
         assert hfsm.nav.known_interface_mode == "mouse"
 
-        # False banner outside top-center or single-frame unsolicited flicker never flips locked mouse mode
+        # False banner outside top-center or single/double unsolicited flicker never flips locked mouse mode
         off_pos_kb = Detection(label=UIClass.BANNER_MODE_KEYBOARD.value, confidence=0.96, bbox=BBox(400, 240, 620, 275))
-        one_frame_kb = Detection(label=UIClass.BANNER_MODE_KEYBOARD.value, confidence=0.85, bbox=BBox(280, 60, 510, 93))
+        one_frame_kb = Detection(label=UIClass.BANNER_MODE_KEYBOARD.value, confidence=0.88, bbox=BBox(280, 60, 510, 93))
         hfsm.nav.observe_frame(PerceptionFrame(timestamp=5.0, ui_detections=[off_pos_kb]))
         assert hfsm.nav.known_interface_mode == "mouse"
         hfsm.nav.observe_frame(PerceptionFrame(timestamp=5.2, ui_detections=[one_frame_kb]))
@@ -254,9 +241,11 @@ def test_post_kill_respawn_settle_zero_move_self_heal_and_pov_2frame_consensus()
         # Still inside 2.0s respawn settle window -> waits without firing ESC prematurely
         acts_wait = hfsm.step(PerceptionFrame(timestamp=200_116.2, coords=CoordReading(1081, 2634, 0.99)))
         assert acts_wait == []
-        # After settle window (>200_117.0s) -> sends single clean switch_to_keyboard ESC
+        # After settle window (>200_117.0s) -> taps W (WASD) to enter Keyboard Mode cleanly with ZERO ESC!
         acts_probe = hfsm.step(PerceptionFrame(timestamp=200_117.2, coords=CoordReading(1081, 2634, 0.99)))
-        assert any(isinstance(a, TapKeyIntent) and a.key == "esc" and a.reason == "switch_to_keyboard" for a in acts_probe)
+        assert any(isinstance(a, TapKeyIntent) and a.key == "w" and a.reason == "switch_to_keyboard_wasd" for a in acts_probe)
+        assert not any(isinstance(a, TapKeyIntent) and a.key == "esc" for a in acts_probe)
+        assert hfsm.nav.known_interface_mode == "keyboard"
     finally:
         db.close()
 
