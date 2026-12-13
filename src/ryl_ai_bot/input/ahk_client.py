@@ -44,7 +44,8 @@ def format_ahk_command(intent: ActionIntent, cfg: BotConfig) -> str | None:
     if isinstance(intent, NpcClickIntent):
         hover_ms = int(intent.hover_ms or ahk_cfg.get("npc_hover_settle_ms", 85))
         hold_ms = int(intent.hold_ms or ahk_cfg.get("npc_click_hold_ms", 95))
-        return f"NPC_CLICK|{int(intent.x)}|{int(intent.y)}|{hover_ms}|{hold_ms}"
+        shift_flag = 1 if intent.hold_shift else 0
+        return f"NPC_CLICK|{int(intent.x)}|{int(intent.y)}|{hover_ms}|{hold_ms}|{shift_flag}"
     if isinstance(intent, DoubleClickIntent):
         return f"DOUBLE_CLICK|{int(intent.x)}|{int(intent.y)}|{int(intent.hold_ms)}"
     if isinstance(intent, ClickIntent):

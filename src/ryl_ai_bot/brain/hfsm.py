@@ -310,9 +310,6 @@ class BotHFSM:
             mode_intents = self.nav.ensure_mode("keyboard", now, frame)
             if mode_intents or not self.nav.is_mode_ready("keyboard", now, frame):
                 return mode_intents
-            tab_off = self.maint.ensure_tab_cursor(frame, False, "disable_tab_cursor_travel")
-            if tab_off:
-                return tab_off
             loop_acts = self._check_anti_loop_watchdog(frame, coords)
             if loop_acts is not None:
                 return loop_acts

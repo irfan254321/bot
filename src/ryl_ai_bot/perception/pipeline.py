@@ -182,16 +182,6 @@ class PerceptionPipeline:
                     extra_rois=extra_rois,  # type: ignore[arg-type]
                 )
 
-        cursor_vis: bool | None = None
-        if not fast_mode_probe and state in (
-            BotState.MAINTENANCE_OPEN_MERCHANT,
-            BotState.MAINTENANCE_REPAIR_ALL,
-            BotState.MAINTENANCE_BUY_GOLD_1B,
-            BotState.TELEPORT_ADDON_KEEP,
-            BotState.TRAVEL_WASD_TO_SPOT,
-        ):
-            cursor_vis = self.cursor_detector.is_visible(bgr)
-
         return PerceptionFrame(
             timestamp=now,
             frame_width=fw,
@@ -201,7 +191,7 @@ class PerceptionPipeline:
             gold=gold,
             pov=pov,
             pov_confidence=pov_conf,
-            cursor_showing=cursor_vis,
+            cursor_showing=None,
             world_detections=world_dets,
             ui_detections=ui_dets,
         )

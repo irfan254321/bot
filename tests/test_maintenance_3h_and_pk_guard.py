@@ -152,33 +152,21 @@ def test_full_3h_maintenance_repair_and_right_click_gold_coin_1b(tmp_path: Path)
         hfsm.step(PerceptionFrame(timestamp=t0 + 16.6, coords=CoordReading(1075, 2631, 0.99)))
         assert hfsm.state == BotState.MAINTENANCE_WALK_MERCHANT
 
-        # Arrives at General Items Merchant (991, 2669) in Keyboard Mode -> stays in Keyboard Mode & toggles Tab 1x!
+        # Arrives at General Items Merchant (991, 2669) in Keyboard Mode -> immediately clicks NPC with stateless hold_shift=True (0 Tab, 0 ESC!)
         hfsm.nav.known_interface_mode = "keyboard"
         hfsm.step(PerceptionFrame(timestamp=t0 + 20.0, coords=CoordReading(991, 2669, 0.99)))
         assert hfsm.state == BotState.MAINTENANCE_OPEN_MERCHANT
 
-        acts_tab = hfsm.step(
+        acts_npc = hfsm.step(
             PerceptionFrame(
                 timestamp=t0 + 20.3,
                 coords=CoordReading(991, 2669, 0.99),
-                cursor_showing=False,
-                world_detections=[_world(WorldClass.NPC_MERCHANT, 420, 310)],
-            )
-        )
-        assert any(isinstance(a, TapKeyIntent) and a.key == "tab" for a in acts_tab)
-        assert not any(isinstance(a, TapKeyIntent) and a.key == "esc" for a in acts_tab)
-
-        # Cursor now visible via Tab in Keyboard Mode -> Hover-Settle Click Merchant NPC
-        acts_npc = hfsm.step(
-            PerceptionFrame(
-                timestamp=t0 + 21.3,
-                coords=CoordReading(991, 2669, 0.99),
-                cursor_showing=True,
                 world_detections=[_world(WorldClass.NPC_MERCHANT, 420, 310)],
             )
         )
         assert hfsm.nav.known_interface_mode == "keyboard"
-        assert any(isinstance(a, NpcClickIntent) for a in acts_npc)
+        assert any(isinstance(a, NpcClickIntent) and a.hold_shift is True for a in acts_npc)
+        assert not any(isinstance(a, TapKeyIntent) and a.key in ("tab", "esc") for a in acts_npc)
 
         # Accidental Talk dialog -> click OK
         acts_ok = hfsm.step(
@@ -268,27 +256,16 @@ def test_full_3h_maintenance_repair_and_right_click_gold_coin_1b(tmp_path: Path)
         assert any(isinstance(a, TapKeyIntent) and a.key == "esc" for a in acts_done)
         assert hfsm.state == BotState.TELEPORT_ADDON_KEEP
 
-        # At Addon Keep Teleporter (1058, 2624): stays in Keyboard Mode, toggles Tab 1x for cursor, clicks NPC -> dest
-        acts_tp_tab = hfsm.step(
+        # At Addon Keep Teleporter (1058, 2624): stays in Keyboard Mode, immediately clicks NPC with hold_shift=True (0 Tab!)
+        acts_tp_npc = hfsm.step(
             PerceptionFrame(
                 timestamp=t0 + 32.0,
                 coords=CoordReading(1058, 2624, 0.99),
-                cursor_showing=False,
                 world_detections=[_world(WorldClass.NPC_TELEPORTER, 410, 300)],
             )
         )
-        assert any(isinstance(a, TapKeyIntent) and a.key == "tab" for a in acts_tp_tab)
-        assert hfsm.nav.known_interface_mode == "keyboard"
-
-        acts_tp_npc = hfsm.step(
-            PerceptionFrame(
-                timestamp=t0 + 33.1,
-                coords=CoordReading(1058, 2624, 0.99),
-                cursor_showing=True,
-                world_detections=[_world(WorldClass.NPC_TELEPORTER, 410, 300)],
-            )
-        )
-        assert any(isinstance(a, NpcClickIntent) for a in acts_tp_npc)
+        assert any(isinstance(a, NpcClickIntent) and a.hold_shift is True for a in acts_tp_npc)
+        assert not any(isinstance(a, TapKeyIntent) and a.key == "tab" for a in acts_tp_npc)
         assert hfsm.nav.known_interface_mode == "keyboard"
     finally:
         db.close()
@@ -313,7 +290,8 @@ def test_ahk_bridge_protocol_and_wire_formatting():
     assert format_ahk_command(AutoLootEIntent(enabled=True), cfg) == "AUTO_E|ON"
     assert format_ahk_command(AutoLootEIntent(enabled=False), cfg) == "AUTO_E|OFF"
 
-    assert format_ahk_command(NpcClickIntent(x=420, y=300), cfg) == "NPC_CLICK|420|300|85|95"
+    assert format_ahk_command(NpcClickIntent(x=420, y=300), cfg) == "NPC_CLICK|420|300|85|95|0"
+    assert format_ahk_command(NpcClickIntent(x=420, y=300, hold_shift=True), cfg) == "NPC_CLICK|420|300|85|95|1"
     assert format_ahk_command(DoubleClickIntent(x=400, y=300), cfg) == "DOUBLE_CLICK|400|300|75"
     # World sky click blocked, UI zone click allowed
     assert format_ahk_command(ClickIntent(x=400, y=80, allow_ui_zone=False), cfg) is None

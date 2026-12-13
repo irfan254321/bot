@@ -137,11 +137,6 @@ class TownMaintenanceController:
         # Detect General Items Merchant 3D body directly via yolo_world
         npc = frame.best_world(WorldClass.NPC_MERCHANT)
         if npc is not None:
-            # In Keyboard Mode, press Tab 1x so gauntlet cursor appears before hovering & clicking NPC
-            tab_intents = self.ensure_tab_cursor(frame, True, "enable_tab_cursor_merchant")
-            if tab_intents:
-                self.last_action_ts = now
-                return (tab_intents, False)
             self.last_action_ts = now
             self.npc_retries += 1
             spiral_offsets = [(0, 0), (0, -8), (8, 0), (-8, 0), (0, 8)]
@@ -154,6 +149,7 @@ class TownMaintenanceController:
                         y=torso_y + oy,
                         hover_ms=int(self.cfg.ahk.get("npc_hover_settle_ms", 85)),
                         hold_ms=int(self.cfg.ahk.get("npc_click_hold_ms", 95)),
+                        hold_shift=(self.nav.known_interface_mode == "keyboard"),
                         reason=f"hover_click_merchant#{self.npc_retries}",
                     )
                 ],
@@ -162,16 +158,22 @@ class TownMaintenanceController:
 
         # Keep camera level in town before looking for Merchant NPC so nameplates do not hide NPC torso
         if not frame.has_open_ui_window() and (now - self.nav._last_pitch_fix_ts) >= 1.15:
-            pitch_step = int(self.cfg.farming.get("pov_pitch_step_dy", 42))
+            pitch_step = int(self.cfg.farming.get("pov_pitch_step_dy", 58))
             if frame.pov == POVClass.GROUND_TOO_HIGH:
                 self.nav._last_pitch_fix_ts = now
+                if self.nav.known_interface_mode == "keyboard":
+                    return ([MouseLookIntent(dx=0, dy=-pitch_step, steps=4, reason="town_merchant_pov_up")], False)
                 return ([MmbPitchIntent(dy=-pitch_step, sx=400, sy=220, steps=5, reason="town_merchant_pov_up")], False)
             if frame.pov == POVClass.SKY_TOO_LOW:
                 self.nav._last_pitch_fix_ts = now
+                if self.nav.known_interface_mode == "keyboard":
+                    return ([MouseLookIntent(dx=0, dy=pitch_step, steps=4, reason="town_merchant_pov_down")], False)
                 return ([MmbPitchIntent(dy=pitch_step, sx=400, sy=220, steps=5, reason="town_merchant_pov_down")], False)
 
         # Rotate camera slightly if merchant is off-screen or blocked by players
         self.last_action_ts = now
+        if self.nav.known_interface_mode == "keyboard":
+            return ([MouseLookIntent(dx=75, dy=0, steps=4, reason="find_merchant_mouselook")], False)
         return ([MmbYawIntent(dx=75, sx=400, sy=220, steps=4, reason="find_merchant_yaw")], False)
 
     def step_repair_all(self, frame: PerceptionFrame) -> tuple[list[ActionIntent], bool]:
@@ -334,7 +336,7 @@ class TownMaintenanceController:
         return ([], False)
 
     def step_teleport_addon_keep(self, frame: PerceptionFrame) -> tuple[list[ActionIntent], bool]:
-        """Walk in Keyboard Mode to Addon Keep Teleport -> press Tab 1x for cursor -> Click -> Teleport."""
+        """Walk in Keyboard Mode to Addon Keep Teleport -> hold LShift Hover-Settle Click -> Teleport."""
         now = frame.timestamp
         coords = Point2D(frame.coords.x, frame.coords.y) if frame.coords else None
         if self.nav.is_near_addon_keep(coords):
@@ -354,9 +356,6 @@ class TownMaintenanceController:
         near_tp = coords is not None and coords.distance_to(target) <= radius
 
         if not near_tp and dest is None and talk_ok is None:
-            tab_off = self.ensure_tab_cursor(frame, False, "disable_tab_cursor_before_tp_walk")
-            if tab_off:
-                return (tab_off, False)
             walk_intents, _ = self.nav.steer_toward(coords, target, "addon_keep_teleporter", now, radius, frame=frame)
             return (walk_intents, False)
 
@@ -398,10 +397,6 @@ class TownMaintenanceController:
 
         npc = frame.best_world(WorldClass.NPC_TELEPORTER)
         if npc is not None:
-            tab_on = self.ensure_tab_cursor(frame, True, "enable_tab_cursor_teleporter")
-            if tab_on:
-                self.last_action_ts = now
-                return (stop_intents + tab_on, False)
             self.last_action_ts = now
             self.teleport_npc_retries += 1
             spiral_offsets = [(0, 0), (0, -6), (6, 0), (-6, 0), (0, 6)]
@@ -415,6 +410,7 @@ class TownMaintenanceController:
                         y=torso_y + oy,
                         hover_ms=int(self.cfg.ahk.get("npc_hover_settle_ms", 85)),
                         hold_ms=int(self.cfg.ahk.get("npc_click_hold_ms", 95)),
+                        hold_shift=(self.nav.known_interface_mode == "keyboard"),
                         reason=f"hover_click_teleporter#{self.teleport_npc_retries}",
                     )
                 ],
@@ -425,13 +421,10 @@ class TownMaintenanceController:
             pitch_step = int(self.cfg.farming.get("pov_pitch_step_dy", 58))
             if frame.pov == POVClass.GROUND_TOO_HIGH:
                 self.nav._last_pitch_fix_ts = now
-                return (stop_intents + [MmbPitchIntent(dy=-pitch_step, sx=400, sy=220, steps=5, reason="town_teleporter_pov_up")], False)
+                return (stop_intents + [MouseLookIntent(dx=0, dy=-pitch_step, steps=4, reason="town_teleporter_pov_up")], False)
             if frame.pov == POVClass.SKY_TOO_LOW:
                 self.nav._last_pitch_fix_ts = now
-                return (stop_intents + [MmbPitchIntent(dy=pitch_step, sx=400, sy=220, steps=5, reason="town_teleporter_pov_down")], False)
+                return (stop_intents + [MouseLookIntent(dx=0, dy=pitch_step, steps=4, reason="town_teleporter_pov_down")], False)
 
-        # Rotate view cleanly in Keyboard Mode (MouseLook when cursor hidden, MMB_YAW if Tab cursor is on)
         self.last_action_ts = now
-        if self.is_cursor_active(frame):
-            return (stop_intents + [MmbYawIntent(dx=75, sx=400, sy=220, steps=4, reason="find_teleporter_yaw")], False)
         return (stop_intents + [MouseLookIntent(dx=75, dy=0, steps=4, reason="find_teleporter_mouselook")], False)

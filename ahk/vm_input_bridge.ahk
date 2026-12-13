@@ -15,7 +15,7 @@ SetWinDelay -1
 ; Protocol (1 line per command via stdin, 1 line reply via stdout):
 ;   PING
 ;   MOVE|<x>|<y>
-;   NPC_CLICK|<x>|<y>|<hover_ms>|<hold_ms>
+;   NPC_CLICK|<x>|<y>|<hover_ms>|<hold_ms>|<hold_shift>
 ;   CLICK|<x>|<y>|<button>|<hold_ms>
 ;   DOUBLE_CLICK|<x>|<y>|<hold_ms>
 ;   MMB_YAW|<sx>|<sy>|<dx>|<steps>
@@ -186,7 +186,7 @@ HandleCommand(line) {
     }
 
     ; Hover-Settle Click for 3D DirectX NPCs:
-    ; Move -> smooth hover sweep (+3px/-3px via mouse_event) -> wait hoverMs for '...' raycast -> left click
+    ; Optional stateless LShift down (shows cursor in Keyboard Mode) -> hover (+3/-3px) -> left click -> LShift up
     if (cmd = "NPC_CLICK" && parts.Length >= 5) {
         global gAutoLootE
         gAutoLootE := false
@@ -194,9 +194,15 @@ HandleCommand(line) {
         y := Integer(parts[3])
         hoverMs := Max(60, Integer(parts[4]))
         holdMs := Max(25, Integer(parts[5]))
+        holdShift := (parts.Length >= 6 && Integer(parts[6]) = 1)
 
         ReleaseHeldKeys()
         Sleep 35
+        if (holdShift) {
+            SendEvent("{LShift down}")
+            gHeldKeys["LShift"] := true
+            Sleep 35
+        }
         MouseMove(x, y, 0)
         Sleep 25
         DllCall("mouse_event", "UInt", 0x0001, "Int", 3, "Int", 0, "UInt", 0, "UPtr", 0)
@@ -210,6 +216,13 @@ HandleCommand(line) {
         Click("Left Up")
         if gHeldButtons.Has("Left") {
             gHeldButtons.Delete("Left")
+        }
+        if (holdShift) {
+            Sleep 25
+            SendEvent("{LShift up}")
+            if gHeldKeys.Has("LShift") {
+                gHeldKeys.Delete("LShift")
+            }
         }
         return "OK|NPC_CLICK"
     }

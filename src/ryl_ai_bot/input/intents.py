@@ -26,6 +26,7 @@ class NpcClickIntent(ActionIntent):
     y: int = 300
     hover_ms: int = 85
     hold_ms: int = 95
+    hold_shift: bool = False
 
 
 @dataclass(slots=True)
