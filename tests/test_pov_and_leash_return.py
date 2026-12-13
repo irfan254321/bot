@@ -33,8 +33,10 @@ def test_800x600_horizon_and_hud_exclusion_masks():
     assert not cfg.is_point_clickable(400, 120)
     # Minimap & bars forbidden ([0..234, 0..142])
     assert not cfg.is_point_clickable(120, 135)
-    # Chat & skillbar forbidden ([235..800, 438..600])
+    # Chat header & box forbidden ([235..800, 466..600]), while lower grass above chat (y=455) is clickable for gold!
     assert not cfg.is_point_clickable(520, 520)
+    assert not cfg.is_point_clickable(450, 472)
+    assert cfg.is_point_clickable(450, 455)
     # Valid playfield point
     assert cfg.is_point_clickable(450, 290)
 

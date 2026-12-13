@@ -21,6 +21,8 @@ def filter_valid_mobs(
     base_player_r = float(f_cfg.get("anti_ks_player_radius_px", 135.0))
     approach_cos = float(f_cfg.get("anti_ks_approach_cos", 0.72))
     min_untouched_hp = float(f_cfg.get("anti_ks_min_untouched_hp", 0.94))
+    min_mob_click_y = float(f_cfg.get("min_mob_click_y", 214.0))
+    min_horizon_h = float(f_cfg.get("min_horizon_mob_height", 44.0))
 
     other_players: list[Detection] = []
     for p in frame.find_world(WorldClass.PLAYER):
@@ -30,7 +32,11 @@ def filter_valid_mobs(
 
     candidates: list[tuple[float, Detection]] = []
     for mob in frame.find_world(WorldClass.MOB_TARGET):
-        if not cfg.is_point_clickable(mob.bbox.cx, mob.bbox.cy):
+        click_y = mob.bbox.y1 + mob.bbox.height * 0.62
+        # Never click tiny horizon silhouettes where a 2px miss raycasts 180 units across river/beach!
+        if click_y < min_mob_click_y or (click_y < (min_mob_click_y + 12.0) and mob.bbox.height < min_horizon_h):
+            continue
+        if not cfg.is_point_clickable(mob.bbox.cx, click_y):
             continue
         if mob.track_id is not None and mob.track_id in owned:
             continue

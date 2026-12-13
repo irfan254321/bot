@@ -393,3 +393,83 @@ def test_missed_click_7s_stall_recovery_and_2min_anti_loop_watchdog():
         assert hfsm.state == BotState.RECALL_SUICIDE_KILL
     finally:
         db.close()
+
+
+def test_horizon_mob_filter_instant_foot_brake_and_distant_2x5_gold_cluster():
+    from ryl_ai_bot.input.intents import MmbYawIntent
+
+    cfg = load_config("config/bot_800x600.yaml")
+    db = BotDatabase(":memory:")
+    try:
+        # 1. Exact horizon mob from 11:40 video t=18s (cx=510, cy=192, w=43.4, h=39.4 -> y_click=196.7) is REJECTED,
+        #    while mid-range grass mob (cx=285, cy=233, w=60, h=78 -> y_click=242.6) is ACCEPTED!
+        horizon_mob = Detection(WorldClass.MOB_TARGET.value, 0.87, BBox(488.3, 172.3, 531.7, 211.7), track_id=301)
+        grass_mob = Detection(WorldClass.MOB_TARGET.value, 0.90, BBox(255.0, 194.0, 315.0, 272.0), track_id=302)
+        f_hor = PerceptionFrame(timestamp=1.0, world_detections=[horizon_mob, grass_mob])
+        valid = filter_valid_mobs(f_hor, cfg, set())
+        assert [m.track_id for m in valid] == [302]
+
+        # 2. Instant foot-click brake: missed click at (574, 1842) starts ground-walking >=28u toward river (608, 1852)
+        #    with NO mob_hp_bar -> immediately aborts LOCKED_ATTACK & clicks feet (400, 328) to stop on the spot!
+        hfsm = BotHFSM(cfg, db)
+        hfsm.nav.known_interface_mode = "mouse"
+        hfsm.transition(BotState.FARM_MOUSE, 10.0)
+        hfsm.last_weather_cmd_ts = 10.0
+        acts_click = hfsm.step(
+            PerceptionFrame(
+                timestamp=11.0,
+                coords=CoordReading(574, 1842, 0.99),
+                pov=POVClass.IDEAL_POV,
+                world_detections=[grass_mob],
+            )
+        )
+        assert any(isinstance(a, ClickIntent) and "single_click_engage_mob" in a.reason for a in acts_click)
+        assert hfsm.farm.phase == FarmPhase.LOCKED_ATTACK
+
+        acts_brake = hfsm.step(
+            PerceptionFrame(
+                timestamp=13.2,
+                coords=CoordReading(608, 1852, 0.99),
+                pov=POVClass.IDEAL_POV,
+                world_detections=[],
+            )
+        )
+        assert hfsm.farm.phase == FarmPhase.SCAN
+        assert any(
+            isinstance(a, ClickIntent) and a.x == 400 and a.y == 328 and a.reason == "brake_missed_ground_walk"
+            for a in acts_brake
+        )
+
+        # 3. 2x5 Cluster-Boost + 440px scan radius: single noise dot (conf=0.17) is rejected, while distant edge
+        #    gold pile (x=706..722, dist_feet ~ 320px > old 295px, conf=0.17..0.21) is accepted & walked to!
+        single_noise = Detection(WorldClass.GOLD_BAG.value, 0.17, BBox(700, 350, 713, 363))
+        assert hfsm.farm._find_lootable_bags(PerceptionFrame(timestamp=14.0, world_detections=[single_noise])) == []
+
+        far_cluster = [
+            Detection(WorldClass.GOLD_BAG.value, 0.18, BBox(700, 350, 713, 363)),
+            Detection(WorldClass.GOLD_BAG.value, 0.21, BBox(714, 360, 727, 373)),
+        ]
+        found_far = hfsm.farm._find_lootable_bags(PerceptionFrame(timestamp=14.2, world_detections=far_cluster))
+        assert len(found_far) == 2
+
+        # 4. Post-chase zero-bag camera check: chased mob >=7u ((596,1845)->(612,1852)), mob dies off-screen -> yaw check!
+        grass_mob2 = Detection(WorldClass.MOB_TARGET.value, 0.90, BBox(255.0, 194.0, 315.0, 272.0), track_id=303)
+        hfsm.step(
+            PerceptionFrame(
+                timestamp=22.0,
+                coords=CoordReading(596, 1845, 0.99),
+                pov=POVClass.IDEAL_POV,
+                world_detections=[grass_mob2],
+            )
+        )
+        hp_bar = Detection(WorldClass.MOB_HP_BAR.value, 0.80, BBox(375, 275, 415, 281))
+        hfsm.step(PerceptionFrame(timestamp=24.0, coords=CoordReading(612, 1852, 0.99), world_detections=[hp_bar]))
+        assert hfsm.farm.combat_engaged is True
+        # Mob vanishes (dead) -> post_kill_wait enters LOOT_E with 0 visible bags -> fires post_chase_check_distant_gold!
+        hfsm.step(PerceptionFrame(timestamp=26.0, coords=CoordReading(612, 1852, 0.99), world_detections=[]))
+        hfsm.step(PerceptionFrame(timestamp=28.8, coords=CoordReading(612, 1852, 0.99), world_detections=[]))
+        assert hfsm.farm.phase == FarmPhase.LOOT_E
+        acts_check = hfsm.step(PerceptionFrame(timestamp=29.6, coords=CoordReading(612, 1852, 0.99), world_detections=[]))
+        assert any(isinstance(a, MmbYawIntent) and a.reason == "post_chase_check_distant_gold" for a in acts_check)
+    finally:
+        db.close()

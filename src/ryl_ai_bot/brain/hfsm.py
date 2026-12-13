@@ -377,8 +377,22 @@ class BotHFSM:
                 dist_spot = coords.distance_to(self._spot_center())
                 if dist_spot > hard_leash_r:
                     self.leash_recoveries += 1
+                    brake = (
+                        self.farm.brake_ground_walk("brake_before_hard_leash")
+                        if self.nav.known_interface_mode == "mouse"
+                        else []
+                    )
                     self.transition(BotState.LEASH_RETURN_WASD, now, "hard_leash_triggered")
-                    return self._set_auto_loot_e(False, "stop_e_for_hard_leash")
+                    return self._set_auto_loot_e(False, "stop_e_for_hard_leash") + brake
+                # If an unengaged missed click starts drifting past leash_r (75u), brake immediately & return!
+                if (
+                    self.farm.phase == FarmPhase.LOCKED_ATTACK
+                    and not self.farm.combat_engaged
+                    and dist_spot > leash_r
+                ):
+                    self.leash_recoveries += 1
+                    self.farm.enter_return_to_spot(now, coords)
+                    return self.farm.brake_ground_walk("brake_unengaged_leash")
                 # Short spot recenter / edge return stays in Mouse Mode (0 ESC mode switches!)
                 leash_return_r = float(self.cfg.navigation.get("leash_return_radius", 25.0))
                 if self.farm.phase == FarmPhase.SCAN and (

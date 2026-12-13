@@ -11,7 +11,7 @@ vm_display:
   # Exclusion rectangles [x1, y1, x2, y2] in 800x600 so clicks never land on HUD/Chat/Minimap
   hud_exclusion_masks:
     minimap_and_bars: [0, 0, 234, 142]
-    chat_and_skillbar: [235, 438, 800, 600]
+    chat_and_skillbar: [235, 466, 800, 600]
     bottom_right_counts: [725, 360, 800, 420]
   adaptive_fps:
     farming_hz: 12.0
@@ -24,7 +24,7 @@ models:
     path: "models/onnx/yolo_world.onnx"
     imgsz: [608, 800]   # [H, W] stride-32 aligned 1:1 native 800x600
     conf_threshold: 0.40
-    gold_bag_conf: 0.25
+    gold_bag_conf: 0.14
     mob_hp_bar_conf: 0.30
     player_conf: 0.50
     npc_conf: 0.45
@@ -128,17 +128,24 @@ farming:
   anti_ks_player_radius_px: 135.0
   anti_ks_approach_cos: 0.72
   anti_ks_min_untouched_hp: 0.94
+  min_mob_click_y: 214.0
+  min_horizon_mob_height: 44.0
   combat_engage_confirm_sec: 3.5
   combat_stall_abort_sec: 7.0
-  combat_unengaged_timeout_sec: 9.0
+  combat_unengaged_timeout_sec: 5.5
+  combat_max_unengaged_walk_units: 28.0
   combat_max_lock_sec: 38.0
   combat_post_kill_wait_sec: 2.6
-  gold_bag_walk_conf: 0.30
+  gold_bag_walk_conf: 0.28
+  gold_bag_cluster_conf: 0.14
+  gold_bag_cluster_radius_px: 72.0
   loot_min_duration_sec: 1.4
+  loot_backtrack_sec: 2.2
+  loot_backtrack_min_chase_units: 7.0
   loot_press_e_duration_sec: 8.5
   loot_e_interval_sec: 0.20
   loot_e_pickup_radius_px: 18.0
-  loot_scan_radius_px: 295.0
+  loot_scan_radius_px: 440.0
   loot_walk_click_cooldown_sec: 0.48
   pov_check_interval_sec: 0.45
   pov_confirm_frames: 2
@@ -151,7 +158,7 @@ farming:
   loop_watchdog_timeout_sec: 120.0
   loop_watchdog_recall_sec: 60.0
   weather_command: "/setweather 50"
-  weather_day_luma_threshold: 40.0
+  weather_day_luma_threshold: 46.0
   weather_refresh_cooldown_sec: 45.0
 
 ahk:

@@ -45,6 +45,10 @@ class MouseFarmController:
         self.loot_last_progress_ts: float = 0.0
         self.loot_prev_bag_count: int = 0
         self.loot_last_coords: Point2D | None = None
+        self.loot_ever_saw_bags: bool = False
+        self.loot_backtrack_yaw_done: bool = False
+        self.kill_origin_coords: Point2D | None = None
+        self.kill_last_screen_pos: Point2D | None = None
         self.last_loot_e_ts: float = -999.0
         self.last_loot_walk_click_ts: float = -999.0
         self.loot_e_since_walk: int = 0
@@ -85,6 +89,10 @@ class MouseFarmController:
         self.return_anchor_coords = None
         self.return_started_ts = 0.0
         self.return_unverified_yaws = 0
+        self.loot_ever_saw_bags = False
+        self.loot_backtrack_yaw_done = False
+        self.kill_origin_coords = None
+        self.kill_last_screen_pos = None
 
     def enter_return_to_spot(self, now: float, coords: Point2D | None) -> None:
         """Walk back toward spot_center inside Mouse Mode without ESC mode switching."""
@@ -128,24 +136,85 @@ class MouseFarmController:
         p = self._player_center()
         return Point2D(p.x, p.y + 16.0)
 
-    def _enter_loot_phase(self, now: float, bag_count: int = 0, coords: Point2D | None = None) -> None:
+    def brake_ground_walk(self, reason: str = "brake_missed_ground_walk") -> list[ActionIntent]:
+        """Click directly under the character's own feet to cancel RYL Mouse-Mode runaway terrain auto-walk."""
+        feet = self._player_feet()
+        return [
+            ClickIntent(
+                x=int(round(feet.x)),
+                y=int(round(feet.y)),
+                button="left",
+                hold_ms=55,
+                reason=reason,
+            )
+        ]
+
+    def preferred_zoom_focus_xy(self) -> tuple[int, int] | None:
+        """Direct 2x zoom crop toward where the monster died when searching for distant gold drops."""
+        if self.phase == FarmPhase.LOOT_E and self.kill_last_screen_pos is not None:
+            return (int(round(self.kill_last_screen_pos.x)), int(round(self.kill_last_screen_pos.y)))
+        if self.phase == FarmPhase.LOCKED_ATTACK and self.locked_last_pos is not None:
+            return (int(round(self.locked_last_pos.x)), int(round(self.locked_last_pos.y)))
+        return None
+
+    def _enter_loot_phase(
+        self,
+        now: float,
+        bag_count: int = 0,
+        coords: Point2D | None = None,
+        from_kill: bool = False,
+    ) -> None:
         self.phase = FarmPhase.LOOT_E
         self.loot_started_ts = now
         self.loot_last_progress_ts = now
         self.loot_prev_bag_count = bag_count
         self.loot_last_coords = coords
+        self.loot_ever_saw_bags = bag_count > 0
+        self.loot_backtrack_yaw_done = False
+        self.kill_origin_coords = self.lock_start_coords if from_kill else None
+        self.kill_last_screen_pos = self.locked_last_pos if from_kill else None
         self.last_loot_e_ts = -999.0
         self.last_loot_walk_click_ts = -999.0
         self.loot_e_since_walk = 0
         self.locked_mob_id = None
         self.combat_engaged = False
 
+    def _candidate_gold_bags(self, frame: PerceptionFrame) -> list[Detection]:
+        """Return gold_bag detections passing direct walk_conf OR 2x5 cluster-boost (>=2 bags within 72px)."""
+        min_walk_conf = float(self.cfg.farming.get("gold_bag_walk_conf", 0.28))
+        cluster_conf = float(self.cfg.farming.get("gold_bag_cluster_conf", 0.14))
+        cluster_r = float(self.cfg.farming.get("gold_bag_cluster_radius_px", 72.0))
+
+        geom_valid: list[Detection] = []
+        for bag in frame.find_world(WorldClass.GOLD_BAG):
+            if bag.confidence < cluster_conf:
+                continue
+            if bag.bbox.cy < 152.0:
+                continue
+            if not (5.0 <= bag.bbox.width <= 48.0 and 5.0 <= bag.bbox.height <= 48.0):
+                continue
+            geom_valid.append(bag)
+
+        accepted: list[Detection] = []
+        for i, bag in enumerate(geom_valid):
+            if bag.confidence >= min_walk_conf:
+                accepted.append(bag)
+                continue
+            # Low-confidence distant/daytime bag is accepted if accompanied by >=1 sibling bag in the 2x5 drop grid
+            has_neighbor = any(
+                j != i and math.hypot(bag.bbox.cx - other.bbox.cx, bag.bbox.cy - other.bbox.cy) <= cluster_r
+                for j, other in enumerate(geom_valid)
+            )
+            if has_neighbor:
+                accepted.append(bag)
+        return accepted
+
     def _find_lootable_bags(self, frame: PerceptionFrame) -> list[tuple[float, Detection]]:
         """Return visible gold_bag detections sorted by distance to player's feet, excluding other players' piles."""
         feet = self._player_feet()
         p_center = self._player_center()
         self_ignore_r = float(self.cfg.farming.get("self_ignore_radius_px", 58.0))
-        scan_r = float(self.cfg.farming.get("loot_scan_radius_px", 295.0))
+        scan_r = float(self.cfg.farming.get("loot_scan_radius_px", 440.0))
 
         other_players = [
             pl
@@ -154,14 +223,7 @@ class MouseFarmController:
         ]
 
         bags: list[tuple[float, Detection]] = []
-        min_walk_conf = float(self.cfg.farming.get("gold_bag_walk_conf", 0.30))
-        for bag in frame.find_world(WorldClass.GOLD_BAG):
-            if bag.confidence < min_walk_conf:
-                continue
-            if bag.bbox.cy < 165.0:
-                continue
-            if not (6.0 <= bag.bbox.width <= 44.0 and 6.0 <= bag.bbox.height <= 44.0):
-                continue
+        for bag in self._candidate_gold_bags(frame):
             dist_feet = math.hypot(bag.bbox.cx - feet.x, bag.bbox.cy - feet.y)
             if dist_feet > scan_r:
                 continue
@@ -224,18 +286,16 @@ class MouseFarmController:
         return False
 
     def _count_new_gold_bags(self, frame: PerceptionFrame) -> int:
-        """Count fresh gold_bag drops near the player or last mob position."""
+        """Count fresh gold_bag drops near the player or last mob position (including distant 2x5 clusters)."""
         p_center = self._player_center()
         count = 0
-        for bag in frame.find_world(WorldClass.GOLD_BAG):
-            if bag.confidence < 0.35:
-                continue
+        for bag in self._candidate_gold_bags(frame):
             b_pt = Point2D(bag.bbox.cx, bag.bbox.cy)
             was_preexisting = any(b_pt.distance_to(old) <= 24.0 for old in self.initial_bag_positions)
             if was_preexisting:
                 continue
-            near_lock = self.locked_last_pos is not None and b_pt.distance_to(self.locked_last_pos) <= 220.0
-            near_self = b_pt.distance_to(p_center) <= 220.0
+            near_lock = self.locked_last_pos is not None and b_pt.distance_to(self.locked_last_pos) <= 280.0
+            near_self = b_pt.distance_to(p_center) <= 320.0
             if near_lock or near_self:
                 count += 1
         return count
@@ -357,10 +417,11 @@ class MouseFarmController:
                     return [ClickIntent(x=400, y=215, button="left", hold_ms=70, reason=reason)]
                 return []
 
-        # Phase 2: 100% HANDS-OFF while native auto-chase pursues & kills the monster (ZERO inputs!)
+        # Phase 2: 100% HANDS-OFF while native auto-chase pursues & kills the monster (with instant missed-walk brake!)
         if self.phase == FarmPhase.LOCKED_ATTACK:
             max_lock = float(f_cfg.get("combat_max_lock_sec", 38.0))
-            unengaged_timeout = float(f_cfg.get("combat_unengaged_timeout_sec", 9.0))
+            unengaged_timeout = float(f_cfg.get("combat_unengaged_timeout_sec", 5.5))
+            max_unengaged_walk = float(f_cfg.get("combat_max_unengaged_walk_units", 28.0))
             stall_abort = float(f_cfg.get("combat_stall_abort_sec", 7.0))
             post_kill_wait = float(f_cfg.get("combat_post_kill_wait_sec", 2.6))
             elapsed_lock = now - self.lock_started_ts
@@ -384,8 +445,22 @@ class MouseFarmController:
                 if self.locked_mob_id is not None:
                     self.failed_mob_stalls.pop(self.locked_mob_id, None)
                 self.total_kills += 1
-                self._enter_loot_phase(now, bag_count=new_bags, coords=cur_coords)
+                self._enter_loot_phase(now, bag_count=new_bags, coords=cur_coords, from_kill=True)
                 return []
+
+            unengaged_walk_dist = (
+                self.lock_start_coords.distance_to(cur_coords)
+                if (not self.combat_engaged and self.lock_start_coords is not None and cur_coords is not None)
+                else 0.0
+            )
+            # Instant runaway ground-walk brake: if click missed mob & character walked >=28u without engaging -> STOP at feet!
+            if not self.combat_engaged and unengaged_walk_dist >= max_unengaged_walk:
+                if self.locked_mob_id is not None:
+                    self.stall_ignored_until[self.locked_mob_id] = now + 8.0
+                self.phase = FarmPhase.SCAN
+                self.locked_mob_id = None
+                self.combat_engaged = False
+                return self.brake_ground_walk("brake_missed_ground_walk")
 
             # Fast missed-click stall recovery: if no HP bar & stopped walking >= 4s at >= 7s -> abort 38s freeze!
             stalled_no_hit = (
@@ -417,6 +492,8 @@ class MouseFarmController:
                     self.phase = FarmPhase.SCAN
                     self.locked_mob_id = None
                     self.combat_engaged = False
+                    if player_moving or unengaged_walk_dist >= 6.0:
+                        return self.brake_ground_walk("brake_unengaged_timeout")
                 elif elapsed_lock >= max_lock:
                     if self.locked_mob_id is not None:
                         self.owned_mob_until[self.locked_mob_id] = now + 25.0
@@ -432,12 +509,14 @@ class MouseFarmController:
                 if self.locked_mob_id is not None:
                     self.failed_mob_stalls.pop(self.locked_mob_id, None)
                 self.total_kills += 1
-                self._enter_loot_phase(now, bag_count=new_bags, coords=cur_coords)
+                self._enter_loot_phase(now, bag_count=new_bags, coords=cur_coords, from_kill=True)
             return []
 
-        # Phase 3: Walk onto distant gold_bag rows + rapid E pickup until all 10 bags are picked up
+        # Phase 3: Walk onto distant gold_bag rows + rapid E pickup (with post-chase backtrack check if 0 bags seen!)
         if self.phase == FarmPhase.LOOT_E:
             min_loot_dur = float(f_cfg.get("loot_min_duration_sec", 1.4))
+            backtrack_dur = float(f_cfg.get("loot_backtrack_sec", 2.2))
+            backtrack_min_chase = float(f_cfg.get("loot_backtrack_min_chase_units", 7.0))
             max_loot_dur = float(f_cfg.get("loot_press_e_duration_sec", 8.5))
             e_interval = float(f_cfg.get("loot_e_interval_sec", 0.20))
             pickup_r = float(f_cfg.get("loot_e_pickup_radius_px", 18.0))
@@ -446,6 +525,8 @@ class MouseFarmController:
 
             loot_bags = self._find_lootable_bags(frame)
             bag_count = len(loot_bags)
+            if bag_count > 0:
+                self.loot_ever_saw_bags = True
             if bag_count < self.loot_prev_bag_count:
                 self.loot_last_progress_ts = now
                 self.loot_e_since_walk = 0
@@ -456,8 +537,26 @@ class MouseFarmController:
                     self.loot_last_progress_ts = now
                 self.loot_last_coords = cur_coords
 
-            # All visible bags picked up (plus min sweep for occluded bag under feet) -> back to SCAN
-            if bag_count == 0 and loot_elapsed >= min_loot_dur:
+            chased_far = (
+                not self.loot_ever_saw_bags
+                and self.kill_origin_coords is not None
+                and cur_coords is not None
+                and self.kill_origin_coords.distance_to(cur_coords) >= backtrack_min_chase
+            )
+            effective_min_wait = max(min_loot_dur, backtrack_dur) if chased_far else min_loot_dur
+
+            # If monster died after a long chase with 0 visible bags, check back once with camera yaw at ~0.75s!
+            if (
+                chased_far
+                and bag_count == 0
+                and not self.loot_backtrack_yaw_done
+                and loot_elapsed >= 0.70
+            ):
+                self.loot_backtrack_yaw_done = True
+                return [MmbYawIntent(dx=155, sx=400, sy=220, steps=6, reason="post_chase_check_distant_gold")]
+
+            # All visible bags picked up (plus min sweep / post-chase check) -> back to SCAN
+            if bag_count == 0 and loot_elapsed >= effective_min_wait:
                 self.phase = FarmPhase.SCAN
                 return []
 
@@ -555,8 +654,7 @@ class MouseFarmController:
                 }
                 self.initial_bag_positions = [
                     Point2D(b.bbox.cx, b.bbox.cy)
-                    for b in frame.find_world(WorldClass.GOLD_BAG)
-                    if b.confidence >= float(self.cfg.farming.get("gold_bag_walk_conf", 0.45))
+                    for b in self._candidate_gold_bags(frame)
                 ]
                 self.lock_start_coords = cur_coords
                 self.last_obs_coords = cur_coords

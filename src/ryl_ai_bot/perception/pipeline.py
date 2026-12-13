@@ -186,6 +186,30 @@ class PerceptionPipeline:
                 verified_ui.append(det)
         return verified_ui
 
+    @staticmethod
+    def _merge_world_and_zoom_bags(
+        raw_world: list[Detection],
+        zoom_bags: list[Detection],
+    ) -> list[Detection]:
+        """Deduplicate full-frame and zoom-crop gold_bag detections so 1 bag is never counted twice."""
+        if not zoom_bags:
+            return raw_world
+        merged = list(raw_world)
+        for zb in zoom_bags:
+            dup_idx: int | None = None
+            for idx, ex in enumerate(merged):
+                if ex.label != zb.label:
+                    continue
+                dist_c = ((ex.bbox.cx - zb.bbox.cx) ** 2 + (ex.bbox.cy - zb.bbox.cy) ** 2) ** 0.5
+                if ex.bbox.iou(zb.bbox) >= 0.30 or dist_c <= 9.0:
+                    dup_idx = idx
+                    break
+            if dup_idx is None:
+                merged.append(zb)
+            elif zb.confidence > merged[dup_idx].confidence:
+                merged[dup_idx] = zb
+        return merged
+
     def process(
         self,
         bgr: np.ndarray,
@@ -195,6 +219,7 @@ class PerceptionPipeline:
         want_gold_ocr: bool = False,
         fast_mode_probe: bool = False,
         skip_ui: bool = False,
+        zoom_focus_xy: tuple[int, int] | None = None,
     ) -> PerceptionFrame:
         fh, fw = bgr.shape[:2]
         luma = compute_mean_luma(bgr)
@@ -206,14 +231,15 @@ class PerceptionPipeline:
             if want_zoom_loot:
                 yw_cfg = self.cfg.models["yolo_world"]
                 p_center = tuple(self.cfg.farming.get("player_center", [400, 312]))
-                crop_hw = tuple(yw_cfg.get("zoom_crop_size", [300, 400]))
+                focus_xy = zoom_focus_xy if zoom_focus_xy is not None else (int(p_center[0]), int(p_center[1]))
+                crop_hw = tuple(yw_cfg.get("zoom_crop_size", [360, 520]))
                 zoom_bags = self.yolo_world.detect_zoom_crop(
                     bgr,
-                    center_xy=(int(p_center[0]), int(p_center[1])),
+                    center_xy=(int(focus_xy[0]), int(focus_xy[1])),
                     crop_hw=(int(crop_hw[0]), int(crop_hw[1])),
                     target_labels={WorldClass.GOLD_BAG.value},
                 )
-                raw_world = raw_world + zoom_bags
+                raw_world = self._merge_world_and_zoom_bags(raw_world, zoom_bags)
             world_dets = self.tracker.update(raw_world, now)
 
         ui_dets: list[Detection] = []
