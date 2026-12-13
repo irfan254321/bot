@@ -51,7 +51,7 @@ def test_runtime_engine_adaptive_fps_and_black_screen_guard(tmp_path: Path):
         engine.hfsm.transition(BotState.FARM_MOUSE, 1.0)
         assert engine.target_tick_hz() == 12.0
 
-        engine.hfsm.transition(BotState.MAINTENANCE_BUY_GOLD_1B, 2.0)
+        engine.hfsm.transition(BotState.MAINTENANCE_REPAIR_ALL, 2.0)
         assert engine.target_tick_hz() == 5.0
 
         # Black frame trigger stops after black_frame_limit (15 frames)

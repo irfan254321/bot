@@ -225,47 +225,11 @@ def test_full_3h_maintenance_repair_and_right_click_gold_coin_1b(tmp_path: Path)
             )
         )
         assert any(isinstance(a, ClickIntent) and a.reason == "confirm_repair_yes" for a in acts_yes)
-        assert hfsm.state == BotState.MAINTENANCE_BUY_GOLD_1B
+        # In repair-only mode, waits 0.75s for Yes modal to close, then presses ESC and goes straight to Teleporter!
+        assert hfsm.state == BotState.MAINTENANCE_REPAIR_ALL
 
-        # Gold = 2,350,000,000 -> Click Tunic tab first
-        acts_tunic = hfsm.step(
-            PerceptionFrame(
-                timestamp=t0 + 27.0,
-                gold=GoldReading(2_350_000_000, 0.98),
-                ui_detections=[_ui(UIClass.TAB_TUNIC, 220, 120)],
-            )
-        )
-        assert any(isinstance(a, ClickIntent) and a.reason == "click_tunic_tab" for a in acts_tunic)
-
-        # Coin #1 right-click
-        acts_coin1 = hfsm.step(
-            PerceptionFrame(
-                timestamp=t0 + 28.0,
-                gold=GoldReading(2_350_000_000, 0.98),
-                ui_detections=[_ui(UIClass.ITEM_GOLD_COIN_1B, 280, 210)],
-            )
-        )
-        assert any(isinstance(a, ClickIntent) and a.button == "right" for a in acts_coin1)
-
-        # Gold dropped by 1.1B -> Coin #2 right-click
-        acts_coin2 = hfsm.step(
-            PerceptionFrame(
-                timestamp=t0 + 29.0,
-                gold=GoldReading(1_250_000_000, 0.98),
-                ui_detections=[_ui(UIClass.ITEM_GOLD_COIN_1B, 280, 210)],
-            )
-        )
-        assert any(isinstance(a, ClickIntent) and a.button == "right" for a in acts_coin2)
-
-        # Gold dropped below 1.15B -> closes shop & updates SQLite checkpoint!
-        acts_done = hfsm.step(
-            PerceptionFrame(
-                timestamp=t0 + 30.0,
-                gold=GoldReading(150_000_000, 0.98),
-                ui_detections=[_ui(UIClass.ITEM_GOLD_COIN_1B, 280, 210)],
-            )
-        )
-        assert any(isinstance(a, TapKeyIntent) and a.key == "esc" for a in acts_done)
+        acts_done = hfsm.step(PerceptionFrame(timestamp=t0 + 27.0, ui_detections=[]))
+        assert any(isinstance(a, TapKeyIntent) and a.key == "esc" and a.reason == "close_shop_after_repair" for a in acts_done)
         assert hfsm.state == BotState.TELEPORT_ADDON_KEEP
 
         # At Addon Keep Teleporter (1058, 2624): stays in Keyboard Mode, presses Tab ONCE (1x) + clicks NPC, and ZERO Tab spam on retry!
@@ -292,12 +256,11 @@ def test_full_3h_maintenance_repair_and_right_click_gold_coin_1b(tmp_path: Path)
     finally:
         db.close()
 
-    # Re-open SQLite DB from disk to verify persistence across restarts
+    # Re-open SQLite DB from disk to verify persistence across restarts (repair-only -> 0 coins bought)
     db2 = BotDatabase(db_path)
     try:
         cp = db2.get_checkpoint()
-        assert cp.total_1b_coins_bought == 2
-        assert cp.last_gold_balance == 150_000_000
+        assert cp.total_1b_coins_bought == 0
         assert not db2.is_maintenance_due(t0 + 60.0, 3.0 * 3600.0)
     finally:
         db2.close()
@@ -365,27 +328,15 @@ def test_maintenance_no_i_spam_no_repair_toast_reopen_and_multi_roi_ocr(tmp_path
         # Before 1.4s, waits for Yes modal
         hfsm.step(PerceptionFrame(timestamp=102.0, ui_detections=[_ui(UIClass.BTN_REPAIR_ALL, 405, 542)]))
         assert hfsm.state == BotState.MAINTENANCE_REPAIR_ALL
-        # After >= 1.4s without Yes modal, treats as 'No equipment to repair.' toast -> BUY_GOLD_1B
-        hfsm.step(PerceptionFrame(timestamp=102.6, ui_detections=[_ui(UIClass.BTN_REPAIR_ALL, 405, 542)]))
-        assert hfsm.state == BotState.MAINTENANCE_BUY_GOLD_1B
-
-        # 3. Verify step_buy_gold_1b NEVER presses 'i' when gold is unread while Shop is open, and escapes safely at retry cap
-        for step_i in range(10):
-            acts = hfsm.step(
-                PerceptionFrame(
-                    timestamp=103.5 + step_i * 1.0,
-                    gold=None,
-                    ui_detections=[_ui(UIClass.BTN_REPAIR_ALL, 405, 542), _ui(UIClass.TAB_TUNIC, 360, 160)],
-                )
-            )
-            assert not any(isinstance(a, TapKeyIntent) and a.key.lower() == "i" for a in acts)
-            if hfsm.state == BotState.TELEPORT_ADDON_KEEP:
-                assert any(isinstance(a, TapKeyIntent) and a.key == "esc" for a in acts)
-                break
+        # After >= 1.4s without Yes modal, treats as 'No equipment to repair.' toast -> closes shop & goes to TELEPORT_ADDON_KEEP (never presses 'i')
+        acts_toast = hfsm.step(PerceptionFrame(timestamp=102.6, ui_detections=[_ui(UIClass.BTN_REPAIR_ALL, 405, 542)]))
+        assert not any(isinstance(a, TapKeyIntent) and a.key.lower() == "i" for a in acts_toast)
+        assert any(isinstance(a, TapKeyIntent) and a.key == "esc" and a.reason == "close_shop_after_no_repair_toast" for a in acts_toast)
         assert hfsm.state == BotState.TELEPORT_ADDON_KEEP
 
-        # 4. Verify closed shop during BUY_GOLD_1B triggers re-open Merchant Trade (never pressing 'i')
-        hfsm.transition(BotState.MAINTENANCE_BUY_GOLD_1B, 200.0)
+        # 3. Verify closed shop during MAINTENANCE_REPAIR_ALL triggers re-open Merchant Trade (never pressing 'i')
+        hfsm.maint.reset_maintenance()
+        hfsm.transition(BotState.MAINTENANCE_REPAIR_ALL, 200.0)
         for step_i in range(4):
             acts = hfsm.step(PerceptionFrame(timestamp=201.0 + step_i * 1.0, gold=None, ui_detections=[]))
             assert not any(isinstance(a, TapKeyIntent) and a.key.lower() == "i" for a in acts)
@@ -451,10 +402,10 @@ def test_global_f7_recall_repair_persists_across_kill_and_highlighted_teleport_u
         assert hfsm.state == BotState.MAINTENANCE_WALK_MERCHANT
         assert any(isinstance(a, TapKeyIntent) and a.key == "tab" for a in acts_town_f7)
 
-        # 4. Failed shop open (repair_clicked=False) must NOT reset the 3-hour checkpoint!
+        # 4. Failed shop open (repair_clicked=False) in MAINTENANCE_REPAIR_ALL must NOT reset the 3-hour checkpoint!
         db.update_maintenance_checkpoint(now=t0 - 4 * 3600.0, gold_balance=200_000_000, coins_bought=0)
         assert db.is_maintenance_due(t0 + 50.0, 3.0 * 3600.0)
-        hfsm.transition(BotState.MAINTENANCE_BUY_GOLD_1B, t0 + 50.0)
+        hfsm.transition(BotState.MAINTENANCE_REPAIR_ALL, t0 + 50.0)
         hfsm.maint.shop_reopen_attempts = 2
         hfsm.maint.repair_clicked = False
         hfsm.maint.repair_verified = False
@@ -462,5 +413,19 @@ def test_global_f7_recall_repair_persists_across_kill_and_highlighted_teleport_u
             hfsm.step(PerceptionFrame(timestamp=t0 + 51.0 + step_i, gold=None, ui_detections=[]))
         assert hfsm.state == BotState.TELEPORT_ADDON_KEEP
         assert db.is_maintenance_due(t0 + 60.0, 3.0 * 3600.0) is True
+
+        # 5. Gold >= 3.85B or NOTICE_GOLD_OVERFLOW does NOT trigger /kill loop when enable_buy_gold_1b is false!
+        db.update_maintenance_checkpoint(now=t0 + 60.0, gold_balance=3_950_000_000, coins_bought=0)
+        hfsm.transition(BotState.FARM_MOUSE, t0 + 70.0)
+        hfsm.nav.known_interface_mode = "mouse"
+        hfsm.step(
+            PerceptionFrame(
+                timestamp=t0 + 71.0,
+                coords=CoordReading(596, 1845, 0.99),
+                gold=GoldReading(3_950_000_000, 0.98),
+                ui_detections=[_ui(UIClass.NOTICE_GOLD_OVERFLOW, 400, 300)],
+            )
+        )
+        assert hfsm.state == BotState.FARM_MOUSE
     finally:
         db.close()

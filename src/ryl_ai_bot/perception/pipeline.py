@@ -273,7 +273,7 @@ class PerceptionPipeline:
             pov, pov_conf = self._cached_pov
 
         gold = None
-        if want_gold_ocr or state == BotState.MAINTENANCE_BUY_GOLD_1B:
+        if want_gold_ocr or (self.cfg.buy_gold_enabled and state == BotState.MAINTENANCE_BUY_GOLD_1B):
             gold_box_det = next(
                 (d for d in ui_dets if d.label == UIClass.BOX_GOLD_AMOUNT.value),
                 None,

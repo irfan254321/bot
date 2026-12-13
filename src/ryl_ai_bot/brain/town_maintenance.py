@@ -220,11 +220,15 @@ class TownMaintenanceController:
             return ([MouseLookIntent(dx=75, dy=0, steps=4, reason="find_merchant_mouselook")], False)
         return ([MmbYawIntent(dx=75, sx=400, sy=220, steps=4, reason="find_merchant_yaw")], False)
 
-    def step_repair_all(self, frame: PerceptionFrame) -> tuple[list[ActionIntent], bool]:
-        """Click Repair All -> confirm Yes/OK or accept 'No equipment to repair.' toast after settle wait."""
+    def step_repair_all(self, frame: PerceptionFrame, session_id: str = "default") -> tuple[list[ActionIntent], bool]:
+        """Click Repair All -> confirm Yes/OK or accept 'No equipment to repair.' toast, then close shop if repair-only."""
         now = frame.timestamp
         if (now - self.last_action_ts) < 0.75:
             return ([], False)
+
+        # In repair-only mode, close shop cleanly on the tick after Yes/OK confirmation settles
+        if self.repair_verified and not self.cfg.buy_gold_enabled:
+            return self._finish_maintenance_and_close_shop(frame, session_id, "close_shop_after_repair")
 
         yes_btn = frame.best_ui(UIClass.BTN_CONFIRM_YES) or frame.best_ui(UIClass.DIALOG_OK_BTN)
         if yes_btn is not None and self.repair_clicked:
@@ -240,18 +244,21 @@ class TownMaintenanceController:
                         reason="confirm_repair_yes",
                     )
                 ],
-                True,
+                self.cfg.buy_gold_enabled,
             )
 
         confirm_wait = float(self.cfg.maintenance.get("repair_confirm_wait_sec", 1.4))
         if self.repair_clicked and yes_btn is None and (now - self.repair_clicked_ts) >= confirm_wait:
             # Either 'No equipment to repair.' toast appeared or repair completed cleanly without Yes modal
             self.repair_verified = True
+            if not self.cfg.buy_gold_enabled:
+                return self._finish_maintenance_and_close_shop(frame, session_id, "close_shop_after_no_repair_toast")
             return ([], True)
 
         repair_btn = frame.best_ui(UIClass.BTN_REPAIR_ALL)
         if not self.repair_clicked and repair_btn is not None:
             self.last_action_ts = now
+            self.shop_missing_streak = 0
             self.repair_clicked = True
             self.repair_clicked_ts = now
             return (
@@ -266,6 +273,23 @@ class TownMaintenanceController:
                 ],
                 False,
             )
+
+        if not self.repair_clicked and not self.cfg.buy_gold_enabled and not frame.has_open_ui_window():
+            self.last_action_ts = now
+            self.shop_missing_streak += 1
+            if self.shop_missing_streak >= 3:
+                if self.shop_reopen_attempts < 2:
+                    self.shop_reopen_attempts += 1
+                    self.shop_missing_streak = 0
+                    self.merchant_tab_sent = False
+                    self.need_reopen_merchant = True
+                    logger.warning("Shop closed unexpectedly before Repair All; re-opening Merchant Trade (attempt %d).", self.shop_reopen_attempts)
+                    return ([], False)
+                logger.warning("Shop stayed closed before Repair All after reopen retries; proceeding to teleporter cleanly.")
+                return self._finish_maintenance_and_close_shop(frame, session_id, "close_shop_missing_fallback")
+        elif repair_btn is not None or frame.has_open_ui_window():
+            self.shop_missing_streak = 0
+
         return ([], False)
 
     def _finish_maintenance_and_close_shop(self, frame: PerceptionFrame, session_id: str, reason: str) -> tuple[list[ActionIntent], bool]:

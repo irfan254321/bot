@@ -246,7 +246,7 @@ class BotRuntimeEngine:
         ticks = 0
         logger.info("BotRuntimeEngine started (live=%s, session=%s)", self.live, self.hfsm.session_id)
         logger.info(
-            "Hotkeys: [F7] Recall + Repair & Buy Gold Now | [F8] Snapshot | [F9] Pause | [F10] Instant Stop (Next 3h Maint in %.1fm)",
+            "Hotkeys: [F7] Recall + Repair Now | [F8] Snapshot | [F9] Pause | [F10] Instant Stop (Next 3h Maint in %.1fm)",
             self.hfsm.maintenance_remaining_minutes(time.time()),
         )
         try:
@@ -271,7 +271,7 @@ class BotRuntimeEngine:
                 if "force_maint" in triggers:
                     self.hfsm.force_maintenance_requested = True
                     beep_cue(1100, 100)
-                    logger.info("F7 Recall + Repair & Buy Gold Now triggered! (3h automatic schedule stays active)")
+                    logger.info("F7 Recall + Repair Now triggered! (3h automatic schedule stays active)")
 
                 require_focus = bool(self.cfg.vm_display.get("require_focus", True))
                 if self.live and require_focus and not self.window_guard.is_game_focused():

@@ -160,12 +160,13 @@ class BotHFSM:
             return (True, "manual_f7")
         if frame.best_ui(UIClass.TOOLTIP_DURABILITY_RED) is not None:
             return (True, "durability_red")
-        if frame.best_ui(UIClass.NOTICE_GOLD_OVERFLOW) is not None:
-            return (True, "gold_overflow_4b")
-        if frame.gold is not None and frame.gold.amount >= int(
-            self.cfg.maintenance.get("gold_cap_emergency", 3_850_000_000)
-        ):
-            return (True, "gold_near_4b_cap")
+        if self.cfg.buy_gold_enabled:
+            if frame.best_ui(UIClass.NOTICE_GOLD_OVERFLOW) is not None:
+                return (True, "gold_overflow_4b")
+            if frame.gold is not None and frame.gold.amount >= int(
+                self.cfg.maintenance.get("gold_cap_emergency", 3_850_000_000)
+            ):
+                return (True, "gold_near_4b_cap")
         interval_sec = float(self.cfg.maintenance.get("interval_hours", 3.0)) * 3600.0
         if self.db.is_maintenance_due(frame.timestamp, interval_sec):
             return (True, "timer_3h")
@@ -331,9 +332,16 @@ class BotHFSM:
                 mode_intents = self.nav.ensure_mode("keyboard", now, frame)
                 if mode_intents or not self.nav.is_mode_ready("keyboard", now, frame):
                     return mode_intents
-            intents, done = self.maint.step_repair_all(frame)
+            intents, done = self.maint.step_repair_all(frame, self.session_id)
+            if self.maint.need_reopen_merchant:
+                self.maint.need_reopen_merchant = False
+                self.transition(BotState.MAINTENANCE_OPEN_MERCHANT, now, "reopen_merchant_after_shop_closed")
+                return intents
             if done:
-                self.transition(BotState.MAINTENANCE_BUY_GOLD_1B, now, "repair_done_check_gold")
+                if self.cfg.buy_gold_enabled:
+                    self.transition(BotState.MAINTENANCE_BUY_GOLD_1B, now, "repair_done_check_gold")
+                else:
+                    self.transition(BotState.TELEPORT_ADDON_KEEP, now, "repair_done_go_teleport")
             return intents
 
         if self.state == BotState.MAINTENANCE_BUY_GOLD_1B:

@@ -60,6 +60,7 @@ database:
 
 maintenance:
   interval_hours: 3.0
+  enable_buy_gold_1b: false       # Set true only if auto-buying Gold Coin 1B; false = repair-only (manual Vault)
   gold_coin_price: 1100000000
   gold_reserve_buffer: 50000000
   gold_cap_emergency: 3850000000

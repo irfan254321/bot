@@ -68,6 +68,10 @@ class BotConfig:
         return [Waypoint(name=str(w["name"]), point=Point2D(float(w["x"]), float(w["y"]))) for w in wps]
 
     @property
+    def buy_gold_enabled(self) -> bool:
+        return bool(self.maintenance.get("enable_buy_gold_1b", False))
+
+    @property
     def gold_buy_threshold(self) -> int:
         m = self.maintenance
         return int(m["gold_coin_price"]) + int(m.get("gold_reserve_buffer", 50_000_000))
