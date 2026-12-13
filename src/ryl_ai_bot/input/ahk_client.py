@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import shutil
 import subprocess
+import threading
 from typing import Protocol
 
 from ryl_ai_bot.config import BotConfig
@@ -26,10 +27,15 @@ from ryl_ai_bot.input.intents import (
 
 
 class InputDriver(Protocol):
+    killed_by_hotkey: bool
+
     def execute(self, intent: ActionIntent) -> bool:
         ...
 
     def release_all(self) -> None:
+        ...
+
+    def emergency_stop(self) -> None:
         ...
 
     def close(self) -> None:
@@ -80,8 +86,11 @@ class MockInputDriver:
         self.cfg = cfg
         self.history: list[ActionIntent] = []
         self.commands: list[str] = []
+        self.killed_by_hotkey: bool = False
 
     def execute(self, intent: ActionIntent) -> bool:
+        if self.killed_by_hotkey:
+            return False
         wire = format_ahk_command(intent, self.cfg)
         if wire is None:
             return False
@@ -90,10 +99,18 @@ class MockInputDriver:
         return True
 
     def release_all(self) -> None:
-        self.execute(ReleaseAllIntent(reason="mock_release_all"))
+        if not self.killed_by_hotkey:
+            self.execute(ReleaseAllIntent(reason="mock_release_all"))
+
+    def emergency_stop(self) -> None:
+        if not self.killed_by_hotkey:
+            self.history.append(ReleaseAllIntent(reason="emergency_stop"))
+            self.commands.append("RELEASE_ALL")
+            self.killed_by_hotkey = True
 
     def close(self) -> None:
-        self.release_all()
+        if not self.killed_by_hotkey:
+            self.release_all()
 
 
 class AhkBridgeClient:
@@ -102,6 +119,8 @@ class AhkBridgeClient:
     def __init__(self, cfg: BotConfig) -> None:
         self.cfg = cfg
         self.proc: subprocess.Popen[str] | None = None
+        self.killed_by_hotkey: bool = False
+        self._io_lock = threading.RLock()
 
     def _find_ahk_executable(self) -> str:
         custom = self.cfg.ahk.get("exe_path")
@@ -139,15 +158,38 @@ class AhkBridgeClient:
         if banner != "READY|AHK_V2":
             raise RuntimeError(f"Unexpected AHK bridge banner: {banner!r}")
 
+    def _check_ahk_hotkey_exit(self) -> bool:
+        if self.killed_by_hotkey:
+            return True
+        if self.proc is not None and self.proc.poll() == 99:
+            self.killed_by_hotkey = True
+            return True
+        return False
+
     def _send_line(self, line: str) -> str:
-        if self.proc is None or self.proc.poll() is not None:
-            self.start()
-        assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
-        self.proc.stdin.write(line + "\n")
-        self.proc.stdin.flush()
-        return self.proc.stdout.readline().strip()
+        if self._check_ahk_hotkey_exit():
+            return "KILLED|F10"
+        with self._io_lock:
+            if self._check_ahk_hotkey_exit():
+                return "KILLED|F10"
+            if self.proc is None or self.proc.poll() is not None:
+                self.start()
+            assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
+            try:
+                self.proc.stdin.write(line + "\n")
+                self.proc.stdin.flush()
+                resp = self.proc.stdout.readline().strip()
+            except OSError:
+                if self._check_ahk_hotkey_exit():
+                    return "KILLED|F10"
+                return ""
+            if self._check_ahk_hotkey_exit():
+                return "KILLED|F10"
+            return resp
 
     def execute(self, intent: ActionIntent) -> bool:
+        if self._check_ahk_hotkey_exit():
+            return False
         wire = format_ahk_command(intent, self.cfg)
         if wire is None:
             return False
@@ -155,20 +197,55 @@ class AhkBridgeClient:
         return resp.startswith("OK|") or resp == "PONG"
 
     def release_all(self) -> None:
+        if self._check_ahk_hotkey_exit():
+            return
         if self.proc is not None and self.proc.poll() is None:
+            if self._io_lock.acquire(timeout=0.08):
+                try:
+                    if self.proc is not None and self.proc.poll() is None and self.proc.stdin is not None:
+                        self.proc.stdin.write("RELEASE_ALL\n")
+                        self.proc.stdin.flush()
+                        if self.proc.stdout is not None:
+                            self.proc.stdout.readline()
+                except OSError:
+                    pass
+                finally:
+                    self._io_lock.release()
+
+    def emergency_stop(self) -> None:
+        """Immediately halt all held keys/clicks and stop AHK without waiting for slow pipe calls."""
+        self.killed_by_hotkey = True
+        proc = self.proc
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            if proc.stdin is not None:
+                proc.stdin.write("QUIT\n")
+                proc.stdin.flush()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=0.12)
+        except subprocess.TimeoutExpired:
             try:
-                self._send_line("RELEASE_ALL")
+                proc.terminate()
             except OSError:
                 pass
 
     def close(self) -> None:
-        if self.proc is not None and self.proc.poll() is None:
+        proc = self.proc
+        if proc is not None and proc.poll() is None:
+            if not self.killed_by_hotkey and self._io_lock.acquire(timeout=0.15):
+                try:
+                    if proc.stdin is not None:
+                        proc.stdin.write("QUIT\n")
+                        proc.stdin.flush()
+                except OSError:
+                    pass
+                finally:
+                    self._io_lock.release()
             try:
-                self._send_line("QUIT")
-            except OSError:
-                pass
-            try:
-                self.proc.wait(timeout=2.0)
+                proc.wait(timeout=1.0)
             except subprocess.TimeoutExpired:
-                self.proc.kill()
+                proc.kill()
         self.proc = None

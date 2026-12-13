@@ -45,19 +45,43 @@ class BotRuntimeEngine:
         )
         self.perception = PerceptionPipeline(cfg)
         self.hfsm = BotHFSM(cfg, self.db)
+        self._running = False
+        self._kill_requested = False
+        self._black_frames = 0
+        self._last_hard_neg_ts = -999.0
+        self._last_heartbeat_ts = -999.0
+        self._last_focus_log_ts = -999.0
         self.hotkeys = HotkeyPoller(
             {
                 "kill": str(cfg.safety.get("kill_switch", "F10")),
                 "pause": str(cfg.safety.get("pause_toggle", "F9")),
                 "capture": str(cfg.safety.get("capture_key", "F8")),
                 "force_maint": str(cfg.safety.get("force_maintenance_key", "F7")),
-            }
+            },
+            on_trigger=self._on_hotkey_async,
+            start_background=live,
         )
-        self._running = False
-        self._black_frames = 0
-        self._last_hard_neg_ts = -999.0
-        self._last_heartbeat_ts = -999.0
-        self._last_focus_log_ts = -999.0
+
+    def _on_hotkey_async(self, action: str) -> None:
+        if action == "kill":
+            self._kill_requested = True
+            self._running = False
+            self.driver.emergency_stop()
+        elif action == "pause":
+            self.hfsm.auto_loot_e_active = False
+            self.driver.release_all()
+
+    def _is_killed(self) -> bool:
+        if self._kill_requested or getattr(self.driver, "killed_by_hotkey", False):
+            self._kill_requested = True
+            self._running = False
+            return True
+        if isinstance(self.driver, AhkBridgeClient) and self.driver.proc is not None and self.driver.proc.poll() == 99:
+            self.driver.killed_by_hotkey = True
+            self._kill_requested = True
+            self._running = False
+            return True
+        return False
 
     def target_tick_hz(self) -> float:
         fps_cfg = self.cfg.vm_display.get("adaptive_fps", {})
@@ -153,6 +177,8 @@ class BotRuntimeEngine:
         else:
             self._black_frames = 0
 
+        if self._is_killed():
+            return []
         self._check_and_log_hard_negatives(bgr, frame)
         prev_state = self.hfsm.state
         intents = self.hfsm.step(frame)
@@ -161,7 +187,11 @@ class BotRuntimeEngine:
             if self.hfsm.state in (BotState.TOWN_DECIDER, BotState.TRAVEL_WASD_TO_SPOT):
                 self.perception.hud_ocr.kalman.arm_teleport_jump()
         for intent in intents:
+            if self._is_killed():
+                return []
             executed = self.driver.execute(intent)
+            if self._is_killed():
+                return []
             logger.info("Intent (%s): %s [%s]", "OK" if executed else "BLOCKED", type(intent).__name__, intent.reason)
             if (
                 executed
@@ -171,9 +201,13 @@ class BotRuntimeEngine:
             ):
                 # Capture high-speed UI-only burst so the ~1.5s INTERFACE TYPE banner is never missed by 2s full-tick latency
                 for _ in range(6):
-                    time.sleep(0.15)
+                    if self._is_killed():
+                        return []
+                    time.sleep(0.13)
+                    if self._is_killed():
+                        return []
                     burst_img = self.capture.grab_region(0, 0)
-                    ui_dets = self.perception.yolo_ui.detect(burst_img.bgr)
+                    ui_dets = self.perception.detect_ui_verified(burst_img.bgr)
                     self.hfsm.nav.observe_frame(PerceptionFrame(timestamp=time.time(), ui_detections=ui_dets))
                     if not self.hfsm.nav.is_awaiting_mode_banner:
                         logger.info("Mode banner confirmed via fast burst -> %s", self.hfsm.nav.known_interface_mode)
@@ -209,8 +243,9 @@ class BotRuntimeEngine:
                 now = time.time()
 
                 triggers = self.hotkeys.poll_triggered()
-                if "kill" in triggers:
+                if "kill" in triggers or self._is_killed():
                     logger.warning("Kill switch pressed! Stopping bot cleanly.")
+                    self.driver.emergency_stop()
                     beep_cue(440, 180)
                     break
                 if "pause" in triggers:
@@ -248,6 +283,10 @@ class BotRuntimeEngine:
                     logger.info("Saved 800x600 snapshot: %s", out)
 
                 self.step_once(img.bgr, now)
+                if self._is_killed():
+                    logger.warning("Kill switch pressed during tick! Stopping bot cleanly.")
+                    beep_cue(440, 180)
+                    break
                 ticks += 1
 
                 period = 1.0 / max(1.0, self.target_tick_hz())
@@ -261,6 +300,7 @@ class BotRuntimeEngine:
             raise
         finally:
             self._running = False
+            self.hotkeys.close()
             self.driver.release_all()
             self.driver.close()
             self.capture.close()

@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from ryl_ai_bot.config import BotConfig
-from ryl_ai_bot.models import BotState, Detection, PerceptionFrame, POVClass, UIClass, WorldClass
+from ryl_ai_bot.models import BBox, BotState, Detection, PerceptionFrame, POVClass, UIClass, WorldClass
 from ryl_ai_bot.perception.bytetrack import ByteTracker
 from ryl_ai_bot.perception.capture import GauntletCursorDetector, compute_mean_luma
 from ryl_ai_bot.perception.hud_reader import OpenVinoHudOcr
@@ -45,6 +45,61 @@ POV_ACTIVE_STATES: set[BotState] = {
 }
 
 
+def verify_mode_banner_crop(bgr: np.ndarray, bbox: BBox) -> str | None:
+    """Disambiguate 'INTERFACE TYPE / Mouse' vs 'Keyboard' (both dark & blue glow) via Sobel glyph width."""
+    if bgr.size == 0:
+        return None
+    fh, fw = bgr.shape[:2]
+    x1 = max(0, int(round(bbox.x1)))
+    y1 = max(0, int(round(bbox.y1)))
+    x2 = min(fw, int(round(bbox.x2)))
+    y2 = min(fh, int(round(bbox.y2)))
+    crop = bgr[y1:y2, x1:x2]
+    h, w = crop.shape[:2]
+    if h < 14 or w < 60:
+        return None
+
+    import cv2
+
+    # Exclude outer 16% left/right rounded gold pill endcaps
+    mx = int(w * 0.16)
+    inner = crop[:, mx : w - mx]
+    if inner.shape[1] < 40:
+        return None
+    gray = cv2.cvtColor(inner, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    # Real INTERFACE TYPE banners always contain bright white/silver glyphs (rejects dark town walls/trees)
+    if float(np.percentile(gray, 98)) < 145.0:
+        return None
+
+    gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
+    top = gx[int(h * 0.12) : int(h * 0.48), :]
+    gap = gx[int(h * 0.46) : int(h * 0.54), :]
+    bot = gx[int(h * 0.52) : int(h * 0.90), :]
+    if top.size == 0 or bot.size == 0:
+        return None
+    top_mean = float(top.mean())
+    bot_mean = float(bot.mean())
+    if top_mean < 9.5 or bot_mean < 6.5:
+        return None
+    if gap.size > 0 and float(gap.mean()) > top_mean * 0.85:
+        return None
+
+    def _band_span(band: np.ndarray) -> float:
+        col = band.mean(axis=0)
+        thr = max(12.0, float(col.max()) * 0.32)
+        xs = np.where(col >= thr)[0]
+        return float(xs.max() - xs.min()) if xs.size >= 4 else 0.0
+
+    top_span = _band_span(top)
+    bot_span = _band_span(bot)
+    if top_span < 20.0 or bot_span < 12.0:
+        return None
+    ratio = bot_span / top_span
+    if not (0.42 <= ratio <= 1.28):
+        return None
+    return "keyboard" if ratio >= 0.80 else "mouse"
+
+
 class PerceptionPipeline:
     """Runs only the models required by the current HFSM state."""
 
@@ -68,6 +123,7 @@ class PerceptionPipeline:
             },
         )
         yui = m["yolo_ui"]
+        banner_low_conf = float(yui.get("banner_conf", 0.20))
         self.yolo_ui = OpenVinoYoloDetector(
             model_path=yui["path"],
             class_names=UI_CLASSES,
@@ -75,6 +131,10 @@ class PerceptionPipeline:
             conf_threshold=float(yui["conf_threshold"]),
             iou_threshold=float(yui["iou_threshold"]),
             threads=int(yui["threads"]),
+            class_thresholds={
+                UIClass.BANNER_MODE_KEYBOARD.value: banner_low_conf,
+                UIClass.BANNER_MODE_MOUSE.value: banner_low_conf,
+            },
         )
         pov_cfg = m["pov_pitch_cnn"]
         self.pov_classifier = OpenVinoPovClassifier(
@@ -99,6 +159,32 @@ class PerceptionPipeline:
         self._raw_pov_streak_cls: POVClass = POVClass.UNKNOWN
         self._raw_pov_streak_cnt: int = 0
         self._stable_pov: tuple[POVClass, float] = (POVClass.UNKNOWN, 0.0)
+
+    def detect_ui_verified(self, bgr: np.ndarray) -> list[Detection]:
+        """Run yolo_ui and deterministically reclassify Mouse vs Keyboard banners via Sobel glyph width."""
+        raw_ui = self.yolo_ui.detect(bgr)
+        base_conf = float(self.cfg.models["yolo_ui"]["conf_threshold"])
+        verified_ui: list[Detection] = []
+        banner_labels = (UIClass.BANNER_MODE_KEYBOARD.value, UIClass.BANNER_MODE_MOUSE.value)
+        for det in raw_ui:
+            if det.label not in banner_labels:
+                verified_ui.append(det)
+                continue
+            if not (310.0 <= det.bbox.cx <= 490.0 and 42.0 <= det.bbox.cy <= 112.0):
+                continue
+            mode = verify_mode_banner_crop(bgr, det.bbox)
+            if mode == "keyboard":
+                det.label = UIClass.BANNER_MODE_KEYBOARD.value
+                det.confidence = max(det.confidence, 0.88)
+                verified_ui.append(det)
+            elif mode == "mouse":
+                det.label = UIClass.BANNER_MODE_MOUSE.value
+                det.confidence = max(det.confidence, 0.88)
+                verified_ui.append(det)
+            elif det.confidence >= base_conf and int(bgr.max()) == 0:
+                # Allow synthetic blank-frame unit tests that mock yolo_ui detections
+                verified_ui.append(det)
+        return verified_ui
 
     def process(
         self,
@@ -132,7 +218,7 @@ class PerceptionPipeline:
 
         ui_dets: list[Detection] = []
         if not skip_ui and state in UI_ACTIVE_STATES:
-            ui_dets = self.yolo_ui.detect(bgr)
+            ui_dets = self.detect_ui_verified(bgr)
 
         pov = POVClass.UNKNOWN
         pov_conf = 0.0

@@ -84,26 +84,28 @@ def test_pov_pitch_correction_and_wasd_leash_return():
         hfsm.step(PerceptionFrame(timestamp=13.8, coords=CoordReading(598, 1844, 0.99)))
         assert hfsm.farm.phase == FarmPhase.SCAN
 
-        # 5. Extreme drift > 145 units (820, 1845) -> LEASH_RETURN_WASD -> tap W to enter Keyboard Mode (0 ESC!) -> walk WASD -> return
+        # 5. Extreme drift > 145 units (820, 1845) -> LEASH_RETURN_WASD -> 1x ESC to enter Keyboard Mode -> walk WASD -> return
         hfsm.step(PerceptionFrame(timestamp=14.0, coords=CoordReading(820, 1845, 0.99)))
         assert hfsm.state == BotState.LEASH_RETURN_WASD
 
         acts_mode = hfsm.step(PerceptionFrame(timestamp=14.2, coords=CoordReading(820, 1845, 0.99)))
-        assert any(isinstance(a, TapKeyIntent) and a.key == "w" and a.reason == "switch_to_keyboard_wasd" for a in acts_mode)
-        assert not any(isinstance(a, TapKeyIntent) and a.key == "esc" for a in acts_mode)
+        assert any(isinstance(a, TapKeyIntent) and a.key == "esc" and a.reason == "switch_to_keyboard" for a in acts_mode)
 
+        kb_banner = Detection(label=UIClass.BANNER_MODE_KEYBOARD.value, confidence=0.92, bbox=BBox(305, 60, 473, 92))
         acts_walk = hfsm.step(
             PerceptionFrame(
                 timestamp=14.5,
                 coords=CoordReading(820, 1845, 0.99),
                 pov=POVClass.GROUND_TOO_HIGH,
+                ui_detections=[kb_banner],
             )
         )
+        assert hfsm.nav.known_interface_mode == "keyboard"
         assert any(isinstance(a, HoldKeyIntent) and a.key == "w" and a.hold for a in acts_walk)
         assert any(isinstance(a, MouseLookIntent) and a.dy < 0 for a in acts_walk)
 
-        # Arrived back near spot center (596, 1845) -> returns to FARM_MOUSE
-        hfsm.step(PerceptionFrame(timestamp=16.0, coords=CoordReading(598, 1844, 0.99)))
+        # Arrived back within 25u of spot center (596, 1831 -> dist=14.0 <= 25.0) -> returns immediately to FARM_MOUSE
+        hfsm.step(PerceptionFrame(timestamp=16.0, coords=CoordReading(596, 1831, 0.99)))
         assert hfsm.state == BotState.FARM_MOUSE
     finally:
         db.close()
@@ -144,26 +146,21 @@ def test_unknown_boot_mode_probes_esc_and_verifies_banner():
         hfsm.transition(BotState.FARM_MOUSE, 1.0)
         assert hfsm.nav.known_interface_mode is None
 
-        # 1. Unknown boot mode -> deterministic W tap first (guarantees Keyboard Mode without blind ESC loop)
+        # 1. Unknown boot mode -> sends single ESC probe to read verified banner
         acts1 = hfsm.step(PerceptionFrame(timestamp=1.1, coords=CoordReading(625, 1790, 0.99)))
         assert len(acts1) == 1
-        assert isinstance(acts1[0], TapKeyIntent) and acts1[0].key == "w"
-        assert hfsm.nav.known_interface_mode == "keyboard"
-
-        # 2. After short settle (>= 0.22s), sends single ESC to enter Mouse Mode
-        acts2 = hfsm.step(PerceptionFrame(timestamp=1.4, coords=CoordReading(625, 1790, 0.99)))
-        assert len(acts2) == 1 and isinstance(acts2[0], TapKeyIntent) and acts2[0].key == "esc"
+        assert isinstance(acts1[0], TapKeyIntent) and acts1[0].key == "esc" and acts1[0].reason == "probe_mode_esc"
         assert hfsm.nav.is_awaiting_mode_banner
 
         # While awaiting banner, bot does NOT spam ESC every tick
-        acts_wait = hfsm.step(PerceptionFrame(timestamp=2.2, coords=CoordReading(625, 1790, 0.99)))
+        acts_wait = hfsm.step(PerceptionFrame(timestamp=1.8, coords=CoordReading(625, 1790, 0.99)))
         assert acts_wait == []
 
         # Mouse banner pops up -> mode locked; MMB/cursor jitter never wipes known mode
-        m_banner = Detection(label=UIClass.BANNER_MODE_MOUSE.value, confidence=0.94, bbox=BBox(260, 40, 540, 85))
+        m_banner = Detection(label=UIClass.BANNER_MODE_MOUSE.value, confidence=0.94, bbox=BBox(305, 60, 473, 92))
         hfsm.step(
             PerceptionFrame(
-                timestamp=2.4,
+                timestamp=2.1,
                 coords=CoordReading(625, 1790, 0.99),
                 ui_detections=[m_banner],
             )
@@ -241,11 +238,13 @@ def test_post_kill_respawn_settle_zero_move_self_heal_and_pov_2frame_consensus()
         # Still inside 2.0s respawn settle window -> waits without firing ESC prematurely
         acts_wait = hfsm.step(PerceptionFrame(timestamp=200_116.2, coords=CoordReading(1081, 2634, 0.99)))
         assert acts_wait == []
-        # After settle window (>200_117.0s) -> taps W (WASD) to enter Keyboard Mode cleanly with ZERO ESC!
+        # After settle window (>200_117.0s) -> presses ESC once to switch Mouse -> Keyboard (never W which stays in Mouse Mode!)
         acts_probe = hfsm.step(PerceptionFrame(timestamp=200_117.2, coords=CoordReading(1081, 2634, 0.99)))
-        assert any(isinstance(a, TapKeyIntent) and a.key == "w" and a.reason == "switch_to_keyboard_wasd" for a in acts_probe)
-        assert not any(isinstance(a, TapKeyIntent) and a.key == "esc" for a in acts_probe)
+        assert any(isinstance(a, TapKeyIntent) and a.key == "esc" and a.reason == "switch_to_keyboard" for a in acts_probe)
+        # Even if banner fades unseen in headless test, pending mode finalizes cleanly after 2.2s without ESC spam!
+        acts_after = hfsm.step(PerceptionFrame(timestamp=200_119.6, coords=CoordReading(1081, 2634, 0.99)))
         assert hfsm.nav.known_interface_mode == "keyboard"
+        assert not any(isinstance(a, TapKeyIntent) and a.key == "esc" for a in acts_after)
     finally:
         db.close()
 
@@ -315,3 +314,62 @@ def test_post_kill_respawn_settle_zero_move_self_heal_and_pov_2frame_consensus()
     th, tw = tpl.shape[:2]
     with_cur[215:215 + th, 395:395 + tw] = tpl
     assert cd.is_visible(with_cur, (400, 220)) is True
+
+
+def test_sobel_banner_verifier_separates_blue_keyboard_from_mouse_and_rejects_town_walls():
+    import cv2
+    from ryl_ai_bot.models import WorldClass
+    from ryl_ai_bot.perception.pipeline import PerceptionPipeline
+
+    cfg = load_config("config/bot_800x600.yaml")
+    pipe = PerceptionPipeline(cfg)
+
+    # 1. Real blue-glow 'INTERFACE TYPE / Keyboard' banner at farming spot (previously misread by yolo_ui as mouse!)
+    w2_blue_kb = cv2.imread("dataset/raw_800x600/W2_combat_drop/W2_combat_drop_1797062654442.png")
+    dets_blue_kb = pipe.detect_ui_verified(w2_blue_kb)
+    assert any(d.label == UIClass.BANNER_MODE_KEYBOARD.value for d in dets_blue_kb)
+    assert not any(d.label == UIClass.BANNER_MODE_MOUSE.value for d in dets_blue_kb)
+
+    # 2. Real dark 'Mouse' and 'Keyboard' banners in U4
+    u4_kb = cv2.imread("dataset/raw_800x600/U4_mode_banners_dura/U4_mode_banners_dura_1797065594433.png")
+    u4_ms = cv2.imread("dataset/raw_800x600/U4_mode_banners_dura/U4_mode_banners_dura_1797065605673.png")
+    assert any(d.label == UIClass.BANNER_MODE_KEYBOARD.value for d in pipe.detect_ui_verified(u4_kb))
+    assert any(d.label == UIClass.BANNER_MODE_MOUSE.value for d in pipe.detect_ui_verified(u4_ms))
+
+    # 3. Dark town house wall (W4) produces ZERO false-positive banners
+    w4_wall = cv2.imread("dataset/raw_800x600/W4_npc_and_obstacles/W4_npc_and_obstacles_1797063033593.png")
+    dets_wall = pipe.detect_ui_verified(w4_wall)
+    assert not any("banner_mode" in d.label for d in dets_wall)
+
+    # 4. RETURN_TO_SPOT yaw-gate blocks backward forward-click at err=139.7 deg, and monster interrupt resumes combat!
+    db = BotDatabase(":memory:")
+    try:
+        hfsm = BotHFSM(cfg, db)
+        hfsm.transition(BotState.FARM_MOUSE, 10.0)
+        hfsm.nav.known_interface_mode = "mouse"
+        hfsm.farm.enter_return_to_spot(10.0, hfsm._spot_center())
+        hfsm.farm.return_heading_deg = 160.0  # Facing South-East AWAY from (596, 1845) while standing at (660, 1790)
+
+        acts_yaw = hfsm.step(PerceptionFrame(timestamp=10.5, coords=CoordReading(660, 1790, 0.99)))
+        assert any(isinstance(a, MmbYawIntent) for a in acts_yaw)
+        assert not any(isinstance(a, ClickIntent) and "mouse_return" in a.reason for a in acts_yaw)
+
+        # Even inside yaw cooldown (+0.15s), still refuses to blind-click forward while err > 25 deg
+        acts_hold = hfsm.step(PerceptionFrame(timestamp=10.65, coords=CoordReading(660, 1790, 0.99)))
+        assert not any(isinstance(a, ClickIntent) and "mouse_return" in a.reason for a in acts_hold)
+
+        # When a valid monster appears inside spot radius (<=75u), RETURN_TO_SPOT immediately engages the monster!
+        mob = Detection(WorldClass.MOB_TARGET.value, 0.88, BBox(430, 250, 470, 310), track_id=77)
+        acts_engage = hfsm.step(
+            PerceptionFrame(timestamp=11.0, coords=CoordReading(635, 1825, 0.99), world_detections=[mob])
+        )
+        assert hfsm.farm.phase == FarmPhase.LOCKED_ATTACK
+        assert any(isinstance(a, ClickIntent) and "single_click_engage_mob" in a.reason for a in acts_engage)
+
+        # And in LEASH_RETURN_WASD, seeing monsters at (625, 1842) (dist=29.1 <= 50.0) immediately transitions to FARM_MOUSE!
+        hfsm.transition(BotState.LEASH_RETURN_WASD, 20.0)
+        hfsm.nav.known_interface_mode = "keyboard"
+        hfsm.step(PerceptionFrame(timestamp=20.2, coords=CoordReading(625, 1842, 0.99), world_detections=[mob]))
+        assert hfsm.state == BotState.FARM_MOUSE
+    finally:
+        db.close()

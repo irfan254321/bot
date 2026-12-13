@@ -1,4 +1,4 @@
-"""Closed-loop Keyboard Mode (WASD) navigation, verified ESC mode sync, and smooth mouselook."""
+"""Closed-loop Keyboard Mode (WASD) navigation, verified ESC mode sync, and anti-orbit mouselook."""
 
 from __future__ import annotations
 
@@ -46,7 +46,10 @@ class NavigationController:
         self._unsolicited_banner_mode: str | None = None
         self._unsolicited_banner_streak: int = 0
         self._zero_move_origin: Point2D | None = None
-        self._esc_to_mouse_sent: bool = False
+        self._pending_mode_after_esc: str | None = None
+        self._unverified_yaw_steps: int = 0
+        self._pre_turn_heading_deg: float | None = None
+        self._non_rotating_streak: int = 0
         self.travel_wp_index: int = 0
 
     @property
@@ -71,7 +74,7 @@ class NavigationController:
         self.awaiting_mode_banner_until = 0.0
         self._unsolicited_banner_mode = None
         self._unsolicited_banner_streak = 0
-        self._esc_to_mouse_sent = False
+        self._pending_mode_after_esc = None
         self.respawn_settle_until = max(self.respawn_settle_until, now + settle_sec)
         self.reset_motion(now)
 
@@ -82,6 +85,9 @@ class NavigationController:
         self._unstick_count = 0
         self._zero_move_origin = None
         self._holding_w = False
+        self._unverified_yaw_steps = 0
+        self._pre_turn_heading_deg = None
+        self._non_rotating_streak = 0
 
     @staticmethod
     def _is_valid_banner_box(det: Detection | None) -> bool:
@@ -110,9 +116,10 @@ class NavigationController:
             if self.is_awaiting_mode_banner or self.known_interface_mode is None:
                 self.known_interface_mode = detected_mode
                 self.awaiting_mode_banner_until = 0.0
-                self._esc_to_mouse_sent = False
+                self._pending_mode_after_esc = None
                 self._unsolicited_banner_mode = None
                 self._unsolicited_banner_streak = 0
+                self._non_rotating_streak = 0
             elif (
                 not self._holding_w
                 and detected_mode != self.known_interface_mode
@@ -133,7 +140,10 @@ class NavigationController:
         else:
             self._unsolicited_banner_mode = None
             self._unsolicited_banner_streak = 0
-            if frame.timestamp >= self.awaiting_mode_banner_until:
+            if self.awaiting_mode_banner_until > 0.0 and frame.timestamp >= self.awaiting_mode_banner_until:
+                if self._pending_mode_after_esc is not None:
+                    self.known_interface_mode = self._pending_mode_after_esc
+                    self._pending_mode_after_esc = None
                 self.awaiting_mode_banner_until = 0.0
 
         if frame.coords is None or frame.coords.is_predicted:
@@ -144,13 +154,22 @@ class NavigationController:
                 self._heading_anchor_pos = cur
             else:
                 dist = self._heading_anchor_pos.distance_to(cur)
-                if dist >= 3.5:
+                if dist >= 3.2:
                     measured = world_bearing_deg(self._heading_anchor_pos, cur)
-                    if self.heading_deg is None:
+                    if self._unverified_yaw_steps >= 2 and self._pre_turn_heading_deg is not None:
+                        actual_turn = abs(wrap_angle_deg(measured - self._pre_turn_heading_deg))
+                        if actual_turn < 10.0:
+                            self._non_rotating_streak += 1
+                        else:
+                            self._non_rotating_streak = 0
+                    if self.heading_deg is None or self._unverified_yaw_steps > 0:
+                        # Trust actual world movement vector directly after turning (never retain hallucinated est_yaw)
                         self.heading_deg = measured
                     else:
                         delta = wrap_angle_deg(measured - self.heading_deg)
-                        self.heading_deg = (self.heading_deg + 0.65 * delta) % 360.0
+                        self.heading_deg = (self.heading_deg + 0.70 * delta) % 360.0
+                    self._unverified_yaw_steps = 0
+                    self._pre_turn_heading_deg = self.heading_deg
                     self._heading_anchor_pos = cur
         else:
             self._heading_anchor_pos = None
@@ -161,17 +180,16 @@ class NavigationController:
         now: float,
         frame: PerceptionFrame | None = None,
     ) -> list[ActionIntent]:
-        """Switch Mouse->Keyboard via W (0 ESC!) and Keyboard->Mouse via deterministic W->ESC once."""
+        """Switch Mouse<->Keyboard cleanly via ESC + Sobel-verified banner (zero blind ESC loops)."""
         if now < self.ui_close_grace_until or now < self.respawn_settle_until:
             return []
 
         if self.known_interface_mode == target_mode:
-            self._esc_to_mouse_sent = False
+            self._pending_mode_after_esc = None
             return []
 
-        if target_mode == "keyboard":
-            self._esc_to_mouse_sent = False
-            if frame is not None and frame.has_open_ui_window():
+        if frame is not None and frame.has_open_ui_window():
+            if target_mode == "keyboard":
                 if (now - self._last_mode_toggle_ts) >= 0.65:
                     self._last_mode_toggle_ts = now
                     self.ui_close_grace_until = now + 0.50
@@ -179,38 +197,29 @@ class NavigationController:
                         TapKeyIntent(key="esc", hold_ms=55, reason="close_open_ui_before_keyboard_mode")
                     ]
                 return []
-            # In RYL, pressing W (WASD) natively switches Mouse Mode -> Keyboard Mode without pressing ESC!
-            self.known_interface_mode = "keyboard"
-            self.awaiting_mode_banner_until = 0.0
-            self.ui_close_grace_until = now + 0.18
-            return [TapKeyIntent(key="w", hold_ms=55, reason="switch_to_keyboard_wasd")]
-
-        # target_mode == "mouse" (spot farming ONLY)
-        if frame is not None and frame.has_open_ui_window() and self.known_interface_mode is None:
-            return []
+            if self.known_interface_mode is None:
+                return []
 
         if now < self.awaiting_mode_banner_until:
             return []
 
-        # If mode is unknown at start, tap W first so client is deterministically in Keyboard Mode (never blind ESC spam)
-        if self.known_interface_mode is None:
-            self.known_interface_mode = "keyboard"
-            self._esc_to_mouse_sent = False
-            self.ui_close_grace_until = now + 0.22
-            return [TapKeyIntent(key="w", hold_ms=55, reason="reset_to_keyboard_before_mouse")]
+        if self._pending_mode_after_esc is not None:
+            self.known_interface_mode = self._pending_mode_after_esc
+            self._pending_mode_after_esc = None
+            if self.known_interface_mode == target_mode:
+                return []
 
-        # We already pressed W -> ESC and 2.4s passed without Keyboard banner -> finalize as Mouse Mode cleanly (no loop!)
-        if self._esc_to_mouse_sent:
-            self._esc_to_mouse_sent = False
-            self.known_interface_mode = "mouse"
-            return []
-
-        if (now - self._last_mode_toggle_ts) >= 2.60:
+        if (now - self._last_mode_toggle_ts) >= 2.40:
             self._last_mode_toggle_ts = now
-            self._esc_to_mouse_sent = True
-            self.awaiting_mode_banner_until = now + 2.40
+            self.awaiting_mode_banner_until = now + 2.20
             prefix = self.release_walk("stop_walk_for_mode_switch")
-            return prefix + [TapKeyIntent(key="esc", hold_ms=55, reason="switch_to_mouse")]
+            if self.known_interface_mode is None:
+                self._pending_mode_after_esc = None
+                reason = "probe_mode_esc"
+            else:
+                self._pending_mode_after_esc = target_mode
+                reason = f"switch_to_{target_mode}"
+            return prefix + [TapKeyIntent(key="esc", hold_ms=55, reason=reason)]
         return []
 
     def is_mode_ready(
@@ -219,8 +228,10 @@ class NavigationController:
         now: float,
         frame: PerceptionFrame | None = None,
     ) -> bool:
-        """True only when mode matches target_mode (never execute actions while awaiting ESC banner)."""
+        """True only when mode matches target_mode and no ESC banner confirmation is pending."""
         if now < self.ui_close_grace_until or now < self.respawn_settle_until:
+            return False
+        if self.is_awaiting_mode_banner:
             return False
         if self.known_interface_mode == target_mode:
             return True
@@ -260,13 +271,20 @@ class NavigationController:
         arrival_radius: float,
         frame: PerceptionFrame | None = None,
     ) -> tuple[list[ActionIntent], bool]:
-        """Walk smoothly toward target using continuous W + relative MouseLook."""
+        """Walk smoothly toward target using continuous W + relative MouseLook with anti-orbit pivot."""
         if coords is None:
             return ([], False)
 
         dist = coords.distance_to(target)
         if dist <= arrival_radius:
             return (self.release_walk(f"arrived_{target_name}"), True)
+
+        # Closed-loop guard: if camera failed to rotate across 2 walked segments, re-sync Keyboard Mode via ESC!
+        if self._non_rotating_streak >= 2:
+            self._non_rotating_streak = 0
+            stop = self.release_walk("non_rotating_mode_desync_reprobe")
+            self.invalidate_after_respawn(now, settle_sec=0.25, preserve_mode=False)
+            return (stop, False)
 
         intents: list[ActionIntent] = []
 
@@ -333,13 +351,23 @@ class NavigationController:
         max_turn = int(self.cfg.navigation.get("max_turn_px", 120))
 
         if abs(err) > 8.0 and (now - self._last_yaw_ts) >= 0.16:
-            raw_dx = int(round(err * yaw_px_per_deg * 0.60))
+            raw_dx = int(round(err * yaw_px_per_deg * 0.72))
             dx = max(-max_turn, min(max_turn, raw_dx))
             if abs(dx) >= 4:
                 self._last_yaw_ts = now
+                if self._unverified_yaw_steps == 0:
+                    self._pre_turn_heading_deg = self.heading_deg
+                self._unverified_yaw_steps += 1
                 est_yaw = dx / max(0.5, yaw_px_per_deg)
-                self.heading_deg = (self.heading_deg + est_yaw) % 360.0
-                self._heading_anchor_pos = coords
+                # Prevent hallucinating full 180 deg U-turns when camera is blocked; verify after <=2 pivot steps
+                max_optimistic_steps = 1 if self._holding_w else 2
+                if self._unverified_yaw_steps <= max_optimistic_steps:
+                    self.heading_deg = (self.heading_deg + est_yaw) % 360.0
+                    err = wrap_angle_deg(bearing - self.heading_deg)
+                elif not self._holding_w and self._unverified_yaw_steps >= 3:
+                    # Force brief movement calibration to measure true camera direction instead of spinning blind
+                    self.heading_deg = None
+                    self._unverified_yaw_steps = 0
                 intents.append(
                     MouseLookIntent(
                         dx=dx,
@@ -350,8 +378,8 @@ class NavigationController:
                     )
                 )
 
-        # Keep W continuously held for all normal turns (<= 120 deg); only pause W on sharp >120 deg U-turn
-        if abs(err) <= 120.0:
+        # Pivot tightly in place on turns > 55 deg so character never orbits around small arrival circles
+        if self.heading_deg is None or abs(err) <= 55.0:
             if not self._holding_w or (now - self._last_w_refresh_ts) >= 1.5:
                 self._holding_w = True
                 self._last_w_refresh_ts = now

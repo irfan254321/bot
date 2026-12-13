@@ -54,10 +54,13 @@ class MouseFarmController:
         self.idle_sweeps: int = 0
         self.return_heading_deg: float | None = None
         self.return_anchor_coords: Point2D | None = None
+        self.return_started_ts: float = 0.0
         self.return_last_click_ts: float = -999.0
         self.return_last_yaw_ts: float = -999.0
+        self.return_unverified_yaws: int = 0
         self.failed_mob_stalls: dict[int, int] = {}
         self.stall_ignored_until: dict[int, float] = {}
+        self.owned_mob_until: dict[int, float] = {}
         self.owned_mob_ids: set[int] = set()
         self.total_kills: int = 0
         self.total_loot_presses: int = 0
@@ -69,6 +72,10 @@ class MouseFarmController:
         self.combat_engaged = False
         self.bystander_mob_ids.clear()
         self.initial_bag_positions.clear()
+        self.failed_mob_stalls.clear()
+        self.stall_ignored_until.clear()
+        self.owned_mob_until.clear()
+        self.owned_mob_ids.clear()
         self.lock_start_coords = None
         self.last_obs_coords = None
         self.last_player_move_ts = -999.0
@@ -76,6 +83,8 @@ class MouseFarmController:
         self.idle_sweeps = 0
         self.return_heading_deg = None
         self.return_anchor_coords = None
+        self.return_started_ts = 0.0
+        self.return_unverified_yaws = 0
 
     def enter_return_to_spot(self, now: float, coords: Point2D | None) -> None:
         """Walk back toward spot_center inside Mouse Mode without ESC mode switching."""
@@ -83,9 +92,33 @@ class MouseFarmController:
         self.idle_sweeps = 0
         self.locked_mob_id = None
         self.combat_engaged = False
+        self.return_started_ts = now
         self.return_anchor_coords = coords
         self.return_last_click_ts = -999.0
         self.return_last_yaw_ts = -999.0
+        self.return_unverified_yaws = 0
+
+    def active_ignored_mob_ids(self, now: float) -> set[int]:
+        """Return currently ignored mob track_ids, pruning expired TTL entries so detections never vanish permanently."""
+        expired_owned = [mid for mid, until in self.owned_mob_until.items() if now >= until]
+        for mid in expired_owned:
+            del self.owned_mob_until[mid]
+        expired_stall = [mid for mid, until in self.stall_ignored_until.items() if now >= until]
+        for mid in expired_stall:
+            del self.stall_ignored_until[mid]
+        return self.owned_mob_ids | set(self.owned_mob_until.keys()) | set(self.stall_ignored_until.keys())
+
+    def has_engageable_target(self, frame: PerceptionFrame) -> bool:
+        """Return True if a lootable gold_bag or clickable valid monster is currently on screen."""
+        now = frame.timestamp
+        if now >= self.loot_ignore_until_ts and self._find_lootable_bags(frame):
+            return True
+        for mob in filter_valid_mobs(frame, self.cfg, self.active_ignored_mob_ids(now)):
+            cx = int(round(mob.bbox.cx))
+            cy = int(round(mob.bbox.y1 + mob.bbox.height * 0.62))
+            if self.cfg.is_point_clickable(cx, cy):
+                return True
+        return False
 
     def _player_center(self) -> Point2D:
         px, py = self.cfg.farming.get("player_center", [400, 312])
@@ -224,10 +257,11 @@ class MouseFarmController:
             return None
 
         p_center = self._player_center()
+        active_ignored = self.active_ignored_mob_ids(frame.timestamp)
         best: Detection | None = None
         best_dist = 9999.0
         for d in all_mobs:
-            if d.track_id is not None and (d.track_id in self.bystander_mob_ids or d.track_id in self.owned_mob_ids):
+            if d.track_id is not None and (d.track_id in self.bystander_mob_ids or d.track_id in active_ignored):
                 continue
             d_pt = Point2D(d.bbox.cx, d.bbox.cy)
             dist_lock = d_pt.distance_to(self.locked_last_pos) if self.locked_last_pos is not None else 9999.0
@@ -259,51 +293,69 @@ class MouseFarmController:
         if self.phase == FarmPhase.RETURN_TO_SPOT:
             sc = self.cfg.navigation["spot_center"]
             spot = Point2D(float(sc[0]), float(sc[1]))
-            arr_r = float(self.cfg.navigation.get("leash_return_radius", 10.0))
-            if cur_coords is not None and cur_coords.distance_to(spot) <= arr_r:
+            arr_r = float(self.cfg.navigation.get("leash_return_radius", 25.0))
+            leash_r = float(self.cfg.navigation.get("leash_radius", 75.0))
+            max_return_sec = float(f_cfg.get("max_return_to_spot_sec", 14.0))
+            dist_spot = cur_coords.distance_to(spot) if cur_coords is not None else 0.0
+
+            # Immediately resume looting/attacking when back inside spot or whenever a valid monster/gold appears!
+            if (
+                (cur_coords is not None and dist_spot <= arr_r)
+                or (self.return_started_ts > 0.0 and (now - self.return_started_ts) >= max_return_sec)
+                or ((cur_coords is None or dist_spot <= leash_r) and self.has_engageable_target(frame))
+            ):
                 self.phase = FarmPhase.SCAN
                 self.idle_sweeps = 0
-                return []
+            else:
+                pitch_step = int(f_cfg.get("pov_pitch_step_dy", 58))
+                if (now - self.last_pitch_fix_ts) >= 1.15:
+                    if frame.pov == POVClass.SKY_TOO_LOW:
+                        self.last_pitch_fix_ts = now
+                        return [MmbPitchIntent(dy=pitch_step, sx=400, sy=220, steps=5, reason="mouse_return_pov_down")]
+                    if frame.pov == POVClass.GROUND_TOO_HIGH:
+                        self.last_pitch_fix_ts = now
+                        return [MmbPitchIntent(dy=-pitch_step, sx=400, sy=220, steps=5, reason="mouse_return_pov_up")]
 
-            pitch_step = int(f_cfg.get("pov_pitch_step_dy", 58))
-            if (now - self.last_pitch_fix_ts) >= 1.15:
-                if frame.pov == POVClass.SKY_TOO_LOW:
-                    self.last_pitch_fix_ts = now
-                    return [MmbPitchIntent(dy=pitch_step, sx=400, sy=220, steps=5, reason="mouse_return_pov_down")]
-                if frame.pov == POVClass.GROUND_TOO_HIGH:
-                    self.last_pitch_fix_ts = now
-                    return [MmbPitchIntent(dy=-pitch_step, sx=400, sy=220, steps=5, reason="mouse_return_pov_up")]
-
-            if cur_coords is not None:
-                if self.return_anchor_coords is None:
-                    self.return_anchor_coords = cur_coords
-                elif self.return_anchor_coords.distance_to(cur_coords) >= 2.5:
-                    measured = world_bearing_deg(self.return_anchor_coords, cur_coords)
-                    if self.return_heading_deg is None:
-                        self.return_heading_deg = measured
-                    else:
-                        delta = wrap_angle_deg(measured - self.return_heading_deg)
-                        self.return_heading_deg = (self.return_heading_deg + 0.65 * delta) % 360.0
-                    self.return_anchor_coords = cur_coords
-
-            if self.return_heading_deg is not None and cur_coords is not None:
-                bearing = world_bearing_deg(cur_coords, spot)
-                err = wrap_angle_deg(bearing - self.return_heading_deg)
-                if abs(err) > 20.0 and (now - self.return_last_yaw_ts) >= 0.45:
-                    yaw_px = float(self.cfg.navigation.get("yaw_px_per_deg", 2.2))
-                    raw_dx = int(round(err * yaw_px * 0.68))
-                    dx = max(-140, min(140, raw_dx))
-                    if abs(dx) >= 6:
-                        self.return_last_yaw_ts = now
-                        self.return_heading_deg = (self.return_heading_deg + dx / max(0.5, yaw_px)) % 360.0
+                if cur_coords is not None:
+                    if self.return_anchor_coords is None:
                         self.return_anchor_coords = cur_coords
-                        return [MmbYawIntent(dx=dx, sx=400, sy=220, steps=5, reason=f"mouse_return_yaw err={err:.1f}")]
+                    elif self.return_anchor_coords.distance_to(cur_coords) >= 2.5:
+                        measured = world_bearing_deg(self.return_anchor_coords, cur_coords)
+                        if self.return_heading_deg is None or self.return_unverified_yaws > 0:
+                            self.return_heading_deg = measured
+                        else:
+                            delta = wrap_angle_deg(measured - self.return_heading_deg)
+                            self.return_heading_deg = (self.return_heading_deg + 0.65 * delta) % 360.0
+                        self.return_unverified_yaws = 0
+                        self.return_anchor_coords = cur_coords
 
-            if (now - self.return_last_click_ts) >= 0.65:
-                self.return_last_click_ts = now
-                reason = "mouse_return_calibrate_heading" if self.return_heading_deg is None else "mouse_return_to_spot"
-                return [ClickIntent(x=400, y=215, button="left", hold_ms=70, reason=reason)]
-            return []
+                if self.return_heading_deg is not None and cur_coords is not None:
+                    bearing = world_bearing_deg(cur_coords, spot)
+                    err = wrap_angle_deg(bearing - self.return_heading_deg)
+                    if abs(err) > 25.0:
+                        if (now - self.return_last_yaw_ts) >= 0.42:
+                            yaw_px = float(self.cfg.navigation.get("yaw_px_per_deg", 2.2))
+                            raw_dx = int(round(err * yaw_px * 0.72))
+                            dx = max(-140, min(140, raw_dx))
+                            if abs(dx) >= 6:
+                                self.return_last_yaw_ts = now
+                                self.return_unverified_yaws += 1
+                                if self.return_unverified_yaws <= 2:
+                                    self.return_heading_deg = (self.return_heading_deg + dx / max(0.5, yaw_px)) % 360.0
+                                else:
+                                    # Force 1 brief calibration step after 2 yaw drags so heading is re-measured from coords
+                                    self.return_heading_deg = None
+                                    self.return_unverified_yaws = 0
+                                self.return_anchor_coords = cur_coords
+                                return [MmbYawIntent(dx=dx, sx=400, sy=220, steps=5, reason=f"mouse_return_yaw err={err:.1f}")]
+                        # Strict yaw-gate: NEVER click forward (400, 215) while still facing >25 deg away from spot!
+                        return []
+
+                if (now - self.return_last_click_ts) >= 0.65:
+                    self.return_last_click_ts = now
+                    reason = "mouse_return_calibrate_heading" if self.return_heading_deg is None else "mouse_return_to_spot"
+                    return [ClickIntent(x=400, y=215, button="left", hold_ms=70, reason=reason)]
+                return []
 
         # Phase 2: 100% HANDS-OFF while native auto-chase pursues & kills the monster (ZERO inputs!)
         if self.phase == FarmPhase.LOCKED_ATTACK:
@@ -358,9 +410,16 @@ class MouseFarmController:
             # Still actively fighting or auto-chasing fleeing monster -> keep waiting hands-off!
             if locked_det is not None or active_hp_bar or player_moving:
                 self.missing_since_ts = None
-                if (not self.combat_engaged and elapsed_lock >= unengaged_timeout) or elapsed_lock >= max_lock:
+                if not self.combat_engaged and elapsed_lock >= unengaged_timeout:
                     if self.locked_mob_id is not None:
-                        self.owned_mob_ids.add(self.locked_mob_id)
+                        # Temporary 8s ignore (never permanent!) so valid monsters never disappear from detection
+                        self.stall_ignored_until[self.locked_mob_id] = now + 8.0
+                    self.phase = FarmPhase.SCAN
+                    self.locked_mob_id = None
+                    self.combat_engaged = False
+                elif elapsed_lock >= max_lock:
+                    if self.locked_mob_id is not None:
+                        self.owned_mob_until[self.locked_mob_id] = now + 25.0
                     self.phase = FarmPhase.SCAN
                     self.locked_mob_id = None
                     self.combat_engaged = False
@@ -477,8 +536,7 @@ class MouseFarmController:
                 return [MmbPitchIntent(dy=-pitch_step, sx=400, sy=220, steps=5, reason="fix_pov_up_from_ground")]
 
         # PRIORITY #3 -> Scan valid Anti-KS mobs (wounded solo mobs prioritized automatically)
-        temp_ignored = {mid for mid, until in self.stall_ignored_until.items() if now < until}
-        mobs = filter_valid_mobs(frame, self.cfg, self.owned_mob_ids | temp_ignored)
+        mobs = filter_valid_mobs(frame, self.cfg, self.active_ignored_mob_ids(now))
         if mobs:
             target = mobs[0]
             click_x = int(round(target.bbox.cx))

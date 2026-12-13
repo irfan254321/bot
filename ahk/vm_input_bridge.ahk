@@ -31,18 +31,32 @@ SetWinDelay -1
 ;   QUIT
 ; =============================================================================
 
+InstallKeybdHook()
+
 global gHeldKeys := Map()
 global gHeldButtons := Map()
 global gAutoLootE := false
 global gInCommand := false
 global gStdIn := FileOpen("*", "r", "UTF-8")
 global gStdOut := FileOpen("*", "w", "UTF-8")
+global gIsPipe := (DllCall("GetFileType", "Ptr", gStdIn.Handle, "UInt") = 3)
 
 OnExit(CleanupAllInputs)
 SetTimer(AutoLootETick, 65)
 WriteReply("READY|AHK_V2")
 
 while true {
+    if (gIsPipe) {
+        bytesAvail := 0
+        ok := DllCall("PeekNamedPipe", "Ptr", gStdIn.Handle, "Ptr", 0, "UInt", 0, "Ptr", 0, "UInt*", &bytesAvail, "Ptr", 0)
+        if (!ok) {
+            break
+        }
+        if (bytesAvail = 0) {
+            Sleep 10
+            continue
+        }
+    }
     rawLine := ""
     try {
         rawLine := gStdIn.ReadLine()
@@ -375,6 +389,30 @@ HandleCommand(line) {
 
     return "ERR|UNKNOWN_CMD:" . cmd
 }
+
+IsBotContextActive() {
+    return WinActive("ahk_exe Minia.exe")
+        || WinActive("Risk Your Life")
+        || WinActive("Vikings")
+        || WinActive("ahk_exe Client.exe")
+        || WinActive("ahk_exe RYL.exe")
+        || WinActive("ahk_exe powershell.exe")
+        || WinActive("ahk_exe pwsh.exe")
+        || WinActive("ahk_exe WindowsTerminal.exe")
+        || WinActive("ahk_exe cmd.exe")
+}
+
+#HotIf IsBotContextActive()
+$F10:: {
+    CleanupAllInputs()
+    try SoundBeep(440, 140)
+    ExitApp 99
+}
+
+~F9:: {
+    CleanupAllInputs()
+}
+#HotIf
 
 CleanupAllInputs(reason := "", code := 0) {
     global gHeldKeys, gHeldButtons, gAutoLootE

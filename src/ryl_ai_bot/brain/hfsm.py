@@ -80,6 +80,7 @@ class BotHFSM:
             self._loop_recovery_stage = 1
             self._loop_anchor_ts = now
             self.farm.owned_mob_ids.clear()
+            self.farm.owned_mob_until.clear()
             self.farm.stall_ignored_until.clear()
             self.farm.phase = FarmPhase.SCAN
             if self.nav.known_interface_mode == "mouse":
@@ -332,13 +333,23 @@ class BotHFSM:
             return intents
 
         if self.state == BotState.LEASH_RETURN_WASD:
+            leash_return_r = float(self.cfg.navigation.get("leash_return_radius", 25.0))
+            resume_mob_r = float(self.cfg.navigation.get("leash_monster_resume_radius", 50.0))
+            if coords is not None:
+                dist_spot = coords.distance_to(self._spot_center())
+                if dist_spot <= leash_return_r or (
+                    dist_spot <= resume_mob_r and self.farm.has_engageable_target(frame)
+                ):
+                    stop = self.nav.release_walk("spot_reached_or_mobs_visible")
+                    self.transition(BotState.FARM_MOUSE, now, "leash_returned_to_spot")
+                    return stop
+
             mode_intents = self.nav.ensure_mode("keyboard", now, frame)
             if mode_intents or not self.nav.is_mode_ready("keyboard", now, frame):
                 return mode_intents
             loop_acts = self._check_anti_loop_watchdog(frame, coords)
             if loop_acts is not None:
                 return loop_acts
-            leash_return_r = float(self.cfg.navigation.get("leash_return_radius", 18.0))
             intents, arrived = self.nav.steer_toward(
                 coords,
                 self._spot_center(),
@@ -369,8 +380,9 @@ class BotHFSM:
                     self.transition(BotState.LEASH_RETURN_WASD, now, "hard_leash_triggered")
                     return self._set_auto_loot_e(False, "stop_e_for_hard_leash")
                 # Short spot recenter / edge return stays in Mouse Mode (0 ESC mode switches!)
+                leash_return_r = float(self.cfg.navigation.get("leash_return_radius", 25.0))
                 if self.farm.phase == FarmPhase.SCAN and (
-                    dist_spot > leash_r or (self.farm.idle_sweeps >= max_idle_sweeps and dist_spot > 12.0)
+                    dist_spot > leash_r or (self.farm.idle_sweeps >= max_idle_sweeps and dist_spot > leash_return_r)
                 ):
                     self.leash_recoveries += 1
                     self.farm.enter_return_to_spot(now, coords)

@@ -34,8 +34,8 @@ class TownMaintenanceController:
         self.shop_missing_streak: int = 0
         self.shop_reopen_attempts: int = 0
         self.need_reopen_merchant: bool = False
-        self.last_tab_toggle_ts: float = -999.0
-        self.assumed_tab_cursor: bool = False
+        self.merchant_tab_sent: bool = False
+        self.teleporter_tab_sent: bool = False
         self.trigger_reason: str = "timer_3h"
         self.teleport_npc_retries: int = 0
 
@@ -54,34 +54,13 @@ class TownMaintenanceController:
         self.shop_missing_streak = 0
         self.shop_reopen_attempts = 0
         self.need_reopen_merchant = False
-        self.assumed_tab_cursor = False
+        self.merchant_tab_sent = False
         self.trigger_reason = trigger_reason
 
     def reset_teleport(self) -> None:
         self.last_action_ts = -999.0
         self.teleport_npc_retries = 0
-
-    def is_cursor_active(self, frame: PerceptionFrame) -> bool:
-        """Use GauntletCursorDetector truth when available; otherwise track 1x Tab toggle state."""
-        if frame.cursor_showing is not None:
-            self.assumed_tab_cursor = bool(frame.cursor_showing)
-            return bool(frame.cursor_showing)
-        return self.assumed_tab_cursor
-
-    def ensure_tab_cursor(self, frame: PerceptionFrame, want_visible: bool, reason: str) -> list[ActionIntent]:
-        """Toggle Tab once in Keyboard Mode when cursor visibility does not match want_visible."""
-        if self.nav.known_interface_mode != "keyboard":
-            return []
-        if frame.has_open_ui_window():
-            return []
-        now = frame.timestamp
-        if self.is_cursor_active(frame) == want_visible:
-            return []
-        if (now - self.last_tab_toggle_ts) < 0.90:
-            return []
-        self.last_tab_toggle_ts = now
-        self.assumed_tab_cursor = want_visible
-        return [TapKeyIntent(key="tab", hold_ms=55, reason=reason)]
+        self.teleporter_tab_sent = False
 
     def step_walk_to_merchant(self, frame: PerceptionFrame) -> tuple[list[ActionIntent], bool]:
         coords = Point2D(frame.coords.x, frame.coords.y) if frame.coords else None
@@ -100,10 +79,11 @@ class TownMaintenanceController:
         if (now - self.last_action_ts) < 0.75:
             return ([], False)
 
-        # Accidental 'Talk' popup -> dismiss with OK or Enter
+        # Accidental 'Talk' popup -> dismiss with OK (closing dialog hides cursor, so re-arm 1x Tab if needed)
         talk_ok = frame.best_ui(UIClass.DIALOG_OK_BTN)
         if talk_ok is not None:
             self.last_action_ts = now
+            self.merchant_tab_sent = False
             return (
                 [
                     ClickIntent(
@@ -134,7 +114,7 @@ class TownMaintenanceController:
                 False,
             )
 
-        # Detect General Items Merchant 3D body directly via yolo_world
+        # Detect General Items Merchant 3D body directly via yolo_world: press Tab 1x ONCE, then click NPC!
         npc = frame.best_world(WorldClass.NPC_MERCHANT)
         if npc is not None:
             self.last_action_ts = now
@@ -142,37 +122,43 @@ class TownMaintenanceController:
             spiral_offsets = [(0, 0), (0, -8), (8, 0), (-8, 0), (0, 8)]
             ox, oy = spiral_offsets[(self.npc_retries - 1) % len(spiral_offsets)]
             torso_y = int(round(npc.bbox.y1 + npc.bbox.height * 0.60))
+            tab_prefix: list[ActionIntent] = []
+            if self.nav.known_interface_mode == "keyboard" and not self.merchant_tab_sent:
+                self.merchant_tab_sent = True
+                tab_prefix.append(TapKeyIntent(key="tab", hold_ms=55, reason="tap_tab_once_merchant"))
             return (
-                [
+                tab_prefix
+                + [
                     NpcClickIntent(
                         x=int(round(npc.bbox.cx)) + ox,
                         y=torso_y + oy,
                         hover_ms=int(self.cfg.ahk.get("npc_hover_settle_ms", 85)),
                         hold_ms=int(self.cfg.ahk.get("npc_click_hold_ms", 95)),
-                        hold_shift=(self.nav.known_interface_mode == "keyboard"),
+                        hold_shift=False,
                         reason=f"hover_click_merchant#{self.npc_retries}",
                     )
                 ],
                 False,
             )
 
-        # Keep camera level in town before looking for Merchant NPC so nameplates do not hide NPC torso
+        # Keep camera level in town before looking for Merchant NPC (use MMB if Tab cursor is already ON!)
+        use_mouselook = self.nav.known_interface_mode == "keyboard" and not self.merchant_tab_sent
         if not frame.has_open_ui_window() and (now - self.nav._last_pitch_fix_ts) >= 1.15:
             pitch_step = int(self.cfg.farming.get("pov_pitch_step_dy", 58))
             if frame.pov == POVClass.GROUND_TOO_HIGH:
                 self.nav._last_pitch_fix_ts = now
-                if self.nav.known_interface_mode == "keyboard":
+                if use_mouselook:
                     return ([MouseLookIntent(dx=0, dy=-pitch_step, steps=4, reason="town_merchant_pov_up")], False)
                 return ([MmbPitchIntent(dy=-pitch_step, sx=400, sy=220, steps=5, reason="town_merchant_pov_up")], False)
             if frame.pov == POVClass.SKY_TOO_LOW:
                 self.nav._last_pitch_fix_ts = now
-                if self.nav.known_interface_mode == "keyboard":
+                if use_mouselook:
                     return ([MouseLookIntent(dx=0, dy=pitch_step, steps=4, reason="town_merchant_pov_down")], False)
                 return ([MmbPitchIntent(dy=pitch_step, sx=400, sy=220, steps=5, reason="town_merchant_pov_down")], False)
 
         # Rotate camera slightly if merchant is off-screen or blocked by players
         self.last_action_ts = now
-        if self.nav.known_interface_mode == "keyboard":
+        if use_mouselook:
             return ([MouseLookIntent(dx=75, dy=0, steps=4, reason="find_merchant_mouselook")], False)
         return ([MmbYawIntent(dx=75, sx=400, sy=220, steps=4, reason="find_merchant_yaw")], False)
 
@@ -242,7 +228,7 @@ class TownMaintenanceController:
             coins_bought=self.coins_bought,
         )
         self.last_action_ts = now
-        self.assumed_tab_cursor = False
+        self.merchant_tab_sent = False
         self.nav.notify_ui_closed_with_esc(now)
         return ([TapKeyIntent(key="esc", hold_ms=55, reason=reason)], True)
 
@@ -268,6 +254,7 @@ class TownMaintenanceController:
                         self.shop_missing_streak = 0
                         self.repair_clicked = False
                         self.tunic_opened = False
+                        self.merchant_tab_sent = False
                         self.need_reopen_merchant = True
                         logger.warning("Shop closed unexpectedly during gold check; re-opening Merchant Trade (attempt %d).", self.shop_reopen_attempts)
                         return ([], False)
@@ -336,11 +323,11 @@ class TownMaintenanceController:
         return ([], False)
 
     def step_teleport_addon_keep(self, frame: PerceptionFrame) -> tuple[list[ActionIntent], bool]:
-        """Walk in Keyboard Mode to Addon Keep Teleport -> hold LShift Hover-Settle Click -> Teleport."""
+        """Walk in Keyboard Mode to Addon Keep Teleport -> press Tab 1x ONCE -> Hover-Settle Click -> Teleport."""
         now = frame.timestamp
         coords = Point2D(frame.coords.x, frame.coords.y) if frame.coords else None
         if self.nav.is_near_addon_keep(coords):
-            self.assumed_tab_cursor = False
+            self.teleporter_tab_sent = False
             return (self.nav.release_walk("landed_addon_keep"), True)
 
         # Stay in Keyboard Mode throughout town walk + teleport!
@@ -381,6 +368,7 @@ class TownMaintenanceController:
 
         if talk_ok is not None:
             self.last_action_ts = now
+            self.teleporter_tab_sent = False
             return (
                 stop_intents
                 + [
@@ -402,29 +390,41 @@ class TownMaintenanceController:
             spiral_offsets = [(0, 0), (0, -6), (6, 0), (-6, 0), (0, 6)]
             ox, oy = spiral_offsets[(self.teleport_npc_retries - 1) % len(spiral_offsets)]
             torso_y = int(round(npc.bbox.y1 + npc.bbox.height * 0.60))
+            tab_prefix: list[ActionIntent] = []
+            if self.nav.known_interface_mode == "keyboard" and not self.teleporter_tab_sent:
+                self.teleporter_tab_sent = True
+                tab_prefix.append(TapKeyIntent(key="tab", hold_ms=55, reason="tap_tab_once_teleporter"))
             return (
                 stop_intents
+                + tab_prefix
                 + [
                     NpcClickIntent(
                         x=int(round(npc.bbox.cx)) + ox,
                         y=torso_y + oy,
                         hover_ms=int(self.cfg.ahk.get("npc_hover_settle_ms", 85)),
                         hold_ms=int(self.cfg.ahk.get("npc_click_hold_ms", 95)),
-                        hold_shift=(self.nav.known_interface_mode == "keyboard"),
+                        hold_shift=False,
                         reason=f"hover_click_teleporter#{self.teleport_npc_retries}",
                     )
                 ],
                 False,
             )
 
+        use_mouselook = self.nav.known_interface_mode == "keyboard" and not self.teleporter_tab_sent
         if not frame.has_open_ui_window() and (now - self.nav._last_pitch_fix_ts) >= 1.15:
             pitch_step = int(self.cfg.farming.get("pov_pitch_step_dy", 58))
             if frame.pov == POVClass.GROUND_TOO_HIGH:
                 self.nav._last_pitch_fix_ts = now
-                return (stop_intents + [MouseLookIntent(dx=0, dy=-pitch_step, steps=4, reason="town_teleporter_pov_up")], False)
+                if use_mouselook:
+                    return (stop_intents + [MouseLookIntent(dx=0, dy=-pitch_step, steps=4, reason="town_teleporter_pov_up")], False)
+                return (stop_intents + [MmbPitchIntent(dy=-pitch_step, sx=400, sy=220, steps=5, reason="town_teleporter_pov_up")], False)
             if frame.pov == POVClass.SKY_TOO_LOW:
                 self.nav._last_pitch_fix_ts = now
-                return (stop_intents + [MouseLookIntent(dx=0, dy=pitch_step, steps=4, reason="town_teleporter_pov_down")], False)
+                if use_mouselook:
+                    return (stop_intents + [MouseLookIntent(dx=0, dy=pitch_step, steps=4, reason="town_teleporter_pov_down")], False)
+                return (stop_intents + [MmbPitchIntent(dy=pitch_step, sx=400, sy=220, steps=5, reason="town_teleporter_pov_down")], False)
 
         self.last_action_ts = now
-        return (stop_intents + [MouseLookIntent(dx=75, dy=0, steps=4, reason="find_teleporter_mouselook")], False)
+        if use_mouselook:
+            return (stop_intents + [MouseLookIntent(dx=75, dy=0, steps=4, reason="find_teleporter_mouselook")], False)
+        return (stop_intents + [MmbYawIntent(dx=75, sx=400, sy=220, steps=4, reason="find_teleporter_yaw")], False)

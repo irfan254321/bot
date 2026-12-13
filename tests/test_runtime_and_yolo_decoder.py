@@ -97,3 +97,40 @@ def test_onnx_models_load_and_infer_via_pipeline():
     assert isinstance(u_dets, list)
     assert pov_conf >= 0.0
     assert coords is None or hasattr(coords, "x")
+
+
+def test_background_f10_kill_switch_latches_brief_tap_and_halts_ahk_instantly(tmp_path: Path):
+    import time
+    from ryl_ai_bot.input.intents import ClickIntent
+    from ryl_ai_bot.runtime.safety import HotkeyPoller
+
+    cfg = load_config("config/bot_800x600.yaml")
+    db = BotDatabase(tmp_path / "f10_kill.sqlite3")
+    try:
+        engine = BotRuntimeEngine(cfg=cfg, db=db, live=False)
+        # Simulate brief 20ms F10 press detected mid-tick via background HotkeyPoller
+        poller = HotkeyPoller({"kill": "F10"}, poll_interval_sec=0.01, on_trigger=engine._on_hotkey_async, start_background=False)
+        state_seq = iter([0x8000, 0x0000, 0x0000])
+
+        class _FakeUser32:
+            @staticmethod
+            def GetAsyncKeyState(_vk: int) -> int:
+                return next(state_seq, 0)
+
+        poller._user32 = _FakeUser32()  # type: ignore[assignment]
+        poller._thread = None
+        # Sample 1: brief F10 press fires async callback immediately; Sample 2: key already released before main tick polls!
+        fired = poller._sample_once()
+        for act in fired:
+            if poller.on_trigger:
+                poller.on_trigger(act)
+        poller._sample_once()
+        time.sleep(0.01)
+
+        # Even after key release, poll_triggered() still drains the latched 'kill' event AND driver blocks all further actions!
+        assert "kill" in poller.poll_triggered()
+        assert engine._is_killed() is True
+        assert engine.driver.killed_by_hotkey is True
+        assert engine.driver.execute(ClickIntent(x=400, y=260, reason="post_kill_blocked")) is False
+    finally:
+        db.close()
