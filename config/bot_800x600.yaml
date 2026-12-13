@@ -83,8 +83,40 @@ navigation:
   city_radius: 95.0
   general_merchant: [991.0, 2669.0]
   merchant_arrival_radius: 4.5
+  town_waypoint_radius: 4.8
+  merchant_waypoints:
+    - name: fence_gap_east
+      x: 1065.0
+      y: 2638.0
+    - name: south_of_vault_house
+      x: 1048.0
+      y: 2635.0
+    - name: west_meadow_merchant
+      x: 1018.0
+      y: 2653.0
+    - name: general_merchant
+      x: 991.0
+      y: 2669.0
   addon_keep_teleporter: [1058.0, 2624.0]
+  addon_keep_teleporter_grass: [1055.0, 2630.0]
   teleporter_arrival_radius: 5.0
+  teleporter_from_merchant_waypoints:
+    - name: exit_merchant_plaza
+      x: 1018.0
+      y: 2653.0
+    - name: clear_vault_house_south
+      x: 1048.0
+      y: 2635.0
+    - name: addon_keep_teleporter_grass
+      x: 1055.0
+      y: 2630.0
+  teleporter_from_spawn_waypoints:
+    - name: fence_gap_teleporter
+      x: 1065.0
+      y: 2638.0
+    - name: addon_keep_teleporter_grass
+      x: 1055.0
+      y: 2630.0
   addon_keep_gate: [1408.0, 1778.0]
   addon_keep_radius: 75.0
   spot_center: [596.0, 1845.0]
@@ -93,8 +125,9 @@ navigation:
   leash_return_radius: 25.0
   leash_monster_resume_radius: 50.0
   travel_arrival_radius: 12.0
-  stuck_timeout_sec: 2.8
-  stuck_min_move_units: 2.5
+  city_stuck_timeout_sec: 2.0
+  stuck_timeout_sec: 2.5
+  stuck_min_move_units: 2.2
   yaw_px_per_deg: 2.2
   max_turn_px: 120
   travel_waypoints:

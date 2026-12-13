@@ -122,6 +122,10 @@ class BotDatabase:
         cp = self.get_checkpoint()
         return (now - cp.last_maintenance_ts) >= interval_sec
 
+    def maintenance_remaining_sec(self, now: float, interval_sec: float) -> float:
+        cp = self.get_checkpoint()
+        return max(0.0, interval_sec - (now - cp.last_maintenance_ts))
+
     def update_maintenance_checkpoint(
         self,
         now: float,

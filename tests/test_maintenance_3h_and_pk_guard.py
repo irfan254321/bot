@@ -392,3 +392,75 @@ def test_maintenance_no_i_spam_no_repair_toast_reopen_and_multi_roi_ocr(tmp_path
         assert hfsm.state == BotState.MAINTENANCE_OPEN_MERCHANT
     finally:
         db.close()
+
+
+def test_global_f7_recall_repair_persists_across_kill_and_highlighted_teleport_ui_detected(tmp_path: Path):
+    import cv2
+    from ryl_ai_bot.perception.pipeline import PerceptionPipeline
+
+    cfg = load_config("config/bot_800x600.yaml")
+    pipe = PerceptionPipeline(cfg)
+
+    # 1. All 3 Talk-highlighted Teleport dialog screenshots must detect MENU_TELEPORT_DEST via yolo_ui.onnx!
+    for stem in (
+        "U1_npc_dialogs_1797065053007",
+        "U1_npc_dialogs_1797065145564",
+        "U1_npc_dialogs_1797065189229",
+    ):
+        im = cv2.imread(f"dataset/raw_800x600/U1_npc_dialogs/{stem}.png")
+        assert im is not None
+        ui_dets = pipe.detect_ui_verified(im)
+        assert any(d.label == UIClass.MENU_TELEPORT_DEST.value and d.confidence >= 0.45 for d in ui_dets), (
+            f"Expected MENU_TELEPORT_DEST on {stem}, got {[(d.label, round(d.confidence, 3)) for d in ui_dets]}"
+        )
+
+    db = BotDatabase(tmp_path / "f7_recall.sqlite3")
+    try:
+        t0 = 500_000.0
+        # 3-hour timer was JUST completed 5 minutes ago -> NOT due by timer (175m remaining)
+        db.update_maintenance_checkpoint(now=t0 - 300.0, gold_balance=200_000_000, coins_bought=0)
+        hfsm = BotHFSM(cfg, db)
+        assert 174.5 <= hfsm.maintenance_remaining_minutes(t0) <= 175.5
+
+        # 2. Pressing F7 mid-travel (or farming) immediately triggers RECALL_SUICIDE_KILL AND persists through TOWN_DECIDER!
+        hfsm.transition(BotState.TRAVEL_WASD_TO_SPOT, t0)
+        hfsm.nav.known_interface_mode = "keyboard"
+        hfsm.force_maintenance_requested = True
+
+        acts_f7 = hfsm.step(PerceptionFrame(timestamp=t0 + 1.0, coords=CoordReading(1162, 1766, 0.99)))
+        assert hfsm.state == BotState.RECALL_SUICIDE_KILL
+        assert hfsm.force_maintenance_requested is True  # Must stay True until reaching MAINTENANCE_WALK_MERCHANT!
+        assert not any(isinstance(a, ChatCommandIntent) for a in acts_f7)
+
+        acts_kill = hfsm.step(PerceptionFrame(timestamp=t0 + 1.5, coords=CoordReading(1162, 1766, 0.99)))
+        assert any(isinstance(a, ChatCommandIntent) and a.command == "/kill" for a in acts_kill)
+
+        # Arrives in city 15s later -> TOWN_DECIDER -> MUST enter MAINTENANCE_WALK_MERCHANT (never skip back to teleporter!)
+        hfsm.step(PerceptionFrame(timestamp=t0 + 17.0, coords=CoordReading(1077, 2630, 0.99)))
+        assert hfsm.state == BotState.TOWN_DECIDER
+        hfsm.step(PerceptionFrame(timestamp=t0 + 17.2, coords=CoordReading(1077, 2630, 0.99)))
+        assert hfsm.state == BotState.MAINTENANCE_WALK_MERCHANT
+        assert hfsm.force_maintenance_requested is False
+        assert hfsm.maint.trigger_reason == "manual_f7"
+
+        # 3. Pressing F7 while ALREADY in town at TELEPORT_ADDON_KEEP (with Tab cursor ON) hides Tab cursor & goes straight to Merchant (no /kill!)
+        hfsm.transition(BotState.TELEPORT_ADDON_KEEP, t0 + 40.0)
+        hfsm.maint.teleporter_tab_sent = True
+        hfsm.force_maintenance_requested = True
+        acts_town_f7 = hfsm.step(PerceptionFrame(timestamp=t0 + 41.0, coords=CoordReading(1055, 2630, 0.99)))
+        assert hfsm.state == BotState.MAINTENANCE_WALK_MERCHANT
+        assert any(isinstance(a, TapKeyIntent) and a.key == "tab" for a in acts_town_f7)
+
+        # 4. Failed shop open (repair_clicked=False) must NOT reset the 3-hour checkpoint!
+        db.update_maintenance_checkpoint(now=t0 - 4 * 3600.0, gold_balance=200_000_000, coins_bought=0)
+        assert db.is_maintenance_due(t0 + 50.0, 3.0 * 3600.0)
+        hfsm.transition(BotState.MAINTENANCE_BUY_GOLD_1B, t0 + 50.0)
+        hfsm.maint.shop_reopen_attempts = 2
+        hfsm.maint.repair_clicked = False
+        hfsm.maint.repair_verified = False
+        for step_i in range(4):
+            hfsm.step(PerceptionFrame(timestamp=t0 + 51.0 + step_i, gold=None, ui_detections=[]))
+        assert hfsm.state == BotState.TELEPORT_ADDON_KEEP
+        assert db.is_maintenance_due(t0 + 60.0, 3.0 * 3600.0) is True
+    finally:
+        db.close()

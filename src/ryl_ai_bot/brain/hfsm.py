@@ -14,6 +14,7 @@ from ryl_ai_bot.input.intents import (
     ClickIntent,
     DoubleClickIntent,
     MmbYawIntent,
+    TapKeyIntent,
     UnstickStrafeJumpIntent,
 )
 from ryl_ai_bot.models import BotState, PerceptionFrame, Point2D, UIClass, WorldClass
@@ -133,6 +134,7 @@ class BotHFSM:
             self.farm.reset()
             self._reset_loop_watchdog(None, now)
         elif new_state == BotState.MAINTENANCE_WALK_MERCHANT:
+            self.force_maintenance_requested = False
             self.nav.reset_motion(now)
             self.maint.reset_maintenance(reason or "timer_3h")
         elif new_state == BotState.TELEPORT_ADDON_KEEP:
@@ -148,6 +150,10 @@ class BotHFSM:
     def _spot_center(self) -> Point2D:
         sc = self.cfg.navigation["spot_center"]
         return Point2D(float(sc[0]), float(sc[1]))
+
+    def maintenance_remaining_minutes(self, now: float) -> float:
+        interval_sec = float(self.cfg.maintenance.get("interval_hours", 3.0)) * 3600.0
+        return self.db.maintenance_remaining_sec(now, interval_sec) / 60.0
 
     def _maintenance_due(self, frame: PerceptionFrame) -> tuple[bool, str]:
         if self.force_maintenance_requested:
@@ -194,6 +200,51 @@ class BotHFSM:
             else:
                 self.transition(BotState.FARM_MOUSE, now, "boot_in_spot")
             return []
+
+        # Global F7 "Recall + Repair & Buy Gold Now" Interrupt from ANY active state
+        if self.force_maintenance_requested and self.state not in (
+            BotState.RECALL_SUICIDE_KILL,
+            BotState.DEAD_RESPAWN,
+        ):
+            if self.state in (
+                BotState.MAINTENANCE_WALK_MERCHANT,
+                BotState.MAINTENANCE_OPEN_MERCHANT,
+                BotState.MAINTENANCE_REPAIR_ALL,
+                BotState.MAINTENANCE_BUY_GOLD_1B,
+            ):
+                self.force_maintenance_requested = False
+            elif self.nav.is_in_city(coords) or self.state in (
+                BotState.TOWN_DECIDER,
+                BotState.TELEPORT_ADDON_KEEP,
+                BotState.PK_COOLDOWN_10M,
+            ):
+                cleanup: list[ActionIntent] = self._set_auto_loot_e(False, "f7_town_stop_e") + self.nav.release_walk(
+                    "f7_town_stop_walk"
+                )
+                if frame.has_open_ui_window():
+                    self.maint.teleporter_tab_sent = False
+                    self.nav.notify_ui_closed_with_esc(now)
+                    cleanup.append(TapKeyIntent(key="esc", hold_ms=55, reason="f7_close_open_ui"))
+                elif self.maint.teleporter_tab_sent and self.nav.known_interface_mode == "keyboard":
+                    self.maint.teleporter_tab_sent = False
+                    cleanup.append(TapKeyIntent(key="tab", hold_ms=55, reason="f7_hide_tab_cursor_before_walk"))
+                self.pk_cooldown_until = 0.0
+                self.transition(BotState.MAINTENANCE_WALK_MERCHANT, now, "manual_f7")
+                return cleanup
+            elif self.state in (
+                BotState.FARM_MOUSE,
+                BotState.TRAVEL_WASD_TO_SPOT,
+                BotState.LEASH_RETURN_WASD,
+            ):
+                # Keep force_maintenance_requested=True until TOWN_DECIDER enters MAINTENANCE_WALK_MERCHANT after /kill!
+                self.maint.trigger_reason = "manual_f7"
+                brake = (
+                    self.farm.brake_ground_walk("f7_brake_before_kill")
+                    if self.nav.known_interface_mode == "mouse"
+                    else []
+                )
+                self.transition(BotState.RECALL_SUICIDE_KILL, now, "manual_f7")
+                return self._set_auto_loot_e(False, "f7_stop_e_before_kill") + self.nav.release_walk("f7_recall_stop") + brake
 
         if self.state == BotState.DEAD_RESPAWN:
             if self.nav.is_in_city(coords):
@@ -366,9 +417,13 @@ class BotHFSM:
             due, reason = self._maintenance_due(frame)
             if due:
                 self.maint.trigger_reason = reason
-                self.force_maintenance_requested = False
+                brake = (
+                    self.farm.brake_ground_walk("stop_walk_before_kill")
+                    if (self.nav.known_interface_mode == "mouse" and self.farm.phase != FarmPhase.SCAN)
+                    else []
+                )
                 self.transition(BotState.RECALL_SUICIDE_KILL, now, reason)
-                return self._set_auto_loot_e(False, "stop_e_before_kill") + self.nav.release_walk("recall_stop")
+                return self._set_auto_loot_e(False, "stop_e_before_kill") + self.nav.release_walk("recall_stop") + brake
 
             leash_r = float(self.cfg.navigation.get("leash_radius", 75.0))
             hard_leash_r = float(self.cfg.navigation.get("hard_leash_radius", 145.0))

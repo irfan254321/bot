@@ -38,6 +38,9 @@ class TownMaintenanceController:
         self.teleporter_tab_sent: bool = False
         self.trigger_reason: str = "timer_3h"
         self.teleport_npc_retries: int = 0
+        self.merchant_wp_idx: int = 0
+        self.teleport_wp_idx: int = 0
+        self.teleport_route_mode: str | None = None
 
     def reset_maintenance(self, trigger_reason: str = "timer_3h") -> None:
         self.last_action_ts = -999.0
@@ -55,19 +58,67 @@ class TownMaintenanceController:
         self.shop_reopen_attempts = 0
         self.need_reopen_merchant = False
         self.merchant_tab_sent = False
+        self.merchant_wp_idx = 0
         self.trigger_reason = trigger_reason
 
     def reset_teleport(self) -> None:
         self.last_action_ts = -999.0
         self.teleport_npc_retries = 0
         self.teleporter_tab_sent = False
+        self.teleport_wp_idx = 0
+        self.teleport_route_mode = None
+
+    def _get_town_waypoints(self, key: str, fallback: Point2D, fallback_name: str) -> list[tuple[str, Point2D]]:
+        raw = self.cfg.navigation.get(key) or []
+        out: list[tuple[str, Point2D]] = []
+        for idx, item in enumerate(raw):
+            if isinstance(item, dict) and "x" in item and "y" in item:
+                out.append((str(item.get("name", f"{key}_{idx}")), Point2D(float(item["x"]), float(item["y"]))))
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                out.append((f"{key}_{idx}", Point2D(float(item[0]), float(item[1]))))
+        if not out:
+            out.append((fallback_name, fallback))
+        return out
 
     def step_walk_to_merchant(self, frame: PerceptionFrame) -> tuple[list[ActionIntent], bool]:
         coords = Point2D(frame.coords.x, frame.coords.y) if frame.coords else None
         m_xy = self.cfg.navigation["general_merchant"]
-        target = Point2D(float(m_xy[0]), float(m_xy[1]))
-        radius = float(self.cfg.navigation.get("merchant_arrival_radius", 4.5))
-        return self.nav.steer_toward(coords, target, "general_merchant", frame.timestamp, radius, frame=frame)
+        final_target = Point2D(float(m_xy[0]), float(m_xy[1]))
+        final_radius = float(self.cfg.navigation.get("merchant_arrival_radius", 4.5))
+        if coords is not None and coords.distance_to(final_target) <= final_radius:
+            return (self.nav.release_walk("arrived_general_merchant"), True)
+
+        wps = self._get_town_waypoints("merchant_waypoints", final_target, "general_merchant")
+        wp_radius = float(self.cfg.navigation.get("town_waypoint_radius", 4.8))
+
+        if coords is not None:
+            while self.merchant_wp_idx + 1 < len(wps):
+                wp_name, wp_pt = wps[self.merchant_wp_idx]
+                if coords.distance_to(wp_pt) <= wp_radius:
+                    self.merchant_wp_idx += 1
+                    continue
+                # Only skip fence_gap_east if already on the North grass meadow (y >= 2632) and West of the gap!
+                if wp_name == "fence_gap_east":
+                    if coords.x < 1062.0 and coords.y >= 2632.0:
+                        self.merchant_wp_idx += 1
+                        continue
+                elif coords.x < (wp_pt.x - 3.0):
+                    self.merchant_wp_idx += 1
+                    continue
+                break
+
+        idx = min(self.merchant_wp_idx, len(wps) - 1)
+        wp_name, wp_pt = wps[idx]
+        is_last = idx == len(wps) - 1
+        radius = final_radius if is_last else wp_radius
+        intents, arrived = self.nav.steer_toward(coords, wp_pt, wp_name, frame.timestamp, radius, frame=frame)
+        if arrived and not is_last:
+            self.merchant_wp_idx = idx + 1
+            next_name, next_pt = wps[self.merchant_wp_idx]
+            next_last = self.merchant_wp_idx == len(wps) - 1
+            next_r = final_radius if next_last else wp_radius
+            return self.nav.steer_toward(coords, next_pt, next_name, frame.timestamp, next_r, frame=frame)
+        return (intents, arrived and is_last)
 
     def step_open_merchant(self, frame: PerceptionFrame) -> tuple[list[ActionIntent], bool]:
         """Hover-Settle Click NPC -> Handle accidental Talk OK/Enter -> Click Trade/Store."""
@@ -119,11 +170,18 @@ class TownMaintenanceController:
         if npc is not None:
             self.last_action_ts = now
             self.npc_retries += 1
+            if self.npc_retries > 0 and self.npc_retries % 4 == 0:
+                return (
+                    [MmbYawIntent(dx=70, sx=400, sy=220, steps=4, reason=f"rotate_clear_merchant_angle#{self.npc_retries}")],
+                    False,
+                )
             spiral_offsets = [(0, 0), (0, -8), (8, 0), (-8, 0), (0, 8)]
             ox, oy = spiral_offsets[(self.npc_retries - 1) % len(spiral_offsets)]
             torso_y = int(round(npc.bbox.y1 + npc.bbox.height * 0.60))
             tab_prefix: list[ActionIntent] = []
-            if self.nav.known_interface_mode == "keyboard" and not self.merchant_tab_sent:
+            if self.nav.known_interface_mode == "keyboard" and (
+                not self.merchant_tab_sent or (self.npc_retries > 0 and self.npc_retries % 7 == 0)
+            ):
                 self.merchant_tab_sent = True
                 tab_prefix.append(TapKeyIntent(key="tab", hold_ms=55, reason="tap_tab_once_merchant"))
             return (
@@ -213,20 +271,24 @@ class TownMaintenanceController:
     def _finish_maintenance_and_close_shop(self, frame: PerceptionFrame, session_id: str, reason: str) -> tuple[list[ActionIntent], bool]:
         now = frame.timestamp
         gold_after = frame.gold.amount if frame.gold is not None else self.last_known_gold
+        repair_ok = self.repair_verified or self.repair_clicked
         self.db.record_maintenance(
             session_id=session_id,
             timestamp=now,
             trigger_reason=self.trigger_reason,
-            repair_success=self.repair_verified or self.repair_clicked,
+            repair_success=repair_ok,
             gold_before=self.gold_before,
             gold_after=gold_after,
             coins_1b_bought=self.coins_bought,
         )
-        self.db.update_maintenance_checkpoint(
-            now=now,
-            gold_balance=gold_after,
-            coins_bought=self.coins_bought,
-        )
+        if repair_ok:
+            self.db.update_maintenance_checkpoint(
+                now=now,
+                gold_balance=gold_after,
+                coins_bought=self.coins_bought,
+            )
+        else:
+            logger.warning("Maintenance aborted before Repair All verified (%s); keeping 3h schedule due.", reason)
         self.last_action_ts = now
         self.merchant_tab_sent = False
         self.nav.notify_ui_closed_with_esc(now)
@@ -339,11 +401,51 @@ class TownMaintenanceController:
         talk_ok = frame.best_ui(UIClass.DIALOG_OK_BTN)
         tp_xy = self.cfg.navigation["addon_keep_teleporter"]
         target = Point2D(float(tp_xy[0]), float(tp_xy[1]))
+        tp_grass_xy = self.cfg.navigation.get("addon_keep_teleporter_grass", tp_xy)
+        grass_target = Point2D(float(tp_grass_xy[0]), float(tp_grass_xy[1]))
         radius = float(self.cfg.navigation.get("teleporter_arrival_radius", 5.0))
-        near_tp = coords is not None and coords.distance_to(target) <= radius
+        near_tp = coords is not None and (
+            coords.distance_to(target) <= radius or coords.distance_to(grass_target) <= radius
+        )
 
         if not near_tp and dest is None and talk_ok is None:
-            walk_intents, _ = self.nav.steer_toward(coords, target, "addon_keep_teleporter", now, radius, frame=frame)
+            if self.teleport_route_mode is None and coords is not None:
+                self.teleport_route_mode = "from_merchant" if coords.x < 1050.0 else "from_spawn"
+            route_key = (
+                "teleporter_from_merchant_waypoints"
+                if self.teleport_route_mode == "from_merchant"
+                else "teleporter_from_spawn_waypoints"
+            )
+            wps = self._get_town_waypoints(route_key, grass_target, "addon_keep_teleporter")
+            wp_radius = float(self.cfg.navigation.get("town_waypoint_radius", 4.8))
+            if coords is not None:
+                while self.teleport_wp_idx + 1 < len(wps):
+                    _, wp_pt = wps[self.teleport_wp_idx]
+                    if coords.distance_to(wp_pt) <= wp_radius:
+                        self.teleport_wp_idx += 1
+                        continue
+                    if self.teleport_route_mode == "from_merchant" and coords.x > (wp_pt.x + 3.0):
+                        self.teleport_wp_idx += 1
+                        continue
+                    if (
+                        self.teleport_route_mode == "from_spawn"
+                        and coords.x <= 1063.0
+                        and coords.y >= 2631.0
+                    ):
+                        self.teleport_wp_idx += 1
+                        continue
+                    break
+            idx = min(self.teleport_wp_idx, len(wps) - 1)
+            wp_name, wp_pt = wps[idx]
+            is_last = idx == len(wps) - 1
+            step_r = radius if is_last else wp_radius
+            walk_intents, wp_arrived = self.nav.steer_toward(coords, wp_pt, wp_name, now, step_r, frame=frame)
+            if wp_arrived and not is_last:
+                self.teleport_wp_idx = idx + 1
+                next_name, next_pt = wps[self.teleport_wp_idx]
+                next_last = self.teleport_wp_idx == len(wps) - 1
+                next_r = radius if next_last else wp_radius
+                walk_intents, _ = self.nav.steer_toward(coords, next_pt, next_name, now, next_r, frame=frame)
             return (walk_intents, False)
 
         stop_intents = self.nav.release_walk("arrived_addon_keep_teleporter")
@@ -387,11 +489,28 @@ class TownMaintenanceController:
         if npc is not None:
             self.last_action_ts = now
             self.teleport_npc_retries += 1
+            if self.teleport_npc_retries > 0 and self.teleport_npc_retries % 4 == 0:
+                return (
+                    stop_intents
+                    + [
+                        MmbYawIntent(
+                            dx=70,
+                            sx=400,
+                            sy=220,
+                            steps=4,
+                            reason=f"rotate_clear_teleporter_angle#{self.teleport_npc_retries}",
+                        )
+                    ],
+                    False,
+                )
             spiral_offsets = [(0, 0), (0, -6), (6, 0), (-6, 0), (0, 6)]
             ox, oy = spiral_offsets[(self.teleport_npc_retries - 1) % len(spiral_offsets)]
             torso_y = int(round(npc.bbox.y1 + npc.bbox.height * 0.60))
             tab_prefix: list[ActionIntent] = []
-            if self.nav.known_interface_mode == "keyboard" and not self.teleporter_tab_sent:
+            if self.nav.known_interface_mode == "keyboard" and (
+                not self.teleporter_tab_sent
+                or (self.teleport_npc_retries > 0 and self.teleport_npc_retries % 7 == 0)
+            ):
                 self.teleporter_tab_sent = True
                 tab_prefix.append(TapKeyIntent(key="tab", hold_ms=55, reason="tap_tab_once_teleporter"))
             return (

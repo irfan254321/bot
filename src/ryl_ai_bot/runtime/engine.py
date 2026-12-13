@@ -70,6 +70,8 @@ class BotRuntimeEngine:
         elif action == "pause":
             self.hfsm.auto_loot_e_active = False
             self.driver.release_all()
+        elif action == "force_maint":
+            self.hfsm.force_maintenance_requested = True
 
     def _is_killed(self) -> bool:
         if self._kill_requested or getattr(self.driver, "killed_by_hotkey", False):
@@ -223,8 +225,9 @@ class BotRuntimeEngine:
             c_str = f"({int(frame.coords.x)},{int(frame.coords.y)})" if frame.coords else "None"
             w_cnt = len(frame.world_detections)
             u_cnt = len(frame.ui_detections)
+            maint_min = int(round(self.hfsm.maintenance_remaining_minutes(now)))
             logger.info(
-                "Tick state=%s mode=%s coords=%s pov=%s world=%d ui=%d kills=%d",
+                "Tick state=%s mode=%s coords=%s pov=%s world=%d ui=%d kills=%d maint_in=%dm",
                 self.hfsm.state.value,
                 self.hfsm.nav.known_interface_mode or "unknown",
                 c_str,
@@ -232,6 +235,7 @@ class BotRuntimeEngine:
                 w_cnt,
                 u_cnt,
                 self.hfsm.farm.total_kills,
+                maint_min,
             )
         return intents
 
@@ -241,6 +245,10 @@ class BotRuntimeEngine:
         self._running = True
         ticks = 0
         logger.info("BotRuntimeEngine started (live=%s, session=%s)", self.live, self.hfsm.session_id)
+        logger.info(
+            "Hotkeys: [F7] Recall + Repair & Buy Gold Now | [F8] Snapshot | [F9] Pause | [F10] Instant Stop (Next 3h Maint in %.1fm)",
+            self.hfsm.maintenance_remaining_minutes(time.time()),
+        )
         try:
             while self._running:
                 if max_ticks is not None and ticks >= max_ticks:
@@ -263,7 +271,7 @@ class BotRuntimeEngine:
                 if "force_maint" in triggers:
                     self.hfsm.force_maintenance_requested = True
                     beep_cue(1100, 100)
-                    logger.info("F7 Force 3h Maintenance queued.")
+                    logger.info("F7 Recall + Repair & Buy Gold Now triggered! (3h automatic schedule stays active)")
 
                 require_focus = bool(self.cfg.vm_display.get("require_focus", True))
                 if self.live and require_focus and not self.window_guard.is_game_focused():

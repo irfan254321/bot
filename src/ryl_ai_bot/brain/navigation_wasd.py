@@ -302,41 +302,80 @@ class NavigationController:
                     MouseLookIntent(dx=0, dy=pitch_step, steps=4, reason="walk_fix_pov_down_from_sky")
                 )
 
-        # Stuck detection against small trees/rocks -> D+Space / A+Space; >=3 zero-move cycles triggers mode re-probe
-        stuck_timeout = float(self.cfg.navigation.get("stuck_timeout_sec", 2.8))
-        min_move = float(self.cfg.navigation.get("stuck_min_move_units", 2.5))
-        if self._stuck_anchor_pos is None:
+        # 4-Stage Anti-Stuck Escalation (ignores predicted Kalman drift so stuck timer never resets falsely!):
+        #   In City:  1) W+Space forward jump -> 2) W+D+Space + yaw -> 3) W+A+Space + yaw -> 4) S back-up + turn + jump
+        #   Outdoor:  1) W+D+Space -> 2) W+A+Space -> 3) W+Space forward jump -> 4) S back-up + turn + jump
+        in_city = self.is_in_city(coords)
+        stuck_timeout = float(
+            self.cfg.navigation.get("city_stuck_timeout_sec", 2.0)
+            if in_city
+            else self.cfg.navigation.get("stuck_timeout_sec", 2.5)
+        )
+        min_move = float(self.cfg.navigation.get("stuck_min_move_units", 2.2))
+        is_real_coord = frame is None or frame.coords is None or not frame.coords.is_predicted
+
+        if self._stuck_anchor_pos is None and is_real_coord:
             self._stuck_anchor_pos = coords
             self._stuck_anchor_ts = now
             self._zero_move_origin = coords
-        elif self._stuck_anchor_pos.distance_to(coords) >= min_move:
+        elif is_real_coord and self._stuck_anchor_pos is not None and self._stuck_anchor_pos.distance_to(coords) >= min_move:
             self._stuck_anchor_pos = coords
             self._stuck_anchor_ts = now
             self._unstick_count = 0
             self._zero_move_origin = coords
-        elif self._holding_w and (now - self._stuck_anchor_ts) >= stuck_timeout:
+        elif self._holding_w and self._stuck_anchor_pos is not None and (now - self._stuck_anchor_ts) >= stuck_timeout:
             self._stuck_anchor_ts = now
             self._unstick_count += 1
-            if self._unstick_count >= 3 and (
-                self._zero_move_origin is None or self._zero_move_origin.distance_to(coords) < 1.5
+            # Only suspect mode-desync if total displacement is near-zero (<1.0u) AND we already tried >=3 unstick stages
+            # outside city (or >=5 stages in city after backing up S!)
+            desync_stage = 5 if in_city else 3
+            if self._unstick_count >= desync_stage and (
+                self._zero_move_origin is None or self._zero_move_origin.distance_to(coords) < 1.0
             ):
                 stop = self.release_walk("zero_move_mode_desync_reprobe")
                 self.invalidate_after_respawn(now, settle_sec=0.35)
                 return (stop, False)
-            strafe = "d" if (self._unstick_count % 2 == 1) else "a"
+
+            stage = ((self._unstick_count - 1) % 4) + 1
+            if in_city:
+                # Stage 1: W+Space forward jump (fences/curbs); Stage 2: D+Space; Stage 3: A+Space; Stage 4: S back-up out of house wall!
+                mode_seq = ("w", "d", "a", "s")
+                hold_seq = (520, 820, 1050, 640)
+                yaw_seq = (0, 75, -115, 155)
+            else:
+                mode_seq = ("d", "a", "w", "s")
+                hold_seq = (650, 850, 520, 620)
+                yaw_seq = (55, -90, 0, 140)
+
+            strafe = mode_seq[stage - 1]
+            hold_ms = hold_seq[stage - 1]
+            turn_dx = yaw_seq[stage - 1]
             self._heading_anchor_pos = None
+            self._unverified_yaw_steps = 0
             self._last_w_refresh_ts = now
-            return (
-                intents
-                + [
-                    UnstickStrafeJumpIntent(
-                        strafe_key=strafe,
-                        hold_ms=460,
-                        reason=f"unstick_{strafe}_space#{self._unstick_count}",
-                    ),
-                ],
-                False,
+            unstick_acts: list[ActionIntent] = list(intents)
+            unstick_acts.append(
+                UnstickStrafeJumpIntent(
+                    strafe_key=strafe,
+                    hold_ms=hold_ms,
+                    reason=f"unstick_{strafe}_space#{self._unstick_count}",
+                )
             )
+            if turn_dx != 0:
+                yaw_px_per_deg = float(self.cfg.navigation.get("yaw_px_per_deg", 2.2))
+                est_turn = turn_dx / max(0.5, yaw_px_per_deg)
+                if self.heading_deg is not None:
+                    self.heading_deg = (self.heading_deg + est_turn) % 360.0
+                unstick_acts.append(
+                    MouseLookIntent(
+                        dx=turn_dx,
+                        dy=0,
+                        steps=4,
+                        est_yaw_deg=est_turn,
+                        reason=f"unstick_turn_away#{self._unstick_count}",
+                    )
+                )
+            return (unstick_acts, False)
 
         if self.heading_deg is None:
             if not self._holding_w or (now - self._last_w_refresh_ts) >= 1.5:

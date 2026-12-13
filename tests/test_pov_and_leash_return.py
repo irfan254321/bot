@@ -250,7 +250,7 @@ def test_post_kill_respawn_settle_zero_move_self_heal_and_pov_2frame_consensus()
     finally:
         db.close()
 
-    # 2. Zero-movement self-heal: if known_interface_mode='keyboard' is wrong & coords stay frozen for 3 stuck cycles -> resets mode
+    # 2. City 4-stage unstick escalation (W+Space -> D+Space -> A+Space -> S back-up) + Stage-5 zero-move mode self-heal
     from ryl_ai_bot.models import Point2D
 
     db2 = BotDatabase(":memory:")
@@ -261,14 +261,23 @@ def test_post_kill_respawn_settle_zero_move_self_heal_and_pov_2frame_consensus()
         pos = Point2D(1081.0, 2634.0)
         # Initial walk
         hfsm2.nav.steer_toward(pos, target, "merchant", 10.0, 4.5)
-        # Stuck 1 & 2 -> D+Space, A+Space
-        a1, _ = hfsm2.nav.steer_toward(pos, target, "merchant", 13.0, 4.5)
-        a2, _ = hfsm2.nav.steer_toward(pos, target, "merchant", 16.0, 4.5)
-        assert any(isinstance(a, UnstickStrafeJumpIntent) for a in a1)
-        assert any(isinstance(a, UnstickStrafeJumpIntent) for a in a2)
-        # Stuck 3 with < 1.5 total move -> releases W and invalidates mode so ESC re-syncs
-        a3, _ = hfsm2.nav.steer_toward(pos, target, "merchant", 19.0, 4.5)
-        assert any(isinstance(a, HoldKeyIntent) and a.key == "w" and not a.hold for a in a3)
+        # Predicted Kalman drift must NEVER reset stuck timer
+        pred_frame = PerceptionFrame(timestamp=11.2, coords=CoordReading(1075.0, 2638.0, 0.45, is_predicted=True))
+        hfsm2.nav.steer_toward(Point2D(1075.0, 2638.0), target, "merchant", 11.2, 4.5, frame=pred_frame)
+        # Stages 1..4 in city -> w (forward jump), d (right jump), a (left jump), s (back-up + turn)
+        a1, _ = hfsm2.nav.steer_toward(pos, target, "merchant", 12.2, 4.5)
+        a2, _ = hfsm2.nav.steer_toward(pos, target, "merchant", 14.4, 4.5)
+        a3, _ = hfsm2.nav.steer_toward(pos, target, "merchant", 16.6, 4.5)
+        a4, _ = hfsm2.nav.steer_toward(pos, target, "merchant", 18.8, 4.5)
+        assert [next(a.strafe_key for a in acts if isinstance(a, UnstickStrafeJumpIntent)) for acts in (a1, a2, a3, a4)] == [
+            "w",
+            "d",
+            "a",
+            "s",
+        ]
+        # Stage 5 with < 1.0 total move -> releases W and invalidates mode so ESC re-syncs
+        a5, _ = hfsm2.nav.steer_toward(pos, target, "merchant", 21.0, 4.5)
+        assert any(isinstance(a, HoldKeyIntent) and a.key == "w" and not a.hold for a in a5)
         assert hfsm2.nav.known_interface_mode is None
     finally:
         db2.close()
@@ -373,5 +382,47 @@ def test_sobel_banner_verifier_separates_blue_keyboard_from_mouse_and_rejects_to
         hfsm.nav.known_interface_mode = "keyboard"
         hfsm.step(PerceptionFrame(timestamp=20.2, coords=CoordReading(625, 1842, 0.99), world_detections=[mob]))
         assert hfsm.state == BotState.FARM_MOUSE
+    finally:
+        db.close()
+
+
+def test_town_meadow_waypoints_bypass_wooden_fence_and_dragon_vault_house():
+    cfg = load_config("config/bot_800x600.yaml")
+    db = BotDatabase(":memory:")
+    try:
+        hfsm = BotHFSM(cfg, db)
+        hfsm.nav.known_interface_mode = "keyboard"
+        hfsm.nav.heading_deg = 270.0
+
+        # 1. Spawn (1077, 2630) -> Merchant routes via fence_gap_east (1065, 2638) -> south_of_vault_house (1048, 2635)
+        hfsm.transition(BotState.MAINTENANCE_WALK_MERCHANT, 1.0)
+        acts_spawn = hfsm.step(PerceptionFrame(timestamp=1.5, coords=CoordReading(1077, 2630, 0.99)))
+        assert hfsm.maint.merchant_wp_idx == 0
+        assert any("fence_gap_east" in a.reason for a in acts_spawn)
+
+        # Even if starting on road side at (1058, 2624) (y < 2632), still routes around fence post via fence_gap_east!
+        hfsm.transition(BotState.TELEPORT_ADDON_KEEP, 2.0)
+        hfsm.transition(BotState.MAINTENANCE_WALK_MERCHANT, 2.1)
+        acts_road = hfsm.step(PerceptionFrame(timestamp=2.5, coords=CoordReading(1058, 2624, 0.99)))
+        assert hfsm.maint.merchant_wp_idx == 0
+        assert any("fence_gap_east" in a.reason for a in acts_road)
+
+        # Once on grass meadow at (1058, 2636), advances cleanly to south_of_vault_house (1048, 2635), avoiding house at (1047, 2650)!
+        acts_meadow = hfsm.step(PerceptionFrame(timestamp=3.5, coords=CoordReading(1058, 2636, 0.99)))
+        assert hfsm.maint.merchant_wp_idx == 1
+        assert any("south_of_vault_house" in a.reason for a in acts_meadow)
+
+        # If stuck near North house wall (1047, 2650), pulls South to south_of_vault_house (1048, 2635) first!
+        hfsm.transition(BotState.TELEPORT_ADDON_KEEP, 4.0)
+        hfsm.transition(BotState.MAINTENANCE_WALK_MERCHANT, 4.1)
+        acts_wall = hfsm.step(PerceptionFrame(timestamp=4.5, coords=CoordReading(1047, 2650, 0.99)))
+        assert hfsm.maint.merchant_wp_idx == 1
+        assert any("south_of_vault_house" in a.reason for a in acts_wall)
+
+        # 2. Merchant (991, 2669) -> Teleporter routes via exit_merchant_plaza (1018, 2653) -> clear_vault_house_south (1048, 2635) -> grass teleporter
+        hfsm.transition(BotState.TELEPORT_ADDON_KEEP, 10.0)
+        acts_from_m = hfsm.step(PerceptionFrame(timestamp=10.5, coords=CoordReading(991, 2669, 0.99)))
+        assert hfsm.maint.teleport_route_mode == "from_merchant"
+        assert any("exit_merchant_plaza" in a.reason for a in acts_from_m)
     finally:
         db.close()

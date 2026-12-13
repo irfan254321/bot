@@ -351,23 +351,67 @@ HandleCommand(line) {
         return "OK|KEY_UP"
     }
 
-    ; Hold W + strafe (A or D) + Space jump to clear small trees/rocks, keeping W held afterward
+    ; Multi-mode obstacle unstick:
+    ;   "w" -> pure W + Space double forward jump (clears low town fences, curbs, stairs)
+    ;   "a"/"d" -> W + A/D + Space wide diagonal strafe-jump around trees/pillars
+    ;   "s" -> back up S (620ms) out of house/corner pocket, then resume W + Space forward jump
     if (cmd = "UNSTICK_STRAFE_JUMP" && parts.Length >= 3) {
-        strafeKey := MapKeyName(parts[2])
-        holdMs := Max(150, Integer(parts[3]))
+        rawMode := StrLower(Trim(parts[2]))
+        holdMs := Max(200, Integer(parts[3]))
+        if (rawMode = "s") {
+            if gHeldKeys.Has("w") {
+                SendEvent("{w up}")
+                gHeldKeys.Delete("w")
+            }
+            SendEvent("{s down}")
+            gHeldKeys["s"] := true
+            Sleep holdMs
+            SendEvent("{s up}")
+            if gHeldKeys.Has("s") {
+                gHeldKeys.Delete("s")
+            }
+            Sleep 45
+            SendEvent("{w down}")
+            gHeldKeys["w"] := true
+            Sleep 60
+            SendEvent("{Space down}")
+            Sleep 50
+            SendEvent("{Space up}")
+            return "OK|UNSTICK_STRAFE_JUMP"
+        }
+        if (rawMode = "w") {
+            SendEvent("{w down}")
+            gHeldKeys["w"] := true
+            Sleep 45
+            SendEvent("{Space down}")
+            Sleep 50
+            SendEvent("{Space up}")
+            Sleep Max(260, holdMs // 2)
+            SendEvent("{Space down}")
+            Sleep 50
+            SendEvent("{Space up}")
+            Sleep 60
+            SendEvent("{w down}")
+            return "OK|UNSTICK_STRAFE_JUMP"
+        }
+        strafeKey := MapKeyName(rawMode)
         SendEvent("{w down}")
         gHeldKeys["w"] := true
         SendEvent("{" . strafeKey . " down}")
-        Sleep 60
+        gHeldKeys[strafeKey] := true
+        Sleep 65
         SendEvent("{Space down}")
-        Sleep 45
+        Sleep 50
         SendEvent("{Space up}")
         Sleep holdMs
         SendEvent("{Space down}")
-        Sleep 45
+        Sleep 50
         SendEvent("{Space up}")
-        Sleep 60
+        Sleep 65
         SendEvent("{" . strafeKey . " up}")
+        if gHeldKeys.Has(strafeKey) {
+            gHeldKeys.Delete(strafeKey)
+        }
         SendEvent("{w down}")
         return "OK|UNSTICK_STRAFE_JUMP"
     }
