@@ -110,6 +110,34 @@ class WindowGuard:
             alias == pl or alias in pl for alias in self.process_aliases
         )
 
+    def get_client_origin(self) -> tuple[int, int]:
+        """Return screen (x, y) top-left of the focused game client area (fallback (0, 0) for borderless/fullscreen)."""
+        import ctypes
+        from ctypes import wintypes
+
+        windll = getattr(ctypes, "windll", None)
+        if windll is None:
+            return (0, 0)
+        hwnd, _, _ = self.get_foreground_info()
+        if hwnd <= 0:
+            return (0, 0)
+
+        class RECT(ctypes.Structure):
+            _fields_ = [("left", wintypes.LONG), ("top", wintypes.LONG), ("right", wintypes.LONG), ("bottom", wintypes.LONG)]
+
+        class POINT(ctypes.Structure):
+            _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+
+        rc = RECT()
+        if not windll.user32.GetClientRect(hwnd, ctypes.byref(rc)):
+            return (0, 0)
+        if (rc.right - rc.left) < 640 or (rc.bottom - rc.top) < 480:
+            return (0, 0)
+        pt = POINT(0, 0)
+        if not windll.user32.ClientToScreen(hwnd, ctypes.byref(pt)):
+            return (0, 0)
+        return (max(0, int(pt.x)), max(0, int(pt.y)))
+
 
 def get_cursor_showing() -> bool | None:
     """Query Win32 GetCursorInfo to check if the OS/game mouse cursor is visible (Mouse Mode)."""

@@ -35,6 +35,7 @@ class MouseFarmController:
         self.locked_last_pos: Point2D | None = None
         self.lock_started_ts: float = 0.0
         self.combat_engaged: bool = False
+        self.lock_initial_hp_ratio: float | None = None
         self.bystander_mob_ids: set[int] = set()
         self.initial_bag_positions: list[Point2D] = []
         self.lock_start_coords: Point2D | None = None
@@ -74,6 +75,7 @@ class MouseFarmController:
         self.locked_mob_id = None
         self.locked_last_pos = None
         self.combat_engaged = False
+        self.lock_initial_hp_ratio = None
         self.bystander_mob_ids.clear()
         self.initial_bag_positions.clear()
         self.failed_mob_stalls.clear()
@@ -100,6 +102,8 @@ class MouseFarmController:
         self.idle_sweeps = 0
         self.locked_mob_id = None
         self.combat_engaged = False
+        self.lock_initial_hp_ratio = None
+        self.return_heading_deg = None
         self.return_started_ts = now
         self.return_anchor_coords = coords
         self.return_last_click_ts = -999.0
@@ -436,8 +440,11 @@ class MouseFarmController:
                 self.locked_last_pos = Point2D(locked_det.bbox.cx, locked_det.bbox.cy)
                 if self.locked_last_pos.distance_to(p_center) <= 95.0 and elapsed_lock >= 1.8:
                     self.combat_engaged = True
-                if locked_det.hp_ratio_est is not None and locked_det.hp_ratio_est < 0.99:
-                    self.combat_engaged = True
+                if locked_det.hp_ratio_est is not None:
+                    if self.lock_initial_hp_ratio is None:
+                        self.lock_initial_hp_ratio = locked_det.hp_ratio_est
+                    elif (self.lock_initial_hp_ratio - locked_det.hp_ratio_est) >= 0.06:
+                        self.combat_engaged = True
 
             new_bags = self._count_new_gold_bags(frame)
             # Gold Rustler drops 10 bags immediately while its dying ragdoll animation is still falling
@@ -553,6 +560,7 @@ class MouseFarmController:
                 and loot_elapsed >= 0.70
             ):
                 self.loot_backtrack_yaw_done = True
+                self.return_heading_deg = None
                 return [MmbYawIntent(dx=155, sx=400, sy=220, steps=6, reason="post_chase_check_distant_gold")]
 
             # All visible bags picked up (plus min sweep / post-chase check) -> back to SCAN
@@ -647,6 +655,7 @@ class MouseFarmController:
                 self.locked_last_pos = Point2D(float(click_x), float(click_y))
                 self.lock_started_ts = now
                 self.combat_engaged = False
+                self.lock_initial_hp_ratio = target.hp_ratio_est
                 self.bystander_mob_ids = {
                     d.track_id
                     for d in frame.find_world(WorldClass.MOB_TARGET)
@@ -676,6 +685,7 @@ class MouseFarmController:
         if (now - self.last_yaw_sweep_ts) >= sweep_interval:
             self.last_yaw_sweep_ts = now
             self.idle_sweeps += 1
+            self.return_heading_deg = None
             dx = int(f_cfg.get("yaw_sweep_dx", 135))
             return [MmbYawIntent(dx=dx, sx=400, sy=220, steps=6, reason=f"scan_yaw_sweep#{self.idle_sweeps}")]
         return []

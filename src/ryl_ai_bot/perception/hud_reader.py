@@ -77,10 +77,14 @@ class CoordKalman2D:
             self._set_state(raw.x, raw.y, now)
             return raw
 
+        if self._allow_next_jump:
+            self._set_state(raw.x, raw.y, now)
+            return CoordReading(x=raw.x, y=raw.y, confidence=raw.confidence, is_predicted=False)
+
         dt = max(0.02, min(2.0, now - self.last_ts))
         dist = ((raw.x - self.x) ** 2 + (raw.y - self.y) ** 2) ** 0.5
 
-        if dist > self.max_jump_units and not self._allow_next_jump:
+        if dist > self.max_jump_units:
             # 2-frame consensus required for unexpected large jumps (e.g. unnoticed respawn/teleport)
             if self._pending_jump is not None:
                 p_dist = ((raw.x - self._pending_jump.x) ** 2 + (raw.y - self._pending_jump.y) ** 2) ** 0.5
@@ -91,7 +95,6 @@ class CoordKalman2D:
             self._pending_jump = raw
             return self._predict_only(now)
 
-        self._allow_next_jump = False
         self._pending_jump = None
         # Smooth velocity + position update
         inst_vx = (raw.x - self.x) / dt

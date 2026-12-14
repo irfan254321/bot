@@ -39,6 +39,11 @@ class ByteTracker:
         self._tracks.clear()
 
     def update(self, detections: list[Detection], timestamp: float) -> list[Detection]:
+        # Evict time-stale tracks before matching (prevents stale farming vectors leaking after /kill or town repair)
+        time_expired = [tid for tid, tr in self._tracks.items() if (timestamp - tr.last_ts) > 2.5 or timestamp < tr.last_ts]
+        for tid in time_expired:
+            del self._tracks[tid]
+
         hp_bars = [d for d in detections if d.label == WorldClass.MOB_HP_BAR.value]
         trackable = [
             d

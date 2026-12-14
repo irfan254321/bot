@@ -51,6 +51,9 @@ class BotRuntimeEngine:
         self._last_hard_neg_ts = -999.0
         self._last_heartbeat_ts = -999.0
         self._last_focus_log_ts = -999.0
+        self._had_focus = False
+        self._clock_wall_base = time.time()
+        self._clock_mono_base = time.monotonic()
         self.hotkeys = HotkeyPoller(
             {
                 "kill": str(cfg.safety.get("kill_switch", "F10")),
@@ -62,13 +65,17 @@ class BotRuntimeEngine:
             start_background=live,
         )
 
+    def _now(self) -> float:
+        """Monotonic-anchored wall epoch (never jumps backward on VMware Tools/NTP sync)."""
+        return self._clock_wall_base + (time.monotonic() - self._clock_mono_base)
+
     def _on_hotkey_async(self, action: str) -> None:
         if action == "kill":
             self._kill_requested = True
             self._running = False
             self.driver.emergency_stop()
         elif action == "pause":
-            self.hfsm.auto_loot_e_active = False
+            self.hfsm.notify_inputs_released(self._now())
             self.driver.release_all()
         elif action == "force_maint":
             self.hfsm.force_maintenance_requested = True
@@ -180,6 +187,7 @@ class BotRuntimeEngine:
             self._black_frames += 1
             if self._black_frames >= int(self.cfg.safety.get("black_frame_limit", 15)):
                 logger.warning("Black screen detected (%d frames); releasing inputs.", self._black_frames)
+                self.hfsm.notify_inputs_released(now)
                 self.driver.release_all()
                 return []
         else:
@@ -187,13 +195,22 @@ class BotRuntimeEngine:
 
         if self._is_killed():
             return []
+        consume_fn = getattr(self.driver, "consume_restarted", None)
+        if callable(consume_fn) and consume_fn():
+            self.hfsm.notify_inputs_released(now)
         self._check_and_log_hard_negatives(bgr, frame)
         prev_state = self.hfsm.state
         intents = self.hfsm.step(frame)
         if self.hfsm.state != prev_state:
             logger.info("State: %s -> %s", prev_state.value, self.hfsm.state.value)
-            if self.hfsm.state in (BotState.TOWN_DECIDER, BotState.TRAVEL_WASD_TO_SPOT):
+            if self.hfsm.state in (
+                BotState.TOWN_DECIDER,
+                BotState.TRAVEL_WASD_TO_SPOT,
+                BotState.MAINTENANCE_WALK_MERCHANT,
+                BotState.FARM_MOUSE,
+            ):
                 self.perception.hud_ocr.kalman.arm_teleport_jump()
+                self.perception.tracker.reset()
         for intent in intents:
             if self._is_killed():
                 return []
@@ -201,6 +218,13 @@ class BotRuntimeEngine:
             if self._is_killed():
                 return []
             logger.info("Intent (%s): %s [%s]", "OK" if executed else "BLOCKED", type(intent).__name__, intent.reason)
+            if executed and intent.reason in (
+                "click_addon_keep_dest",
+                "3h_maintenance_recall_kill",
+                "dead_double_left_click_respawn",
+            ):
+                # Arm Kalman jump BEFORE the post-teleport / respawn frame arrives so it never rejects the new map coords!
+                self.perception.hud_ocr.kalman.arm_teleport_jump()
             if (
                 executed
                 and self.live
@@ -247,14 +271,14 @@ class BotRuntimeEngine:
         logger.info("BotRuntimeEngine started (live=%s, session=%s)", self.live, self.hfsm.session_id)
         logger.info(
             "Hotkeys: [F7] Recall + Repair Now | [F8] Snapshot | [F9] Pause | [F10] Instant Stop (Next 3h Maint in %.1fm)",
-            self.hfsm.maintenance_remaining_minutes(time.time()),
+            self.hfsm.maintenance_remaining_minutes(self._now()),
         )
         try:
             while self._running:
                 if max_ticks is not None and ticks >= max_ticks:
                     break
                 t0 = time.monotonic()
-                now = time.time()
+                now = self._now()
 
                 triggers = self.hotkeys.poll_triggered()
                 if "kill" in triggers or self._is_killed():
@@ -264,7 +288,7 @@ class BotRuntimeEngine:
                     break
                 if "pause" in triggers:
                     self.hfsm.paused = not self.hfsm.paused
-                    self.hfsm.auto_loot_e_active = False
+                    self.hfsm.notify_inputs_released(now)
                     self.driver.release_all()
                     beep_cue(660 if self.hfsm.paused else 990, 90)
                     logger.info("Bot paused=%s", self.hfsm.paused)
@@ -275,17 +299,22 @@ class BotRuntimeEngine:
 
                 require_focus = bool(self.cfg.vm_display.get("require_focus", True))
                 if self.live and require_focus and not self.window_guard.is_game_focused():
-                    if self.hfsm.auto_loot_e_active:
-                        self.hfsm.auto_loot_e_active = False
+                    if self._had_focus or self.hfsm.auto_loot_e_active or self.hfsm.nav._holding_w:
+                        self.hfsm.notify_inputs_released(now)
                         self.driver.release_all()
+                    self._had_focus = False
                     if (now - self._last_focus_log_ts) >= 3.0:
                         self._last_focus_log_ts = now
                         _, fg_title, fg_proc = self.window_guard.get_foreground_info()
                         logger.info("Waiting for game focus (current='%s' proc='%s')...", fg_title, fg_proc)
                     time.sleep(0.25)
                     continue
+                self._had_focus = True
 
-                img = self.capture.grab_region(0, 0)
+                origin = self.window_guard.get_client_origin() if self.live else (0, 0)
+                if hasattr(self.driver, "client_origin"):
+                    self.driver.client_origin = origin
+                img = self.capture.grab_region(origin[0], origin[1])
                 if "capture" in triggers:
                     snap_dir = Path("dataset/manual_f8")
                     snap_dir.mkdir(parents=True, exist_ok=True)

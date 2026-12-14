@@ -38,6 +38,8 @@ class BotHFSM:
         self.last_kill_cmd_ts: float = -999.0
         self.last_weather_cmd_ts: float = -999.0
         self.auto_loot_e_active: bool = False
+        self._last_auto_e_refresh_ts: float = -999.0
+        self._kill_cmd_attempts: int = 0
         self._corpse_confirm_streak: int = 0
         self._dead_enter_coords: Point2D | None = None
         self._dead_last_corpse_ts: float = 0.0
@@ -98,11 +100,31 @@ class BotHFSM:
             return self._set_auto_loot_e(False, "stop_e_anti_loop_kill") + self.nav.release_walk("stop_w_anti_loop")
         return None
 
-    def _set_auto_loot_e(self, enabled: bool, reason: str) -> list[ActionIntent]:
-        if self.auto_loot_e_active == enabled:
+    def notify_inputs_released(self, now: float) -> None:
+        """Synchronize Python flags after external RELEASE_ALL (F9 pause, focus loss, black screen, or AHK respawn)."""
+        self.auto_loot_e_active = False
+        self._last_auto_e_refresh_ts = -999.0
+        self.nav._holding_w = False
+        self.nav._heading_anchor_pos = None
+        self.nav._stuck_anchor_ts = now
+
+    def _set_auto_loot_e(self, enabled: bool, reason: str, now: float | None = None) -> list[ActionIntent]:
+        if enabled:
+            periodic_due = (
+                now is not None
+                and self.auto_loot_e_active
+                and (now - self._last_auto_e_refresh_ts) >= 12.0
+            )
+            if not self.auto_loot_e_active or periodic_due:
+                self.auto_loot_e_active = True
+                if now is not None:
+                    self._last_auto_e_refresh_ts = now
+                return [AutoLootEIntent(enabled=True, reason=reason)]
             return []
-        self.auto_loot_e_active = enabled
-        return [AutoLootEIntent(enabled=enabled, reason=reason)]
+        if not self.auto_loot_e_active:
+            return []
+        self.auto_loot_e_active = False
+        return [AutoLootEIntent(enabled=False, reason=reason)]
 
     def _has_centered_self_corpse(self, frame: PerceptionFrame) -> bool:
         """Require centered PLAYER_CORPSE (conf >= 0.62) without a standing PLAYER on top of self."""
@@ -146,6 +168,9 @@ class BotHFSM:
             self._reset_loop_watchdog(None, now)
         elif new_state == BotState.LEASH_RETURN_WASD:
             self.nav.reset_motion(now)
+        elif new_state == BotState.RECALL_SUICIDE_KILL:
+            self._kill_cmd_attempts = 0
+            self.last_kill_cmd_ts = -999.0
 
     def _spot_center(self) -> Point2D:
         sc = self.cfg.navigation["spot_center"]
@@ -247,6 +272,19 @@ class BotHFSM:
                 self.transition(BotState.RECALL_SUICIDE_KILL, now, "manual_f7")
                 return self._set_auto_loot_e(False, "f7_stop_e_before_kill") + self.nav.release_walk("f7_recall_stop") + brake
 
+        # Hard Invariant: NEVER walk overland from city to farming spot — MUST teleport via Addon Keep first!
+        if (
+            self.state in (BotState.TRAVEL_WASD_TO_SPOT, BotState.LEASH_RETURN_WASD, BotState.FARM_MOUSE)
+            and coords is not None
+            and not (frame.coords and frame.coords.is_predicted)
+            and self.nav.is_in_city(coords)
+        ):
+            stop = self._set_auto_loot_e(False, "city_guard_stop_e") + self.nav.release_walk(
+                "city_guard_stop_walk"
+            )
+            self.transition(BotState.TOWN_DECIDER, now, "city_guard_must_teleport_first")
+            return stop
+
         if self.state == BotState.DEAD_RESPAWN:
             if self.nav.is_in_city(coords):
                 self.nav.invalidate_after_respawn(now, settle_sec=2.0, preserve_mode=True)
@@ -323,6 +361,10 @@ class BotHFSM:
             if mode_intents or not self.nav.is_mode_ready("keyboard", now, frame):
                 return mode_intents
             intents, opened = self.maint.step_open_merchant(frame)
+            if self.maint.need_abort_to_teleporter:
+                self.maint.need_abort_to_teleporter = False
+                self.transition(BotState.TELEPORT_ADDON_KEEP, now, "abort_merchant_to_teleporter")
+                return intents
             if opened:
                 self.transition(BotState.MAINTENANCE_REPAIR_ALL, now, "merchant_shop_opened")
             return intents
@@ -489,10 +531,11 @@ class BotHFSM:
                     ChatCommandIntent(command=weather_cmd, reason="set_night_weather_50")
                 ]
 
-            # Keep continuous E-loot active throughout farming until /kill or /setweather 50!
+            # Keep continuous E-loot active throughout farming (refresh every 12s outside active melee chase!)
             e_prefix: list[ActionIntent] = []
             if (now - self.last_weather_cmd_ts) >= 0.85:
-                e_prefix = self._set_auto_loot_e(True, "continuous_farm_e_on")
+                refresh_ts = now if self.farm.phase != FarmPhase.LOCKED_ATTACK else None
+                e_prefix = self._set_auto_loot_e(True, "continuous_farm_e_on", now=refresh_ts)
 
             return e_prefix + self.farm.step(frame)
 
@@ -514,7 +557,14 @@ class BotHFSM:
             if (now - self.state_entered_ts) >= 0.30 and (now - self.last_kill_cmd_ts) >= retry_sec:
                 self.last_kill_cmd_ts = now
                 cmd = str(self.cfg.maintenance.get("suicide_command", "/kill"))
-                return self._set_auto_loot_e(False, "stop_e_before_kill_cmd") + [
+                prefix: list[ActionIntent] = self._set_auto_loot_e(False, "stop_e_before_kill_cmd")
+                if self._kill_cmd_attempts >= 1:
+                    if frame.has_open_ui_window():
+                        self.nav.notify_ui_closed_with_esc(now)
+                        prefix.append(TapKeyIntent(key="esc", hold_ms=55, reason="close_ui_from_inverted_kill_chat"))
+                    prefix.append(TapKeyIntent(key="enter", hold_ms=55, reason="fix_chat_enter_phase"))
+                self._kill_cmd_attempts += 1
+                return prefix + [
                     ChatCommandIntent(command=cmd, reason="3h_maintenance_recall_kill")
                 ]
             return self._set_auto_loot_e(False, "stop_e_waiting_kill")

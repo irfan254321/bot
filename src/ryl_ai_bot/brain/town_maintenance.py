@@ -7,7 +7,7 @@ import logging
 from ryl_ai_bot.brain.navigation_wasd import NavigationController
 from ryl_ai_bot.config import BotConfig
 from ryl_ai_bot.db.database import BotDatabase
-from ryl_ai_bot.input.intents import ActionIntent, ClickIntent, MmbPitchIntent, MmbYawIntent, MouseLookIntent, NpcClickIntent, TapKeyIntent
+from ryl_ai_bot.input.intents import ActionIntent, ClickIntent, MmbPitchIntent, MmbYawIntent, MouseLookIntent, NpcClickIntent, TapKeyIntent, UnstickStrafeJumpIntent
 from ryl_ai_bot.models import PerceptionFrame, Point2D, POVClass, UIClass, WorldClass
 
 logger = logging.getLogger(__name__)
@@ -41,6 +41,9 @@ class TownMaintenanceController:
         self.merchant_wp_idx: int = 0
         self.teleport_wp_idx: int = 0
         self.teleport_route_mode: str | None = None
+        self.state_watchdog_start_ts: float | None = None
+        self.ui_menu_click_retries: int = 0
+        self.need_abort_to_teleporter: bool = False
 
     def reset_maintenance(self, trigger_reason: str = "timer_3h") -> None:
         self.last_action_ts = -999.0
@@ -59,6 +62,9 @@ class TownMaintenanceController:
         self.need_reopen_merchant = False
         self.merchant_tab_sent = False
         self.merchant_wp_idx = 0
+        self.state_watchdog_start_ts = None
+        self.ui_menu_click_retries = 0
+        self.need_abort_to_teleporter = False
         self.trigger_reason = trigger_reason
 
     def reset_teleport(self) -> None:
@@ -67,6 +73,9 @@ class TownMaintenanceController:
         self.teleporter_tab_sent = False
         self.teleport_wp_idx = 0
         self.teleport_route_mode = None
+        self.state_watchdog_start_ts = None
+        self.ui_menu_click_retries = 0
+        self.need_abort_to_teleporter = False
 
     def _get_town_waypoints(self, key: str, fallback: Point2D, fallback_name: str) -> list[tuple[str, Point2D]]:
         raw = self.cfg.navigation.get(key) or []
@@ -123,9 +132,25 @@ class TownMaintenanceController:
     def step_open_merchant(self, frame: PerceptionFrame) -> tuple[list[ActionIntent], bool]:
         """Hover-Settle Click NPC -> Handle accidental Talk OK/Enter -> Click Trade/Store."""
         now = frame.timestamp
+        if self.state_watchdog_start_ts is None:
+            self.state_watchdog_start_ts = now
         # Already inside Shop UI!
         if frame.best_ui(UIClass.BTN_REPAIR_ALL) is not None or frame.best_ui(UIClass.TAB_TUNIC) is not None:
+            self.state_watchdog_start_ts = None
+            self.ui_menu_click_retries = 0
             return ([], True)
+
+        if self.npc_retries >= 14 or (now - self.state_watchdog_start_ts) >= 45.0:
+            logger.warning(
+                "Merchant open watchdog expired (retries=%d); aborting safely to Teleporter without resetting 3h timer.",
+                self.npc_retries,
+            )
+            self.need_abort_to_teleporter = True
+            self.merchant_tab_sent = False
+            if frame.has_open_ui_window():
+                self.nav.notify_ui_closed_with_esc(now)
+                return ([TapKeyIntent(key="esc", hold_ms=55, reason="abort_merchant_close_ui")], False)
+            return ([], False)
 
         if (now - self.last_action_ts) < 0.75:
             return ([], False)
@@ -134,9 +159,17 @@ class TownMaintenanceController:
         talk_ok = frame.best_ui(UIClass.DIALOG_OK_BTN)
         if talk_ok is not None:
             self.last_action_ts = now
+            self.ui_menu_click_retries += 1
+            tab_prefix: list[ActionIntent] = []
+            if self.nav.known_interface_mode == "keyboard" and (
+                not self.merchant_tab_sent or self.ui_menu_click_retries >= 3
+            ):
+                self.ui_menu_click_retries = 0
+                tab_prefix.append(TapKeyIntent(key="tab", hold_ms=55, reason="rearm_tab_before_merchant_talk_ok"))
             self.merchant_tab_sent = False
             return (
-                [
+                tab_prefix
+                + [
                     ClickIntent(
                         x=int(talk_ok.bbox.cx),
                         y=int(talk_ok.bbox.cy),
@@ -148,12 +181,21 @@ class TownMaintenanceController:
                 False,
             )
 
-        # Trade/Store menu visible -> click it
+        # Trade/Store menu visible -> click it (re-arm Tab if cursor is missing after 3 failed menu clicks)
         trade_btn = frame.best_ui(UIClass.MENU_NPC_TRADE)
         if trade_btn is not None:
             self.last_action_ts = now
+            self.ui_menu_click_retries += 1
+            tab_prefix = []
+            if self.nav.known_interface_mode == "keyboard" and (
+                not self.merchant_tab_sent or self.ui_menu_click_retries >= 3
+            ):
+                self.merchant_tab_sent = True
+                self.ui_menu_click_retries = 0
+                tab_prefix.append(TapKeyIntent(key="tab", hold_ms=55, reason="rearm_tab_before_merchant_trade"))
             return (
-                [
+                tab_prefix
+                + [
                     ClickIntent(
                         x=int(trade_btn.bbox.cx),
                         y=int(trade_btn.bbox.cy),
@@ -164,6 +206,8 @@ class TownMaintenanceController:
                 ],
                 False,
             )
+
+        self.ui_menu_click_retries = 0
 
         # Detect General Items Merchant 3D body directly via yolo_world: press Tab 1x ONCE, then click NPC!
         npc = frame.best_world(WorldClass.NPC_MERCHANT)
@@ -223,6 +267,8 @@ class TownMaintenanceController:
     def step_repair_all(self, frame: PerceptionFrame, session_id: str = "default") -> tuple[list[ActionIntent], bool]:
         """Click Repair All -> confirm Yes/OK or accept 'No equipment to repair.' toast, then close shop if repair-only."""
         now = frame.timestamp
+        if self.state_watchdog_start_ts is None:
+            self.state_watchdog_start_ts = now
         if (now - self.last_action_ts) < 0.75:
             return ([], False)
 
@@ -274,16 +320,21 @@ class TownMaintenanceController:
                 False,
             )
 
-        if not self.repair_clicked and not self.cfg.buy_gold_enabled and not frame.has_open_ui_window():
+        repair_stalled_timeout = (now - self.state_watchdog_start_ts) >= 16.0
+        if not self.repair_clicked and not self.cfg.buy_gold_enabled and (not frame.has_open_ui_window() or repair_stalled_timeout):
             self.last_action_ts = now
             self.shop_missing_streak += 1
-            if self.shop_missing_streak >= 3:
+            if self.shop_missing_streak >= 3 or repair_stalled_timeout:
                 if self.shop_reopen_attempts < 2:
                     self.shop_reopen_attempts += 1
                     self.shop_missing_streak = 0
+                    self.state_watchdog_start_ts = None
                     self.merchant_tab_sent = False
                     self.need_reopen_merchant = True
-                    logger.warning("Shop closed unexpectedly before Repair All; re-opening Merchant Trade (attempt %d).", self.shop_reopen_attempts)
+                    logger.warning("Shop missing/occluded before Repair All; re-opening Merchant Trade (attempt %d).", self.shop_reopen_attempts)
+                    if frame.has_open_ui_window():
+                        self.nav.notify_ui_closed_with_esc(now)
+                        return ([TapKeyIntent(key="esc", hold_ms=55, reason="close_occluded_shop_before_reopen")], False)
                     return ([], False)
                 logger.warning("Shop stayed closed before Repair All after reopen retries; proceeding to teleporter cleanly.")
                 return self._finish_maintenance_and_close_shop(frame, session_id, "close_shop_missing_fallback")
@@ -478,8 +529,17 @@ class TownMaintenanceController:
 
         if dest is not None:
             self.last_action_ts = now
+            self.ui_menu_click_retries += 1
+            tab_prefix: list[ActionIntent] = []
+            if self.nav.known_interface_mode == "keyboard" and (
+                not self.teleporter_tab_sent or self.ui_menu_click_retries >= 3
+            ):
+                self.teleporter_tab_sent = True
+                self.ui_menu_click_retries = 0
+                tab_prefix.append(TapKeyIntent(key="tab", hold_ms=55, reason="rearm_tab_before_teleport_dest"))
             return (
                 stop_intents
+                + tab_prefix
                 + [
                     ClickIntent(
                         x=int(dest.bbox.cx),
@@ -494,9 +554,17 @@ class TownMaintenanceController:
 
         if talk_ok is not None:
             self.last_action_ts = now
+            self.ui_menu_click_retries += 1
+            tab_prefix = []
+            if self.nav.known_interface_mode == "keyboard" and (
+                not self.teleporter_tab_sent or self.ui_menu_click_retries >= 3
+            ):
+                self.ui_menu_click_retries = 0
+                tab_prefix.append(TapKeyIntent(key="tab", hold_ms=55, reason="rearm_tab_before_teleport_talk_ok"))
             self.teleporter_tab_sent = False
             return (
                 stop_intents
+                + tab_prefix
                 + [
                     ClickIntent(
                         x=int(talk_ok.bbox.cx),
@@ -509,10 +577,24 @@ class TownMaintenanceController:
                 False,
             )
 
+        self.ui_menu_click_retries = 0
         npc = frame.best_world(WorldClass.NPC_TELEPORTER)
         if npc is not None:
             self.last_action_ts = now
             self.teleport_npc_retries += 1
+            if self.teleport_npc_retries > 0 and self.teleport_npc_retries % 12 == 0:
+                self.teleporter_tab_sent = False
+                return (
+                    stop_intents
+                    + [
+                        UnstickStrafeJumpIntent(
+                            strafe_key="s",
+                            hold_ms=350,
+                            reason=f"shift_crowd_teleporter#{self.teleport_npc_retries}",
+                        )
+                    ],
+                    False,
+                )
             if self.teleport_npc_retries > 0 and self.teleport_npc_retries % 4 == 0:
                 return (
                     stop_intents

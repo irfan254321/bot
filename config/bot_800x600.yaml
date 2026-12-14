@@ -81,7 +81,7 @@ pk_guard:
 
 navigation:
   city_spawn: [1077.0, 2630.0]
-  city_radius: 95.0
+  city_radius: 175.0
   general_merchant: [991.0, 2669.0]
   merchant_arrival_radius: 4.5
   town_waypoint_radius: 4.8

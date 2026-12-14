@@ -253,7 +253,9 @@ class NavigationController:
             return False
         cs = self.cfg.navigation["city_spawn"]
         center = Point2D(float(cs[0]), float(cs[1]))
-        return coords.distance_to(center) <= float(self.cfg.navigation.get("city_radius", 55.0))
+        if coords.distance_to(center) <= float(self.cfg.navigation.get("city_radius", 175.0)):
+            return True
+        return 880.0 <= coords.x <= 1260.0 and 2450.0 <= coords.y <= 2840.0
 
     def is_near_addon_keep(self, coords: Point2D | None) -> bool:
         if coords is None:
