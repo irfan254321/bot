@@ -264,6 +264,16 @@ class NavigationController:
         center = Point2D(float(ak[0]), float(ak[1]))
         return coords.distance_to(center) <= float(self.cfg.navigation.get("addon_keep_radius", 75.0))
 
+    @staticmethod
+    def select_forward_travel_wp_index(coords: Point2D, waypoints: list) -> int:
+        """Pick the first travel waypoint ahead (Westward) of coords so mid-route resumes never U-turn East."""
+        if not waypoints:
+            return 0
+        for idx, wp in enumerate(waypoints):
+            if wp.point.x < (coords.x - 8.0):
+                return idx
+        return len(waypoints) - 1
+
     def steer_toward(
         self,
         coords: Point2D | None,
@@ -355,6 +365,8 @@ class NavigationController:
             self._heading_anchor_pos = None
             self._unverified_yaw_steps = 0
             self._last_w_refresh_ts = now
+            # Every branch of AHK UNSTICK_STRAFE_JUMP ends holding {w down}
+            self._holding_w = True
             unstick_acts: list[ActionIntent] = list(intents)
             unstick_acts.append(
                 UnstickStrafeJumpIntent(

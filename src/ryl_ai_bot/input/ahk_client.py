@@ -176,6 +176,12 @@ class AhkBridgeClient:
         self.proc = None
         if proc is None:
             return
+        for stream in (proc.stdin, proc.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
         try:
             if proc.poll() is None:
                 proc.kill()
@@ -209,7 +215,7 @@ class AhkBridgeClient:
             [exe, str(script)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
             bufsize=1,
@@ -319,4 +325,11 @@ class AhkBridgeClient:
                 proc.wait(timeout=1.0)
             except subprocess.TimeoutExpired:
                 proc.kill()
+        if proc is not None:
+            for stream in (proc.stdin, proc.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
         self.proc = None

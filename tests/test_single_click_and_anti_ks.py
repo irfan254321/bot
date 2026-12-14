@@ -204,8 +204,8 @@ def test_hands_off_auto_chase_survives_damage_occlusion_flee_beyond_leash_and_lo
         assert hfsm.farm.phase == FarmPhase.LOOT_E
         assert hfsm.farm.total_kills == 1
 
-        # 5. Presses E while bags remain until all 10 bags are gone
-        e_presses = 0
+        # 5. AHK AUTO_E stays ON without spamming redundant KEY_TAP|e pipe commands, finishing loot cleanly
+        assert hfsm.auto_loot_e_active is True
         for step_i in range(14):
             rem_bags = ten_bags[min(len(ten_bags), step_i) :]
             acts_loot = hfsm.step(
@@ -216,8 +216,8 @@ def test_hands_off_auto_chase_survives_damage_occlusion_flee_beyond_leash_and_lo
                     world_detections=rem_bags,
                 )
             )
-            e_presses += sum(1 for a in acts_loot if isinstance(a, TapKeyIntent) and a.key == "e")
-        assert e_presses >= 10
+            assert not any(isinstance(a, TapKeyIntent) and a.key == "e" for a in acts_loot)
+        assert hfsm.farm.total_loot_presses >= 10
         assert hfsm.farm.phase in (FarmPhase.SCAN, FarmPhase.RETURN_TO_SPOT)
 
         # 6. Now off-spot at (510, 1860) (dist=87.3 > 75) -> Mouse-Mode RETURN_TO_SPOT activates (0 ESC switches!)

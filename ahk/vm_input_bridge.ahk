@@ -123,10 +123,20 @@ MapButtonName(btn) {
 
 ReleaseHeldKeys() {
     global gHeldKeys
+    Critical "On"
+    if (gHeldKeys.Count = 0) {
+        Critical "Off"
+        return
+    }
+    keys := []
     for key, _ in gHeldKeys {
-        try SendEvent("{" . key . " up}")
+        keys.Push(key)
     }
     gHeldKeys.Clear()
+    Critical "Off"
+    for _, key in keys {
+        try SendEvent("{" . key . " up}")
+    }
 }
 
 AutoLootETick() {
@@ -460,10 +470,16 @@ $F10:: {
 
 CleanupAllInputs(reason := "", code := 0) {
     global gHeldKeys, gHeldButtons, gAutoLootE
+    Critical "On"
     gAutoLootE := false
-    ReleaseHeldKeys()
+    btns := []
     for btn, _ in gHeldButtons {
-        try Click(btn . " Up")
+        btns.Push(btn)
     }
     gHeldButtons.Clear()
+    Critical "Off"
+    ReleaseHeldKeys()
+    for _, btn in btns {
+        try Click(btn . " Up")
+    }
 }

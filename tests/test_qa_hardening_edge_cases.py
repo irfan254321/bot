@@ -217,7 +217,7 @@ def test_town_watchdogs_menu_tab_recovery_and_inverted_kill_chat_phase(tmp_path:
         assert hfsm.state == BotState.TELEPORT_ADDON_KEEP
         assert db.is_maintenance_due(22.0, 3.0 * 3600.0) is True
 
-        # 3. Teleporter retry #12 steps backward slightly to clear player crowd (Finding #9)
+        # 3. Teleporter retry #12 uses pure TapKeyIntent('s') without leaving W stuck down (Round-2 Finding #1)
         hfsm.transition(BotState.TELEPORT_ADDON_KEEP, 30.0)
         hfsm.maint.teleport_npc_retries = 11
         acts_crowd = hfsm.step(
@@ -227,7 +227,8 @@ def test_town_watchdogs_menu_tab_recovery_and_inverted_kill_chat_phase(tmp_path:
                 world_detections=[Detection(WorldClass.NPC_TELEPORTER.value, 0.90, BBox(390, 260, 430, 340))],
             )
         )
-        assert any(isinstance(a, UnstickStrafeJumpIntent) and a.strafe_key == "s" for a in acts_crowd)
+        assert any(isinstance(a, TapKeyIntent) and a.key == "s" for a in acts_crowd)
+        assert hfsm.nav._holding_w is False
 
         # 4. Inverted chat Enter phase on /kill retry closes accidental UI & taps Enter before second /kill (Finding #11)
         hfsm.transition(BotState.RECALL_SUICIDE_KILL, 100.0)
@@ -246,5 +247,77 @@ def test_town_watchdogs_menu_tab_recovery_and_inverted_kill_chat_phase(tmp_path:
         assert "close_ui_from_inverted_kill_chat" in reasons_k2
         assert "fix_chat_enter_phase" in reasons_k2
         assert any(isinstance(a, ChatCommandIntent) and a.command == "/kill" for a in acts_k2)
+    finally:
+        db.close()
+
+
+def test_round2_kalman_jump_survives_15s_kill_midroute_boot_and_hard_negative_filter(tmp_path: Path):
+    cfg = load_config("config/bot_800x600.yaml")
+    ahk_src = Path("ahk/vm_input_bridge.ahk").read_text(encoding="utf-8")
+    assert 'Critical "On"' in ahk_src
+
+    # 1. Timed Kalman jump window is NOT consumed by 15s of local spot readings before /kill completes! (R2 #2)
+    kal = CoordKalman2D()
+    kal.update(CoordReading(596.0, 1845.0, 0.98), now=1.0)
+    kal.arm_teleport_jump(duration_sec=25.0)
+    for dt in range(1, 15):
+        local = kal.update(CoordReading(597.0, 1845.0, 0.98), now=1.0 + dt)
+        assert local is not None and abs(local.x - 597.0) < 2.0
+    # 15s later character arrives in city -> jump MUST still be accepted on frame #1 with zero stale velocity!
+    city = kal.update(CoordReading(1077.0, 2630.0, 0.99), now=16.0)
+    assert city is not None and city.x == 1077.0 and city.y == 2630.0 and not city.is_predicted
+    assert kal.vx == 0.0 and kal.vy == 0.0
+
+    db = BotDatabase(tmp_path / "r2_qa.sqlite3")
+    try:
+        # 2. Booting mid-route at river bridge (945, 1754) routes forward via TRAVEL_WASD_TO_SPOT (never U-turning East!) (R2 #4)
+        hfsm = BotHFSM(cfg, db)
+        hfsm.step(PerceptionFrame(timestamp=10.0, coords=CoordReading(945, 1754, 0.99)))
+        assert hfsm.state == BotState.TRAVEL_WASD_TO_SPOT
+        next_wp = cfg.travel_waypoints[hfsm.nav.travel_wp_index]
+        assert next_wp.point.x < 945.0
+
+        # 3. UnstickStrafeJumpIntent keeps nav._holding_w = True in sync with AHK, and Merchant Walk has 75s hard timeout (R2 #1, #8)
+        hfsm.nav.known_interface_mode = "keyboard"
+        hfsm.nav._holding_w = True
+        hfsm.nav.steer_toward(Point2D(945, 1754), Point2D(760, 1772), "spot_approach", 10.0, 12.0)
+        hfsm.nav._holding_w = True
+        acts_u = hfsm.nav.steer_toward(Point2D(945, 1754), Point2D(760, 1772), "spot_approach", 13.0, 12.0)[0]
+        assert any(isinstance(a, UnstickStrafeJumpIntent) for a in acts_u)
+        assert hfsm.nav._holding_w is True
+
+        hfsm.transition(BotState.MAINTENANCE_WALK_MERCHANT, 20.0)
+        hfsm.step(PerceptionFrame(timestamp=96.0, coords=CoordReading(1048, 2635, 0.99)))
+        assert hfsm.state == BotState.TELEPORT_ADDON_KEEP
+
+        # 4. PKer standing over centered corpse keeps DEAD_RESPAWN alive cleanly instead of false aborting (R2 #9)
+        hfsm.transition(BotState.DEAD_RESPAWN, 100.0)
+        corpse = Detection(WorldClass.PLAYER_CORPSE.value, 0.85, BBox(380, 290, 420, 330))
+        pker = Detection(WorldClass.PLAYER.value, 0.90, BBox(385, 285, 425, 340))
+        for i in range(5):
+            hfsm.step(
+                PerceptionFrame(
+                    timestamp=101.0 + i * 2.1,
+                    coords=CoordReading(596, 1845, 0.99),
+                    world_detections=[corpse, pker],
+                )
+            )
+        assert hfsm.state == BotState.DEAD_RESPAWN
+
+        # 5. Low-conf (0.20) gold_bag and mob_hp_bar (0.35) do NOT trigger disk PNG hard-negative writes (R2 #7)
+        cfg.raw["database"]["hard_negative_dir"] = str(tmp_path / "hn_r2")
+        engine = BotRuntimeEngine(cfg=cfg, db=db, live=False)
+        engine.hfsm.transition(BotState.FARM_MOUSE, 200.0)
+        engine.hfsm.farm.phase = FarmPhase.SCAN
+        frame_gold = PerceptionFrame(
+            timestamp=201.0,
+            coords=CoordReading(596, 1845, 0.99),
+            world_detections=[
+                Detection(WorldClass.GOLD_BAG.value, 0.20, BBox(400, 300, 412, 312)),
+                Detection(WorldClass.MOB_HP_BAR.value, 0.35, BBox(380, 250, 420, 256)),
+            ],
+        )
+        engine._check_and_log_hard_negatives(np.zeros((600, 800, 3), dtype=np.uint8), frame_gold)
+        assert not (tmp_path / "hn_r2").exists()
     finally:
         db.close()

@@ -7,7 +7,7 @@ import logging
 from ryl_ai_bot.brain.navigation_wasd import NavigationController
 from ryl_ai_bot.config import BotConfig
 from ryl_ai_bot.db.database import BotDatabase
-from ryl_ai_bot.input.intents import ActionIntent, ClickIntent, MmbPitchIntent, MmbYawIntent, MouseLookIntent, NpcClickIntent, TapKeyIntent, UnstickStrafeJumpIntent
+from ryl_ai_bot.input.intents import ActionIntent, ClickIntent, MmbPitchIntent, MmbYawIntent, MouseLookIntent, NpcClickIntent, TapKeyIntent
 from ryl_ai_bot.models import PerceptionFrame, Point2D, POVClass, UIClass, WorldClass
 
 logger = logging.getLogger(__name__)
@@ -587,8 +587,8 @@ class TownMaintenanceController:
                 return (
                     stop_intents
                     + [
-                        UnstickStrafeJumpIntent(
-                            strafe_key="s",
+                        TapKeyIntent(
+                            key="s",
                             hold_ms=350,
                             reason=f"shift_crowd_teleporter#{self.teleport_npc_retries}",
                         )

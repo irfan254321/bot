@@ -343,7 +343,7 @@ class MouseFarmController:
                     self.bystander_mob_ids.add(other.track_id)
         return best
 
-    def step(self, frame: PerceptionFrame) -> list[ActionIntent]:
+    def step(self, frame: PerceptionFrame, auto_e_active: bool = False) -> list[ActionIntent]:
         now = frame.timestamp
         f_cfg = self.cfg.farming
         p_center = self._player_center()
@@ -595,15 +595,18 @@ class MouseFarmController:
                         if nearest_dist <= pickup_r + 38.0 and (now - self.last_loot_e_ts) >= e_interval:
                             self.last_loot_e_ts = now
                             self.total_loot_presses += 1
-                            acts.append(TapKeyIntent(key="e", hold_ms=55, reason="loot_gold_bag_e"))
+                            if not auto_e_active:
+                                acts.append(TapKeyIntent(key="e", hold_ms=55, reason="loot_gold_bag_e"))
                         return acts
 
-            # Press E when bags are within sweep reach (or during blind post-kill sweep when bag_count == 0)
+            # Press E via pipe only if AHK's 65ms internal AutoLootETick is NOT active
             if (bag_count == 0 or loot_bags[0][0] <= pickup_r + 38.0) and (now - self.last_loot_e_ts) >= e_interval:
                 self.last_loot_e_ts = now
                 self.loot_e_since_walk += 1
                 self.total_loot_presses += 1
-                return [TapKeyIntent(key="e", hold_ms=55, reason="loot_gold_bag_e")]
+                if not auto_e_active:
+                    return [TapKeyIntent(key="e", hold_ms=55, reason="loot_gold_bag_e")]
+                return []
             return []
 
         # Phase 1 (SCAN): PRIORITY #1 -> Pick up any gold_bag on screen BEFORE attacking next monster!
@@ -630,7 +633,9 @@ class MouseFarmController:
                 self.last_loot_e_ts = now
                 self.loot_e_since_walk = 1
                 self.total_loot_presses += 1
-                return [TapKeyIntent(key="e", hold_ms=55, reason="loot_gold_bag_e")]
+                if not auto_e_active:
+                    return [TapKeyIntent(key="e", hold_ms=55, reason="loot_gold_bag_e")]
+                return []
 
         # PRIORITY #2 -> Keep POV pitch in IDEAL_POV before engaging next target
         pitch_step = int(f_cfg.get("pov_pitch_step_dy", 42))

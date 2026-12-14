@@ -13,7 +13,7 @@ from ryl_ai_bot.brain.hfsm import BotHFSM
 from ryl_ai_bot.config import BotConfig
 from ryl_ai_bot.db.database import BotDatabase
 from ryl_ai_bot.input.ahk_client import AhkBridgeClient, InputDriver, MockInputDriver
-from ryl_ai_bot.models import BotState, PerceptionFrame
+from ryl_ai_bot.models import BotState, PerceptionFrame, WorldClass
 from ryl_ai_bot.perception.capture import FrameCapture, WindowGuard
 from ryl_ai_bot.perception.pipeline import PerceptionPipeline
 from ryl_ai_bot.runtime.safety import HotkeyPoller, beep_cue
@@ -117,7 +117,7 @@ class BotRuntimeEngine:
         failure_type: str,
         top_conf: float,
     ) -> None:
-        if (frame.timestamp - self._last_hard_neg_ts) < 5.0:
+        if (frame.timestamp - self._last_hard_neg_ts) < 30.0:
             return
         import cv2
 
@@ -145,6 +145,11 @@ class BotRuntimeEngine:
         )
 
     def _check_and_log_hard_negatives(self, bgr: np.ndarray, frame: PerceptionFrame) -> None:
+        if self.hfsm.state == BotState.FARM_MOUSE and self.hfsm.farm.phase in (
+            FarmPhase.LOCKED_ATTACK,
+            FarmPhase.LOOT_E,
+        ):
+            return
         if frame.coords is None and self.hfsm.state in (
             BotState.FARM_MOUSE,
             BotState.TRAVEL_WASD_TO_SPOT,
@@ -153,12 +158,23 @@ class BotRuntimeEngine:
             self._save_hard_negative(bgr, frame, "coords_unread", 0.0)
             return
 
-        uncertain = [d for d in frame.world_detections if 0.18 <= d.confidence <= 0.40]
+        # Exclude gold_bag (valid cluster conf >=0.14) and mob_hp_bar (valid conf >=0.30) from 0.18-0.40 noise logs
+        excluded_low_conf = {WorldClass.GOLD_BAG.value, WorldClass.MOB_HP_BAR.value}
+        uncertain = [
+            d
+            for d in frame.world_detections
+            if d.label not in excluded_low_conf and 0.18 <= d.confidence <= 0.40
+        ]
         if uncertain:
             top = max(uncertain, key=lambda d: d.confidence)
             self._save_hard_negative(bgr, frame, f"low_conf_{top.label}", top.confidence)
 
-    def step_once(self, bgr: np.ndarray, now: float) -> list:
+    def step_once(
+        self,
+        bgr: np.ndarray,
+        now: float,
+        client_origin: tuple[int, int] = (0, 0),
+    ) -> list:
         want_zoom = (
             self.hfsm.state == BotState.FARM_MOUSE
             and self.hfsm.farm.phase in (FarmPhase.SCAN, FarmPhase.LOOT_E)
@@ -238,9 +254,9 @@ class BotRuntimeEngine:
                     time.sleep(0.13)
                     if self._is_killed():
                         return []
-                    burst_img = self.capture.grab_region(0, 0)
+                    burst_img = self.capture.grab_region(client_origin[0], client_origin[1])
                     ui_dets = self.perception.detect_ui_verified(burst_img.bgr)
-                    self.hfsm.nav.observe_frame(PerceptionFrame(timestamp=time.time(), ui_detections=ui_dets))
+                    self.hfsm.nav.observe_frame(PerceptionFrame(timestamp=self._now(), ui_detections=ui_dets))
                     if not self.hfsm.nav.is_awaiting_mode_banner:
                         logger.info("Mode banner confirmed via fast burst -> %s", self.hfsm.nav.known_interface_mode)
                         break
@@ -325,7 +341,7 @@ class BotRuntimeEngine:
                     beep_cue(1320, 70)
                     logger.info("Saved 800x600 snapshot: %s", out)
 
-                self.step_once(img.bgr, now)
+                self.step_once(img.bgr, now, client_origin=origin)
                 if self._is_killed():
                     logger.warning("Kill switch pressed during tick! Stopping bot cleanly.")
                     beep_cue(440, 180)

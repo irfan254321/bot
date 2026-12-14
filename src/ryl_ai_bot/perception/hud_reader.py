@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 import re
 
+import time
+
 import numpy as np
 
 from ryl_ai_bot.models import BBox, CoordReading, Detection, GoldReading
@@ -63,10 +65,12 @@ class CoordKalman2D:
         self.vy: float = 0.0
         self.last_ts: float | None = None
         self._pending_jump: CoordReading | None = None
-        self._allow_next_jump: bool = False
+        self._allow_jump_until_wall: float = 0.0
 
-    def arm_teleport_jump(self) -> None:
-        self._allow_next_jump = True
+    def arm_teleport_jump(self, duration_sec: float = 25.0) -> None:
+        # Timed jump window survives the 15s /kill countdown and teleport loading frames;
+        # nearby local updates do NOT consume it, only the actual >max_jump_units jump does!
+        self._allow_jump_until_wall = time.monotonic() + max(1.0, float(duration_sec))
         self._pending_jump = None
 
     def update(self, raw: CoordReading | None, now: float) -> CoordReading | None:
@@ -77,14 +81,13 @@ class CoordKalman2D:
             self._set_state(raw.x, raw.y, now)
             return raw
 
-        if self._allow_next_jump:
-            self._set_state(raw.x, raw.y, now)
-            return CoordReading(x=raw.x, y=raw.y, confidence=raw.confidence, is_predicted=False)
-
         dt = max(0.02, min(2.0, now - self.last_ts))
         dist = ((raw.x - self.x) ** 2 + (raw.y - self.y) ** 2) ** 0.5
 
         if dist > self.max_jump_units:
+            if time.monotonic() <= self._allow_jump_until_wall:
+                self._set_state(raw.x, raw.y, now)
+                return CoordReading(x=raw.x, y=raw.y, confidence=raw.confidence, is_predicted=False)
             # 2-frame consensus required for unexpected large jumps (e.g. unnoticed respawn/teleport)
             if self._pending_jump is not None:
                 p_dist = ((raw.x - self._pending_jump.x) ** 2 + (raw.y - self._pending_jump.y) ** 2) ** 0.5
@@ -112,7 +115,8 @@ class CoordKalman2D:
         self.vx = 0.0
         self.vy = 0.0
         self.last_ts = now
-        self._allow_next_jump = False
+        self._pending_jump = None
+        self._allow_jump_until_wall = 0.0
 
     def _predict_only(self, now: float) -> CoordReading | None:
         if self.x is None or self.y is None or self.last_ts is None:

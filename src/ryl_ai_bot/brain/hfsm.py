@@ -91,6 +91,7 @@ class BotHFSM:
                     MmbYawIntent(dx=175, sx=400, sy=220, steps=6, reason="anti_loop_yaw_escape"),
                     ClickIntent(x=540, y=225, button="left", hold_ms=75, reason="anti_loop_step_escape"),
                 ]
+            self.nav._holding_w = True
             return [UnstickStrafeJumpIntent(strafe_key="d", hold_ms=520, reason="anti_loop_strafe_escape")]
 
         if self._loop_recovery_stage >= 1 and elapsed >= recall_extra_s:
@@ -126,21 +127,38 @@ class BotHFSM:
         self.auto_loot_e_active = False
         return [AutoLootEIntent(enabled=False, reason=reason)]
 
-    def _has_centered_self_corpse(self, frame: PerceptionFrame) -> bool:
-        """Require centered PLAYER_CORPSE (conf >= 0.62) without a standing PLAYER on top of self."""
+    def _has_any_corpse_near_center(self, frame: PerceptionFrame) -> bool:
+        """True if PLAYER_CORPSE is centered even if a PKer/other player is standing over the corpse."""
         px, py = self.cfg.farming.get("player_center", [400, 312])
         min_conf = float(self.cfg.pk_guard.get("corpse_conf_threshold", 0.62))
-        corpse_near_self = any(
+        return any(
             d.confidence >= min_conf and Point2D(d.bbox.cx, d.bbox.cy).distance_to(Point2D(float(px), float(py))) <= 95.0
             for d in frame.find_world(WorldClass.PLAYER_CORPSE)
         )
-        if not corpse_near_self:
+
+    def _has_centered_self_corpse(self, frame: PerceptionFrame) -> bool:
+        """Require centered PLAYER_CORPSE (conf >= 0.62) without a standing PLAYER on top of self."""
+        if not self._has_any_corpse_near_center(frame):
             return False
+        px, py = self.cfg.farming.get("player_center", [400, 312])
         standing_self = any(
             d.confidence >= 0.65 and Point2D(d.bbox.cx, d.bbox.cy).distance_to(Point2D(float(px), float(py))) <= 65.0
             for d in frame.find_world(WorldClass.PLAYER)
         )
         return not standing_self
+
+    def _route_outside_city_after_calib_or_recover(self, coords: Point2D, now: float, reason_prefix: str) -> None:
+        hard_leash_r = float(self.cfg.navigation.get("hard_leash_radius", 145.0))
+        if self.nav.is_in_city(coords):
+            self.transition(BotState.TOWN_DECIDER, now, f"{reason_prefix}_in_city")
+        elif self.nav.is_near_addon_keep(coords):
+            self.transition(BotState.TRAVEL_WASD_TO_SPOT, now, f"{reason_prefix}_addon_keep")
+        elif coords.distance_to(self._spot_center()) > hard_leash_r:
+            # Mid-route (e.g. river bridge): continue forward via travel_waypoints instead of shortcutting straight across river!
+            self.transition(BotState.TRAVEL_WASD_TO_SPOT, now, f"{reason_prefix}_mid_route")
+            self.nav.travel_wp_index = self.nav.select_forward_travel_wp_index(coords, self.cfg.travel_waypoints)
+        else:
+            self.transition(BotState.FARM_MOUSE, now, f"{reason_prefix}_in_spot")
 
     def transition(self, new_state: BotState, now: float, reason: str = "") -> None:
         if new_state == self.state:
@@ -219,12 +237,7 @@ class BotHFSM:
         if self.state == BotState.BOOT_CALIBRATE:
             if coords is None:
                 return []
-            if self.nav.is_in_city(coords):
-                self.transition(BotState.TOWN_DECIDER, now, "boot_in_city")
-            elif self.nav.is_near_addon_keep(coords):
-                self.transition(BotState.TRAVEL_WASD_TO_SPOT, now, "boot_addon_keep")
-            else:
-                self.transition(BotState.FARM_MOUSE, now, "boot_in_spot")
+            self._route_outside_city_after_calib_or_recover(coords, now, "boot")
             return []
 
         # Global F7 "Recall + Repair & Buy Gold Now" Interrupt from ANY active state
@@ -311,18 +324,25 @@ class BotHFSM:
                     self.transition(BotState.TOWN_DECIDER, now, "respawned_in_city")
                 return self._set_auto_loot_e(False, "respawn_stop_e")
 
-            # Recovery guard: a real dead corpse cannot walk — if coordinates move >= 2 units or corpse vanishes after 3 tries, abort!
-            if coords is not None and not (frame.coords and frame.coords.is_predicted):
+            # Recovery guard: a real dead corpse cannot walk — if coordinates move >= 2 units or corpse is genuinely gone
+            # on a readable non-city frame after >=4 respawn clicks, recover safely via travel_waypoints / FARM_MOUSE!
+            is_real_coord = coords is not None and not (frame.coords and frame.coords.is_predicted)
+            if is_real_coord and coords is not None:
                 if self._dead_enter_coords is None:
                     self._dead_enter_coords = coords
                 elif self._dead_enter_coords.distance_to(coords) >= 2.0:
-                    self.transition(BotState.FARM_MOUSE, now, "false_dead_coords_moved")
+                    self._route_outside_city_after_calib_or_recover(coords, now, "false_dead_moved")
                     return self._set_auto_loot_e(False, "recover_from_false_dead")
 
-            if self._has_centered_self_corpse(frame):
+            if self._has_any_corpse_near_center(frame):
                 self._dead_last_corpse_ts = now
-            elif self._dead_clicks_sent >= 3 and (now - self._dead_last_corpse_ts) >= 2.0:
-                self.transition(BotState.FARM_MOUSE, now, "false_dead_corpse_gone")
+            elif (
+                is_real_coord
+                and coords is not None
+                and self._dead_clicks_sent >= 4
+                and (now - self._dead_last_corpse_ts) >= 3.0
+            ):
+                self._route_outside_city_after_calib_or_recover(coords, now, "false_dead_gone")
                 return []
 
             if (now - self.last_respawn_click_ts) >= 2.0:
@@ -348,6 +368,10 @@ class BotHFSM:
             return []
 
         if self.state == BotState.MAINTENANCE_WALK_MERCHANT:
+            if (now - self.state_entered_ts) >= 75.0:
+                stop = self.nav.release_walk("merchant_walk_timeout_abort")
+                self.transition(BotState.TELEPORT_ADDON_KEEP, now, "merchant_walk_timeout_to_teleporter")
+                return stop
             mode_intents = self.nav.ensure_mode("keyboard", now, frame)
             if mode_intents or not self.nav.is_mode_ready("keyboard", now, frame):
                 return mode_intents
@@ -537,7 +561,7 @@ class BotHFSM:
                 refresh_ts = now if self.farm.phase != FarmPhase.LOCKED_ATTACK else None
                 e_prefix = self._set_auto_loot_e(True, "continuous_farm_e_on", now=refresh_ts)
 
-            return e_prefix + self.farm.step(frame)
+            return e_prefix + self.farm.step(frame, auto_e_active=self.auto_loot_e_active)
 
         if self.state == BotState.RECALL_SUICIDE_KILL:
             if self.nav.is_in_city(coords):
