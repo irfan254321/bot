@@ -60,6 +60,7 @@ database:
 
 maintenance:
   interval_hours: 3.0
+  retry_backoff_minutes: 20.0     # Backoff after failed repair so bot farms 20m instead of /kill looping at 0m
   enable_buy_gold_1b: false       # Set true only if auto-buying Gold Coin 1B; false = repair-only (manual Vault)
   gold_coin_price: 1100000000
   gold_reserve_buffer: 50000000
@@ -82,8 +83,8 @@ pk_guard:
 navigation:
   city_spawn: [1077.0, 2630.0]
   city_radius: 175.0
-  general_merchant: [991.0, 2669.0]
-  merchant_arrival_radius: 4.5
+  general_merchant: [990.0, 2671.0]
+  merchant_arrival_radius: 2.8
   town_waypoint_radius: 4.8
   merchant_waypoints:
     - name: fence_gap_east
@@ -95,9 +96,12 @@ navigation:
     - name: west_meadow_merchant
       x: 1018.0
       y: 2653.0
+    - name: merchant_south_lawn
+      x: 996.0
+      y: 2656.0
     - name: general_merchant
-      x: 991.0
-      y: 2669.0
+      x: 990.0
+      y: 2671.0
   addon_keep_teleporter: [1058.0, 2624.0]
   addon_keep_teleporter_grass: [1055.0, 2630.0]
   teleporter_arrival_radius: 5.0

@@ -42,10 +42,41 @@ class FrameCapture:
 
     def grab_region(self, left: int = 0, top: int = 0) -> CapturedImage:
         sct = self._ensure_sct()
-        monitor = {"left": int(left), "top": int(top), "width": self.width, "height": self.height}
-        raw = sct.grab(monitor)
-        bgra = np.asarray(raw, dtype=np.uint8)
-        bgr = np.ascontiguousarray(bgra[:, :, :3])
+        req_l = int(left)
+        req_t = int(top)
+        req_r = req_l + self.width
+        req_b = req_t + self.height
+
+        monitors = getattr(sct, "monitors", None)
+        if monitors:
+            desktop = monitors[0]
+            v_l = int(desktop.get("left", 0))
+            v_t = int(desktop.get("top", 0))
+            v_r = v_l + int(desktop.get("width", self.width))
+            v_b = v_t + int(desktop.get("height", self.height))
+            cl_l = max(v_l, min(v_r, req_l))
+            cl_t = max(v_t, min(v_b, req_t))
+            cl_r = max(cl_l, min(v_r, req_r))
+            cl_b = max(cl_t, min(v_b, req_b))
+        else:
+            cl_l, cl_t, cl_r, cl_b = req_l, req_t, req_r, req_b
+
+        grab_w = cl_r - cl_l
+        grab_h = cl_b - cl_t
+        if grab_w <= 0 or grab_h <= 0:
+            bgr = np.zeros((self.height, self.width, 3), dtype=np.uint8)
+        elif grab_w == self.width and grab_h == self.height:
+            raw = sct.grab({"left": cl_l, "top": cl_t, "width": grab_w, "height": grab_h})
+            bgra = np.asarray(raw, dtype=np.uint8)
+            bgr = np.ascontiguousarray(bgra[:, :, :3])
+        else:
+            raw = sct.grab({"left": cl_l, "top": cl_t, "width": grab_w, "height": grab_h})
+            bgra = np.asarray(raw, dtype=np.uint8)
+            bgr = np.zeros((self.height, self.width, 3), dtype=np.uint8)
+            dst_x = cl_l - req_l
+            dst_y = cl_t - req_t
+            bgr[dst_y : dst_y + grab_h, dst_x : dst_x + grab_w] = bgra[:grab_h, :grab_w, :3]
+
         return CapturedImage(
             bgr=bgr,
             width=self.width,

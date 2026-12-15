@@ -189,16 +189,15 @@ class NavigationController:
             return []
 
         if frame is not None and frame.has_open_ui_window():
-            if target_mode == "keyboard":
-                if (now - self._last_mode_toggle_ts) >= 0.65:
-                    self._last_mode_toggle_ts = now
-                    self.ui_close_grace_until = now + 0.50
-                    return self.release_walk("release_before_close_ui") + [
-                        TapKeyIntent(key="esc", hold_ms=55, reason="close_open_ui_before_keyboard_mode")
-                    ]
+            if target_mode == "mouse" and self.known_interface_mode is None:
                 return []
-            if self.known_interface_mode is None:
-                return []
+            if (now - self._last_mode_toggle_ts) >= 0.65:
+                self._last_mode_toggle_ts = now
+                self.ui_close_grace_until = now + 0.50
+                return self.release_walk("release_before_close_ui") + [
+                    TapKeyIntent(key="esc", hold_ms=55, reason=f"close_open_ui_before_{target_mode}_mode")
+                ]
+            return []
 
         if now < self.awaiting_mode_banner_until:
             return []
@@ -235,10 +234,10 @@ class NavigationController:
             return False
         if self.known_interface_mode == target_mode:
             return True
-        if target_mode == "keyboard" and frame is not None and frame.has_open_ui_window():
+        if frame is not None and frame.has_open_ui_window():
+            if target_mode == "mouse" and self.known_interface_mode is None:
+                return True
             return False
-        if target_mode == "mouse" and frame is not None and frame.has_open_ui_window() and self.known_interface_mode is None:
-            return True
         return False
 
     def release_walk(self, reason: str = "stop_walk") -> list[ActionIntent]:
@@ -403,7 +402,8 @@ class NavigationController:
         yaw_px_per_deg = float(self.cfg.navigation.get("yaw_px_per_deg", 2.2))
         max_turn = int(self.cfg.navigation.get("max_turn_px", 120))
 
-        if abs(err) > 8.0 and (now - self._last_yaw_ts) >= 0.16:
+        can_send_yaw = not (self._holding_w and self._unverified_yaw_steps >= 2)
+        if can_send_yaw and abs(err) > 8.0 and (now - self._last_yaw_ts) >= 0.16:
             raw_dx = int(round(err * yaw_px_per_deg * 0.72))
             dx = max(-max_turn, min(max_turn, raw_dx))
             if abs(dx) >= 4:

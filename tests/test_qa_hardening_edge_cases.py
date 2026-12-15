@@ -321,3 +321,156 @@ def test_round2_kalman_jump_survives_15s_kill_midroute_boot_and_hard_negative_fi
         assert not (tmp_path / "hn_r2").exists()
     finally:
         db.close()
+
+
+def test_round3_merchant_step_closer_20m_backoff_and_qa_hardening(tmp_path: Path):
+    from ryl_ai_bot.input.intents import MouseLookIntent
+    from ryl_ai_bot.models import POVClass
+    from ryl_ai_bot.perception.capture import FrameCapture
+
+    cfg = load_config("config/bot_800x600.yaml")
+    db = BotDatabase(tmp_path / "r3_qa.sqlite3")
+    try:
+        t0 = 300_000.0
+        db.update_maintenance_checkpoint(now=t0 - 4.0 * 3600.0, gold_balance=0)
+        hfsm = BotHFSM(cfg, db)
+        hfsm.nav.known_interface_mode = "keyboard"
+        hfsm.nav.heading_deg = 310.0
+
+        # 1. Old short-stop point (995.0, 2666.7) (~8.4u from NPC) does NOT count as arrived anymore;
+        #    character keeps walking straight to (990.0, 2671.0) (radius 2.8)!
+        hfsm.transition(BotState.MAINTENANCE_WALK_MERCHANT, t0)
+        hfsm.step(PerceptionFrame(timestamp=t0 + 1.0, coords=CoordReading(995.0, 2666.7, 0.99)))
+        assert hfsm.state == BotState.MAINTENANCE_WALK_MERCHANT
+        hfsm.step(PerceptionFrame(timestamp=t0 + 2.0, coords=CoordReading(990.5, 2670.8, 0.99)))
+        assert hfsm.state == BotState.MAINTENANCE_OPEN_MERCHANT
+
+        # 2. Closed-loop Aim + W step-closer on retry #3 when NPC is visible on screen (cx=490 -> aims right + taps W 420ms)
+        far_npc = Detection(WorldClass.NPC_MERCHANT.value, 0.91, BBox(470, 220, 510, 310))
+        hfsm.step(PerceptionFrame(timestamp=t0 + 3.0, coords=CoordReading(991, 2670, 0.99), world_detections=[far_npc]))
+        hfsm.step(PerceptionFrame(timestamp=t0 + 4.0, coords=CoordReading(991, 2670, 0.99), world_detections=[far_npc]))
+        acts_r3 = hfsm.step(
+            PerceptionFrame(timestamp=t0 + 5.0, coords=CoordReading(991, 2670, 0.99), world_detections=[far_npc])
+        )
+        assert any(isinstance(a, MmbYawIntent) and a.dx > 0 and "aim_merchant_center#3" in a.reason for a in acts_r3)
+        assert any(isinstance(a, TapKeyIntent) and a.key == "w" and a.hold_ms == 420 for a in acts_r3)
+
+        # 3. Attempt #1 open failure with real town coords hides Tab cursor & retries local town walk 1x;
+        #    Attempt #2 failure arms 20-minute backoff (maint_in=20m) so FARM_MOUSE NEVER enters a 0m /kill loop!
+        hfsm.maint.npc_retries = 14
+        hfsm.maint.merchant_tab_sent = True
+        acts_rewalk = hfsm.step(PerceptionFrame(timestamp=t0 + 6.0, coords=CoordReading(994, 2667, 0.99)))
+        assert hfsm.state == BotState.MAINTENANCE_WALK_MERCHANT
+        assert hfsm.maint.rewalk_attempt_used is True
+        assert any(isinstance(a, TapKeyIntent) and a.key == "tab" for a in acts_rewalk)
+
+        hfsm.transition(BotState.MAINTENANCE_OPEN_MERCHANT, t0 + 8.0)
+        hfsm.maint.npc_retries = 14
+        hfsm.maint.merchant_tab_sent = True
+        acts_abort = hfsm.step(PerceptionFrame(timestamp=t0 + 9.0, coords=CoordReading(991, 2670, 0.99)))
+        assert hfsm.state == BotState.TELEPORT_ADDON_KEEP
+        assert any(isinstance(a, TapKeyIntent) and a.key == "tab" for a in acts_abort)
+        assert 19.8 <= hfsm.maintenance_remaining_minutes(t0 + 9.0) <= 20.1
+
+        # Arriving at farming spot (596, 1845) during 20m backoff farms peacefully instead of firing /kill!
+        hfsm.transition(BotState.FARM_MOUSE, t0 + 40.0)
+        hfsm.nav.known_interface_mode = "mouse"
+        hfsm.last_weather_cmd_ts = t0 + 40.0
+        hfsm.step(PerceptionFrame(timestamp=t0 + 41.0, coords=CoordReading(596, 1845, 0.99), mean_luma=30.0))
+        assert hfsm.state == BotState.FARM_MOUSE
+
+        # After 20 minutes elapse (+1210s), automatic 3h repair retries cleanly; and manual F7 overrides backoff anytime!
+        hfsm.step(PerceptionFrame(timestamp=t0 + 1220.0, coords=CoordReading(596, 1845, 0.99), mean_luma=30.0))
+        assert hfsm.state == BotState.RECALL_SUICIDE_KILL
+
+        hfsm.arm_maintenance_backoff(t0 + 1300.0)
+        hfsm.transition(BotState.FARM_MOUSE, t0 + 1301.0)
+        hfsm.force_maintenance_requested = True
+        hfsm.step(PerceptionFrame(timestamp=t0 + 1302.0, coords=CoordReading(596, 1845, 0.99), mean_luma=30.0))
+        assert hfsm.state == BotState.RECALL_SUICIDE_KILL
+        assert hfsm.maintenance_backoff_until == 0.0
+        hfsm.step(PerceptionFrame(timestamp=t0 + 1318.0, coords=CoordReading(1077, 2630, 0.99), mean_luma=30.0))
+        assert hfsm.state == BotState.TOWN_DECIDER
+        hfsm.step(PerceptionFrame(timestamp=t0 + 1318.2, coords=CoordReading(1077, 2630, 0.99), mean_luma=30.0))
+        assert hfsm.state == BotState.MAINTENANCE_WALK_MERCHANT
+        assert hfsm.force_maintenance_requested is False
+
+        # 4. R3 #1 & #2: Other players' /kill corpses in town NEVER trigger false PK death;
+        #    and MAINTENANCE_WALK_MERCHANT outside city (1408, 1778) immediately recalls via Town Guard!
+        hfsm.transition(BotState.TELEPORT_ADDON_KEEP, t0 + 1400.0)
+        hfsm.nav.known_interface_mode = "keyboard"
+        town_corpse = Detection(WorldClass.PLAYER_CORPSE.value, 0.90, BBox(382, 294, 418, 330))
+        for k in range(4):
+            hfsm.step(
+                PerceptionFrame(
+                    timestamp=t0 + 1401.0 + k * 0.3,
+                    coords=CoordReading(1055, 2630, 0.99),
+                    world_detections=[town_corpse],
+                )
+            )
+        assert hfsm.state == BotState.TELEPORT_ADDON_KEEP
+        assert hfsm._corpse_confirm_streak == 0
+
+        hfsm.transition(BotState.MAINTENANCE_WALK_MERCHANT, t0 + 1410.0)
+        hfsm.nav._holding_w = True
+        hfsm.step(PerceptionFrame(timestamp=t0 + 1410.5, coords=CoordReading(1408, 1778, 0.99)))
+        assert hfsm.state == BotState.RECALL_SUICIDE_KILL
+        assert hfsm.nav._holding_w is False
+
+        # 5. R3 #3, #4, #5, #6: Anti-wall-spin MouseLook cap, uniform open-UI close before mouse mode,
+        #    8-miss step-back unocclusion, and HUD-masked gold_bag rejection
+        hfsm.nav.reset_motion(t0 + 1500.0)
+        hfsm.nav.known_interface_mode = "keyboard"
+        hfsm.nav.heading_deg = 0.0
+        hfsm.nav._holding_w = True
+        a_y1, _ = hfsm.nav.steer_toward(Point2D(1050, 2635), Point2D(1020, 2635), "wp", t0 + 1500.2, 4.0)
+        a_y2, _ = hfsm.nav.steer_toward(Point2D(1050, 2635), Point2D(1020, 2635), "wp", t0 + 1500.5, 4.0)
+        a_y3, _ = hfsm.nav.steer_toward(Point2D(1050, 2635), Point2D(1020, 2635), "wp", t0 + 1500.8, 4.0)
+        assert any(isinstance(a, MouseLookIntent) for a in a_y1)
+        assert any(isinstance(a, MouseLookIntent) for a in a_y2)
+        assert not any(isinstance(a, MouseLookIntent) for a in a_y3)
+
+        inv_open = PerceptionFrame(
+            timestamp=t0 + 1510.0,
+            ui_detections=[Detection(UIClass.BOX_GOLD_AMOUNT.value, 0.92, BBox(500, 578, 650, 598))],
+        )
+        close_acts = hfsm.nav.ensure_mode("mouse", t0 + 1510.0, inv_open)
+        assert any(isinstance(a, TapKeyIntent) and a.reason == "close_open_ui_before_mouse_mode" for a in close_acts)
+        assert hfsm.nav._pending_mode_after_esc is None
+
+        hfsm.transition(BotState.MAINTENANCE_OPEN_MERCHANT, t0 + 1520.0)
+        hfsm.nav.ui_close_grace_until = 0.0
+        acts_m8 = []
+        for m in range(8):
+            acts_m8 = hfsm.step(PerceptionFrame(timestamp=t0 + 1521.0 + m * 0.9, coords=CoordReading(990, 2671, 0.99)))
+        assert any(isinstance(a, TapKeyIntent) and a.key == "s" and "unocclude_merchant_step_back#8" in a.reason for a in acts_m8)
+
+        chat_bag = Detection(WorldClass.GOLD_BAG.value, 0.80, BBox(515, 515, 528, 528))
+        assert hfsm.farm._candidate_gold_bags(PerceptionFrame(timestamp=t0 + 1540.0, world_detections=[chat_bag])) == []
+
+        # 6. R3 #7 & #8: Atomic F9 pause callback + FrameCapture edge clamping + reset_pov_cache
+        engine = BotRuntimeEngine(cfg=cfg, db=db, live=False)
+        assert engine.hfsm.paused is False
+        engine._on_hotkey_async("pause")
+        assert engine.hfsm.paused is True
+        engine.perception._cached_pov = (POVClass.SKY_TOO_LOW, 0.95)
+        engine.perception.reset_pov_cache()
+        assert engine.perception._cached_pov[0] == POVClass.UNKNOWN
+
+        cap = FrameCapture(width=800, height=600)
+
+        class _FakeSct:
+            monitors = [{"left": 0, "top": 0, "width": 800, "height": 600}]
+
+            def grab(self, mon: dict) -> np.ndarray:
+                assert mon["top"] + mon["height"] <= 600
+                assert mon["left"] + mon["width"] <= 800
+                return np.full((mon["height"], mon["width"], 4), 64, dtype=np.uint8)
+
+        cap._sct = _FakeSct()
+        grabbed = cap.grab_region(left=0, top=26)
+        assert grabbed.bgr.shape == (600, 800, 3)
+        assert int(grabbed.bgr[0, 0, 0]) == 64
+        assert int(grabbed.bgr[590, 0, 0]) == 0
+    finally:
+        db.close()

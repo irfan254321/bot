@@ -33,6 +33,7 @@ class BotHFSM:
         self.farm = MouseFarmController(cfg)
         self.maint = TownMaintenanceController(cfg, db, self.nav)
         self.force_maintenance_requested: bool = False
+        self.maintenance_backoff_until: float = 0.0
         self.pk_cooldown_until: float = 0.0
         self.last_respawn_click_ts: float = -999.0
         self.last_kill_cmd_ts: float = -999.0
@@ -174,9 +175,14 @@ class BotHFSM:
             self.farm.reset()
             self._reset_loop_watchdog(None, now)
         elif new_state == BotState.MAINTENANCE_WALK_MERCHANT:
+            if reason == "manual_f7":
+                self.maintenance_backoff_until = 0.0
             self.force_maintenance_requested = False
             self.nav.reset_motion(now)
-            self.maint.reset_maintenance(reason or "timer_3h")
+            self.maint.reset_maintenance(
+                reason or "timer_3h",
+                keep_rewalk_flag=(reason == "retry_walk_closer_to_merchant"),
+            )
         elif new_state == BotState.TELEPORT_ADDON_KEEP:
             self.nav.reset_motion(now)
             self.maint.reset_teleport()
@@ -194,16 +200,25 @@ class BotHFSM:
         sc = self.cfg.navigation["spot_center"]
         return Point2D(float(sc[0]), float(sc[1]))
 
+    def arm_maintenance_backoff(self, now: float) -> None:
+        """Suppress automatic 3h /kill retries for retry_backoff_minutes (20m) after an aborted town repair."""
+        backoff_sec = float(self.cfg.maintenance.get("retry_backoff_minutes", 20.0)) * 60.0
+        if backoff_sec > 0.0:
+            self.maintenance_backoff_until = max(self.maintenance_backoff_until, now + backoff_sec)
+
     def maintenance_remaining_minutes(self, now: float) -> float:
         interval_sec = float(self.cfg.maintenance.get("interval_hours", 3.0)) * 3600.0
-        return self.db.maintenance_remaining_sec(now, interval_sec) / 60.0
+        db_rem = self.db.maintenance_remaining_sec(now, interval_sec)
+        backoff_rem = max(0.0, self.maintenance_backoff_until - now)
+        return max(db_rem, backoff_rem) / 60.0
 
     def _maintenance_due(self, frame: PerceptionFrame) -> tuple[bool, str]:
         if self.force_maintenance_requested:
             return (True, "manual_f7")
-        if frame.best_ui(UIClass.TOOLTIP_DURABILITY_RED) is not None:
+        in_backoff = frame.timestamp < self.maintenance_backoff_until
+        if not in_backoff and frame.best_ui(UIClass.TOOLTIP_DURABILITY_RED) is not None:
             return (True, "durability_red")
-        if self.cfg.buy_gold_enabled:
+        if self.cfg.buy_gold_enabled and not in_backoff:
             if frame.best_ui(UIClass.NOTICE_GOLD_OVERFLOW) is not None:
                 return (True, "gold_overflow_4b")
             if frame.gold is not None and frame.gold.amount >= int(
@@ -211,7 +226,7 @@ class BotHFSM:
             ):
                 return (True, "gold_near_4b_cap")
         interval_sec = float(self.cfg.maintenance.get("interval_hours", 3.0)) * 3600.0
-        if self.db.is_maintenance_due(frame.timestamp, interval_sec):
+        if not in_backoff and self.db.is_maintenance_due(frame.timestamp, interval_sec):
             return (True, "timer_3h")
         return (False, "")
 
@@ -223,8 +238,19 @@ class BotHFSM:
         self.nav.observe_frame(frame)
         coords = Point2D(frame.coords.x, frame.coords.y) if frame.coords else None
 
-        # Global PK / Death Interrupt (must be centered corpse for >= 3 consecutive frames without standing self)
-        if self.state not in (BotState.DEAD_RESPAWN, BotState.RECALL_SUICIDE_KILL, BotState.PK_COOLDOWN_10M):
+        # Global PK / Death Interrupt (outdoor only: never trigger on other players' /kill corpses inside town!)
+        town_safe_states = (
+            BotState.DEAD_RESPAWN,
+            BotState.RECALL_SUICIDE_KILL,
+            BotState.PK_COOLDOWN_10M,
+            BotState.TOWN_DECIDER,
+            BotState.MAINTENANCE_WALK_MERCHANT,
+            BotState.MAINTENANCE_OPEN_MERCHANT,
+            BotState.MAINTENANCE_REPAIR_ALL,
+            BotState.MAINTENANCE_BUY_GOLD_1B,
+            BotState.TELEPORT_ADDON_KEEP,
+        )
+        if self.state not in town_safe_states and not self.nav.is_in_city(coords):
             if self._has_centered_self_corpse(frame):
                 self._corpse_confirm_streak += 1
                 need_frames = int(self.cfg.pk_guard.get("corpse_confirm_frames", 3))
@@ -233,6 +259,8 @@ class BotHFSM:
                     return self._set_auto_loot_e(False, "dead_stop_e") + self.nav.release_walk("dead_stop")
             else:
                 self._corpse_confirm_streak = 0
+        else:
+            self._corpse_confirm_streak = 0
 
         if self.state == BotState.BOOT_CALIBRATE:
             if coords is None:
@@ -245,6 +273,7 @@ class BotHFSM:
             BotState.RECALL_SUICIDE_KILL,
             BotState.DEAD_RESPAWN,
         ):
+            self.maintenance_backoff_until = 0.0
             if self.state in (
                 BotState.MAINTENANCE_WALK_MERCHANT,
                 BotState.MAINTENANCE_OPEN_MERCHANT,
@@ -296,6 +325,25 @@ class BotHFSM:
                 "city_guard_stop_walk"
             )
             self.transition(BotState.TOWN_DECIDER, now, "city_guard_must_teleport_first")
+            return stop
+
+        # Symmetric Town Guard: NEVER walk toward General Merchant from outside city (e.g. F7 right as Teleport lands!)
+        if (
+            self.state
+            in (
+                BotState.MAINTENANCE_WALK_MERCHANT,
+                BotState.MAINTENANCE_OPEN_MERCHANT,
+                BotState.MAINTENANCE_REPAIR_ALL,
+                BotState.MAINTENANCE_BUY_GOLD_1B,
+            )
+            and coords is not None
+            and not (frame.coords and frame.coords.is_predicted)
+            and not self.nav.is_in_city(coords)
+        ):
+            stop = self._set_auto_loot_e(False, "town_guard_stop_e") + self.nav.release_walk(
+                "town_guard_stop_walk"
+            )
+            self.transition(BotState.RECALL_SUICIDE_KILL, now, "town_guard_outside_city_recall")
             return stop
 
         if self.state == BotState.DEAD_RESPAWN:
@@ -369,6 +417,7 @@ class BotHFSM:
 
         if self.state == BotState.MAINTENANCE_WALK_MERCHANT:
             if (now - self.state_entered_ts) >= 75.0:
+                self.arm_maintenance_backoff(now)
                 stop = self.nav.release_walk("merchant_walk_timeout_abort")
                 self.transition(BotState.TELEPORT_ADDON_KEEP, now, "merchant_walk_timeout_to_teleporter")
                 return stop
@@ -385,8 +434,13 @@ class BotHFSM:
             if mode_intents or not self.nav.is_mode_ready("keyboard", now, frame):
                 return mode_intents
             intents, opened = self.maint.step_open_merchant(frame)
+            if self.maint.need_rewalk_merchant:
+                self.maint.need_rewalk_merchant = False
+                self.transition(BotState.MAINTENANCE_WALK_MERCHANT, now, "retry_walk_closer_to_merchant")
+                return intents
             if self.maint.need_abort_to_teleporter:
                 self.maint.need_abort_to_teleporter = False
+                self.arm_maintenance_backoff(now)
                 self.transition(BotState.TELEPORT_ADDON_KEEP, now, "abort_merchant_to_teleporter")
                 return intents
             if opened:
@@ -404,7 +458,12 @@ class BotHFSM:
                 self.transition(BotState.MAINTENANCE_OPEN_MERCHANT, now, "reopen_merchant_after_shop_closed")
                 return intents
             if done:
-                if self.cfg.buy_gold_enabled:
+                repair_ok = self.maint.repair_verified or self.maint.repair_clicked
+                if repair_ok:
+                    self.maintenance_backoff_until = 0.0
+                else:
+                    self.arm_maintenance_backoff(now)
+                if self.cfg.buy_gold_enabled and repair_ok:
                     self.transition(BotState.MAINTENANCE_BUY_GOLD_1B, now, "repair_done_check_gold")
                 else:
                     self.transition(BotState.TELEPORT_ADDON_KEEP, now, "repair_done_go_teleport")
@@ -421,6 +480,10 @@ class BotHFSM:
                 self.transition(BotState.MAINTENANCE_OPEN_MERCHANT, now, "reopen_merchant_after_shop_closed")
                 return intents
             if done:
+                if self.maint.repair_verified or self.maint.repair_clicked:
+                    self.maintenance_backoff_until = 0.0
+                else:
+                    self.arm_maintenance_backoff(now)
                 self.transition(BotState.TELEPORT_ADDON_KEEP, now, "maintenance_finished")
             return intents
 

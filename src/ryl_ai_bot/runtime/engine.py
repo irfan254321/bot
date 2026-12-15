@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+import threading
 import time
 
 import numpy as np
@@ -52,6 +53,8 @@ class BotRuntimeEngine:
         self._last_heartbeat_ts = -999.0
         self._last_focus_log_ts = -999.0
         self._had_focus = False
+        self._pause_lock = threading.Lock()
+        self._pause_toggled_by_callback = False
         self._clock_wall_base = time.time()
         self._clock_mono_base = time.monotonic()
         self.hotkeys = HotkeyPoller(
@@ -75,6 +78,9 @@ class BotRuntimeEngine:
             self._running = False
             self.driver.emergency_stop()
         elif action == "pause":
+            with self._pause_lock:
+                self.hfsm.paused = not self.hfsm.paused
+                self._pause_toggled_by_callback = True
             self.hfsm.notify_inputs_released(self._now())
             self.driver.release_all()
         elif action == "force_maint":
@@ -209,7 +215,7 @@ class BotRuntimeEngine:
         else:
             self._black_frames = 0
 
-        if self._is_killed():
+        if self._is_killed() or self.hfsm.paused:
             return []
         consume_fn = getattr(self.driver, "consume_restarted", None)
         if callable(consume_fn) and consume_fn():
@@ -227,11 +233,12 @@ class BotRuntimeEngine:
             ):
                 self.perception.hud_ocr.kalman.arm_teleport_jump()
                 self.perception.tracker.reset()
+                self.perception.reset_pov_cache()
         for intent in intents:
-            if self._is_killed():
+            if self._is_killed() or self.hfsm.paused:
                 return []
             executed = self.driver.execute(intent)
-            if self._is_killed():
+            if self._is_killed() or self.hfsm.paused:
                 return []
             logger.info("Intent (%s): %s [%s]", "OK" if executed else "BLOCKED", type(intent).__name__, intent.reason)
             if executed and intent.reason in (
@@ -249,10 +256,10 @@ class BotRuntimeEngine:
             ):
                 # Capture high-speed UI-only burst so the ~1.5s INTERFACE TYPE banner is never missed by 2s full-tick latency
                 for _ in range(6):
-                    if self._is_killed():
+                    if self._is_killed() or self.hfsm.paused:
                         return []
                     time.sleep(0.13)
-                    if self._is_killed():
+                    if self._is_killed() or self.hfsm.paused:
                         return []
                     burst_img = self.capture.grab_region(client_origin[0], client_origin[1])
                     ui_dets = self.perception.detect_ui_verified(burst_img.bgr)
@@ -303,9 +310,14 @@ class BotRuntimeEngine:
                     beep_cue(440, 180)
                     break
                 if "pause" in triggers:
-                    self.hfsm.paused = not self.hfsm.paused
-                    self.hfsm.notify_inputs_released(now)
-                    self.driver.release_all()
+                    with self._pause_lock:
+                        already_toggled = self._pause_toggled_by_callback
+                        self._pause_toggled_by_callback = False
+                        if not already_toggled:
+                            self.hfsm.paused = not self.hfsm.paused
+                    if not already_toggled:
+                        self.hfsm.notify_inputs_released(now)
+                        self.driver.release_all()
                     beep_cue(660 if self.hfsm.paused else 990, 90)
                     logger.info("Bot paused=%s", self.hfsm.paused)
                 if "force_maint" in triggers:

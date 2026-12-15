@@ -419,10 +419,15 @@ def test_town_meadow_waypoints_bypass_wooden_fence_and_dragon_vault_house():
         assert hfsm.maint.merchant_wp_idx == 1
         assert any("south_of_vault_house" in a.reason for a in acts_wall)
 
-        # 2. Merchant (991, 2669) -> Teleporter routes via exit_merchant_plaza (1018, 2653) -> clear_vault_house_south (1048, 2635) -> grass teleporter
+        # 2. Merchant (990, 2671) -> Teleporter routes via exit_merchant_plaza (1018, 2653) -> clear_vault_house_south (1048, 2635) -> grass teleporter
         hfsm.transition(BotState.TELEPORT_ADDON_KEEP, 10.0)
-        acts_from_m = hfsm.step(PerceptionFrame(timestamp=10.5, coords=CoordReading(991, 2669, 0.99)))
+        acts_from_m = hfsm.step(PerceptionFrame(timestamp=10.5, coords=CoordReading(990, 2671, 0.99)))
         assert hfsm.maint.teleport_route_mode == "from_merchant"
         assert any("exit_merchant_plaza" in a.reason for a in acts_from_m)
+
+        # 3. Approaching from west_meadow_merchant (1015, 2654) routes around Medal Shop tower via merchant_south_lawn (996, 2656)
+        hfsm.transition(BotState.MAINTENANCE_WALK_MERCHANT, 12.0)
+        acts_tower = hfsm.step(PerceptionFrame(timestamp=12.5, coords=CoordReading(1015, 2654, 0.99)))
+        assert any("merchant_south_lawn" in a.reason for a in acts_tower)
     finally:
         db.close()

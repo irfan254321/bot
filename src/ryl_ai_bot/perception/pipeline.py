@@ -160,6 +160,14 @@ class PerceptionPipeline:
         self._raw_pov_streak_cnt: int = 0
         self._stable_pov: tuple[POVClass, float] = (POVClass.UNKNOWN, 0.0)
 
+    def reset_pov_cache(self) -> None:
+        """Clear cached POV classification across teleport / respawn transitions."""
+        self._last_pov_check_ts = -999.0
+        self._cached_pov = (POVClass.UNKNOWN, 0.0)
+        self._raw_pov_streak_cls = POVClass.UNKNOWN
+        self._raw_pov_streak_cnt = 0
+        self._stable_pov = (POVClass.UNKNOWN, 0.0)
+
     def detect_ui_verified(self, bgr: np.ndarray) -> list[Detection]:
         """Run yolo_ui and deterministically reclassify Mouse vs Keyboard banners via Sobel glyph width."""
         raw_ui = self.yolo_ui.detect(bgr)

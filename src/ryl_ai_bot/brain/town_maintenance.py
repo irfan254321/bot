@@ -44,8 +44,12 @@ class TownMaintenanceController:
         self.state_watchdog_start_ts: float | None = None
         self.ui_menu_click_retries: int = 0
         self.need_abort_to_teleporter: bool = False
+        self.need_rewalk_merchant: bool = False
+        self.rewalk_attempt_used: bool = False
+        self.merchant_find_misses: int = 0
+        self.teleport_find_misses: int = 0
 
-    def reset_maintenance(self, trigger_reason: str = "timer_3h") -> None:
+    def reset_maintenance(self, trigger_reason: str = "timer_3h", keep_rewalk_flag: bool = False) -> None:
         self.last_action_ts = -999.0
         self.npc_retries = 0
         self.repair_clicked = False
@@ -65,7 +69,11 @@ class TownMaintenanceController:
         self.state_watchdog_start_ts = None
         self.ui_menu_click_retries = 0
         self.need_abort_to_teleporter = False
-        self.trigger_reason = trigger_reason
+        self.need_rewalk_merchant = False
+        self.merchant_find_misses = 0
+        if not keep_rewalk_flag:
+            self.rewalk_attempt_used = False
+            self.trigger_reason = trigger_reason
 
     def reset_teleport(self) -> None:
         self.last_action_ts = -999.0
@@ -76,6 +84,24 @@ class TownMaintenanceController:
         self.state_watchdog_start_ts = None
         self.ui_menu_click_retries = 0
         self.need_abort_to_teleporter = False
+        self.teleport_find_misses = 0
+
+    def _cleanup_cursor_or_ui(
+        self,
+        frame: PerceptionFrame,
+        tab_attr: str,
+        now: float,
+        esc_reason: str,
+        tab_reason: str,
+    ) -> list[ActionIntent]:
+        tab_was_on = bool(getattr(self, tab_attr, False))
+        setattr(self, tab_attr, False)
+        if frame.has_open_ui_window():
+            self.nav.notify_ui_closed_with_esc(now)
+            return [TapKeyIntent(key="esc", hold_ms=55, reason=esc_reason)]
+        if tab_was_on and self.nav.known_interface_mode == "keyboard":
+            return [TapKeyIntent(key="tab", hold_ms=55, reason=tab_reason)]
+        return []
 
     def _get_town_waypoints(self, key: str, fallback: Point2D, fallback_name: str) -> list[tuple[str, Point2D]]:
         raw = self.cfg.navigation.get(key) or []
@@ -93,7 +119,7 @@ class TownMaintenanceController:
         coords = Point2D(frame.coords.x, frame.coords.y) if frame.coords else None
         m_xy = self.cfg.navigation["general_merchant"]
         final_target = Point2D(float(m_xy[0]), float(m_xy[1]))
-        final_radius = float(self.cfg.navigation.get("merchant_arrival_radius", 4.5))
+        final_radius = float(self.cfg.navigation.get("merchant_arrival_radius", 2.8))
         if coords is not None and coords.distance_to(final_target) <= final_radius:
             return (self.nav.release_walk("arrived_general_merchant"), True)
 
@@ -109,6 +135,11 @@ class TownMaintenanceController:
                 # Only skip fence_gap_east if already on the North grass meadow (y >= 2632) and West of the gap!
                 if wp_name == "fence_gap_east":
                     if coords.x < 1062.0 and coords.y >= 2632.0:
+                        self.merchant_wp_idx += 1
+                        continue
+                elif wp_name == "merchant_south_lawn":
+                    # Already past the circular Medal Shop tower on the West plaza -> head straight to (990, 2671)!
+                    if coords.x <= 997.0 and coords.y >= 2661.0:
                         self.merchant_wp_idx += 1
                         continue
                 elif coords.x < (wp_pt.x - 3.0):
@@ -138,19 +169,31 @@ class TownMaintenanceController:
         if frame.best_ui(UIClass.BTN_REPAIR_ALL) is not None or frame.best_ui(UIClass.TAB_TUNIC) is not None:
             self.state_watchdog_start_ts = None
             self.ui_menu_click_retries = 0
+            self.merchant_find_misses = 0
             return ([], True)
 
         if self.npc_retries >= 14 or (now - self.state_watchdog_start_ts) >= 45.0:
+            cleanup = self._cleanup_cursor_or_ui(
+                frame,
+                "merchant_tab_sent",
+                now,
+                esc_reason="abort_merchant_close_ui",
+                tab_reason="hide_tab_cursor_after_merchant_abort",
+            )
+            if not self.rewalk_attempt_used and frame.coords is not None:
+                logger.warning(
+                    "Merchant open failed (retries=%d); hiding Tab cursor and retrying walk closer to (990, 2671) once.",
+                    self.npc_retries,
+                )
+                self.rewalk_attempt_used = True
+                self.need_rewalk_merchant = True
+                return (cleanup, False)
             logger.warning(
-                "Merchant open watchdog expired (retries=%d); aborting safely to Teleporter without resetting 3h timer.",
+                "Merchant open watchdog expired (retries=%d); aborting safely to Teleporter with backoff.",
                 self.npc_retries,
             )
             self.need_abort_to_teleporter = True
-            self.merchant_tab_sent = False
-            if frame.has_open_ui_window():
-                self.nav.notify_ui_closed_with_esc(now)
-                return ([TapKeyIntent(key="esc", hold_ms=55, reason="abort_merchant_close_ui")], False)
-            return ([], False)
+            return (cleanup, False)
 
         if (now - self.last_action_ts) < 0.75:
             return ([], False)
@@ -158,6 +201,7 @@ class TownMaintenanceController:
         # Accidental 'Talk' popup -> dismiss with OK (closing dialog hides cursor, so re-arm 1x Tab if needed)
         talk_ok = frame.best_ui(UIClass.DIALOG_OK_BTN)
         if talk_ok is not None:
+            self.merchant_find_misses = 0
             self.last_action_ts = now
             self.ui_menu_click_retries += 1
             tab_prefix: list[ActionIntent] = []
@@ -184,6 +228,7 @@ class TownMaintenanceController:
         # Trade/Store menu visible -> click it (re-arm Tab if cursor is missing after 3 failed menu clicks)
         trade_btn = frame.best_ui(UIClass.MENU_NPC_TRADE)
         if trade_btn is not None:
+            self.merchant_find_misses = 0
             self.last_action_ts = now
             self.ui_menu_click_retries += 1
             tab_prefix = []
@@ -212,11 +257,47 @@ class TownMaintenanceController:
         # Detect General Items Merchant 3D body directly via yolo_world: press Tab 1x ONCE, then click NPC!
         npc = frame.best_world(WorldClass.NPC_MERCHANT)
         if npc is not None:
+            self.merchant_find_misses = 0
             self.last_action_ts = now
             self.npc_retries += 1
-            if self.npc_retries > 0 and self.npc_retries % 4 == 0:
+            # Closed-loop step-closer: in Keyboard Mode clicking an out-of-range NPC will NOT auto-walk closer,
+            # so on retries #3/#6/#9 aim toward the NPC and step forward with W!
+            if self.npc_retries in (3, 6, 9):
+                step_acts: list[ActionIntent] = []
+                err_px = npc.bbox.cx - 400.0
+                if abs(err_px) > 48.0:
+                    yaw_dx = int(max(-85, min(85, round(err_px * 0.50))))
+                    if abs(yaw_dx) >= 6:
+                        if self.nav.known_interface_mode == "keyboard" and not self.merchant_tab_sent:
+                            step_acts.append(
+                                MouseLookIntent(
+                                    dx=yaw_dx,
+                                    dy=0,
+                                    steps=4,
+                                    reason=f"aim_merchant_center#{self.npc_retries}",
+                                )
+                            )
+                        else:
+                            step_acts.append(
+                                MmbYawIntent(
+                                    dx=yaw_dx,
+                                    sx=400,
+                                    sy=220,
+                                    steps=4,
+                                    reason=f"aim_merchant_center#{self.npc_retries}",
+                                )
+                            )
+                step_acts.append(
+                    TapKeyIntent(
+                        key="w",
+                        hold_ms=420,
+                        reason=f"step_closer_merchant#{self.npc_retries}",
+                    )
+                )
+                return (step_acts, False)
+            if self.npc_retries in (5, 11):
                 return (
-                    [MmbYawIntent(dx=70, sx=400, sy=220, steps=4, reason=f"rotate_clear_merchant_angle#{self.npc_retries}")],
+                    [MmbYawIntent(dx=65, sx=400, sy=220, steps=4, reason=f"rotate_clear_merchant_angle#{self.npc_retries}")],
                     False,
                 )
             spiral_offsets = [(0, 0), (0, -8), (8, 0), (-8, 0), (0, 8)]
@@ -258,8 +339,14 @@ class TownMaintenanceController:
                     return ([MouseLookIntent(dx=0, dy=pitch_step, steps=4, reason="town_merchant_pov_down")], False)
                 return ([MmbPitchIntent(dy=pitch_step, sx=400, sy=220, steps=5, reason="town_merchant_pov_down")], False)
 
-        # Rotate camera slightly if merchant is off-screen or blocked by players
+        # Rotate camera slightly if merchant is off-screen or blocked by players/tree trunk
         self.last_action_ts = now
+        self.merchant_find_misses += 1
+        if self.merchant_find_misses % 8 == 0:
+            return (
+                [TapKeyIntent(key="s", hold_ms=320, reason=f"unocclude_merchant_step_back#{self.merchant_find_misses}")],
+                False,
+            )
         if use_mouselook:
             return ([MouseLookIntent(dx=75, dy=0, steps=4, reason="find_merchant_mouselook")], False)
         return ([MmbYawIntent(dx=75, sx=400, sy=220, steps=4, reason="find_merchant_yaw")], False)
@@ -528,6 +615,7 @@ class TownMaintenanceController:
             return (stop_intents, False)
 
         if dest is not None:
+            self.teleport_find_misses = 0
             self.last_action_ts = now
             self.ui_menu_click_retries += 1
             tab_prefix: list[ActionIntent] = []
@@ -553,6 +641,7 @@ class TownMaintenanceController:
             )
 
         if talk_ok is not None:
+            self.teleport_find_misses = 0
             self.last_action_ts = now
             self.ui_menu_click_retries += 1
             tab_prefix = []
@@ -580,6 +669,7 @@ class TownMaintenanceController:
         self.ui_menu_click_retries = 0
         npc = frame.best_world(WorldClass.NPC_TELEPORTER)
         if npc is not None:
+            self.teleport_find_misses = 0
             self.last_action_ts = now
             self.teleport_npc_retries += 1
             if self.teleport_npc_retries > 0 and self.teleport_npc_retries % 12 == 0:
@@ -595,7 +685,40 @@ class TownMaintenanceController:
                     ],
                     False,
                 )
-            if self.teleport_npc_retries > 0 and self.teleport_npc_retries % 4 == 0:
+            if self.teleport_npc_retries in (3, 6) and npc.bbox.y2 < 360.0:
+                step_acts: list[ActionIntent] = list(stop_intents)
+                err_px = npc.bbox.cx - 400.0
+                if abs(err_px) > 48.0:
+                    yaw_dx = int(max(-85, min(85, round(err_px * 0.50))))
+                    if abs(yaw_dx) >= 6:
+                        if self.nav.known_interface_mode == "keyboard" and not self.teleporter_tab_sent:
+                            step_acts.append(
+                                MouseLookIntent(
+                                    dx=yaw_dx,
+                                    dy=0,
+                                    steps=4,
+                                    reason=f"aim_teleporter_center#{self.teleport_npc_retries}",
+                                )
+                            )
+                        else:
+                            step_acts.append(
+                                MmbYawIntent(
+                                    dx=yaw_dx,
+                                    sx=400,
+                                    sy=220,
+                                    steps=4,
+                                    reason=f"aim_teleporter_center#{self.teleport_npc_retries}",
+                                )
+                            )
+                step_acts.append(
+                    TapKeyIntent(
+                        key="w",
+                        hold_ms=360,
+                        reason=f"step_closer_teleporter#{self.teleport_npc_retries}",
+                    )
+                )
+                return (step_acts, False)
+            if self.teleport_npc_retries in (5, 9):
                 return (
                     stop_intents
                     + [
@@ -650,6 +773,13 @@ class TownMaintenanceController:
                 return (stop_intents + [MmbPitchIntent(dy=pitch_step, sx=400, sy=220, steps=5, reason="town_teleporter_pov_down")], False)
 
         self.last_action_ts = now
+        self.teleport_find_misses += 1
+        if self.teleport_find_misses % 8 == 0:
+            return (
+                stop_intents
+                + [TapKeyIntent(key="s", hold_ms=320, reason=f"unocclude_teleporter_step_back#{self.teleport_find_misses}")],
+                False,
+            )
         if use_mouselook:
             return (stop_intents + [MouseLookIntent(dx=75, dy=0, steps=4, reason="find_teleporter_mouselook")], False)
         return (stop_intents + [MmbYawIntent(dx=75, sx=400, sy=220, steps=4, reason="find_teleporter_yaw")], False)

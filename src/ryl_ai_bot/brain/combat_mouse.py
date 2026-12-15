@@ -197,6 +197,8 @@ class MouseFarmController:
                 continue
             if not (5.0 <= bag.bbox.width <= 48.0 and 5.0 <= bag.bbox.height <= 48.0):
                 continue
+            if any(mask.contains(bag.bbox.cx, bag.bbox.cy) for mask in self.cfg.hud_exclusion_boxes):
+                continue
             geom_valid.append(bag)
 
         accepted: list[Detection] = []
@@ -290,13 +292,23 @@ class MouseFarmController:
         return False
 
     def _count_new_gold_bags(self, frame: PerceptionFrame) -> int:
-        """Count fresh gold_bag drops near the player or last mob position (including distant 2x5 clusters)."""
+        """Count fresh gold_bag drops near the player or last mob position, ignoring other players' piles."""
         p_center = self._player_center()
+        self_ignore_r = float(self.cfg.farming.get("self_ignore_radius_px", 58.0))
+        other_players = [
+            pl
+            for pl in frame.find_world(WorldClass.PLAYER)
+            if math.hypot(pl.bbox.cx - p_center.x, pl.bbox.cy - p_center.y) > self_ignore_r
+        ]
         count = 0
         for bag in self._candidate_gold_bags(frame):
             b_pt = Point2D(bag.bbox.cx, bag.bbox.cy)
             was_preexisting = any(b_pt.distance_to(old) <= 24.0 for old in self.initial_bag_positions)
             if was_preexisting:
+                continue
+            if b_pt.distance_to(p_center) > 95.0 and any(
+                math.hypot(b_pt.x - pl.bbox.cx, b_pt.y - pl.bbox.cy) < 65.0 for pl in other_players
+            ):
                 continue
             near_lock = self.locked_last_pos is not None and b_pt.distance_to(self.locked_last_pos) <= 280.0
             near_self = b_pt.distance_to(p_center) <= 320.0
@@ -447,8 +459,13 @@ class MouseFarmController:
                         self.combat_engaged = True
 
             new_bags = self._count_new_gold_bags(frame)
-            # Gold Rustler drops 10 bags immediately while its dying ragdoll animation is still falling
-            if not active_hp_bar and elapsed_lock >= 1.5 and new_bags >= 2:
+            # Gold Rustler drops 10 bags immediately while its dying ragdoll animation is still falling;
+            # require >=4 bags while locked_det is still visible so stray 2-bag noise never cuts off an active fight.
+            if (
+                not active_hp_bar
+                and elapsed_lock >= 1.5
+                and (new_bags >= 4 or (locked_det is None and new_bags >= 2))
+            ):
                 if self.locked_mob_id is not None:
                     self.failed_mob_stalls.pop(self.locked_mob_id, None)
                 self.total_kills += 1
