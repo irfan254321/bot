@@ -14,10 +14,11 @@ from ryl_ai_bot.brain.hfsm import BotHFSM
 from ryl_ai_bot.config import BotConfig
 from ryl_ai_bot.db.database import BotDatabase
 from ryl_ai_bot.input.ahk_client import AhkBridgeClient, InputDriver, MockInputDriver
-from ryl_ai_bot.models import BotState, PerceptionFrame, WorldClass
+from ryl_ai_bot.models import BotState, PerceptionFrame, Point2D, WorldClass
 from ryl_ai_bot.perception.capture import FrameCapture, WindowGuard
 from ryl_ai_bot.perception.pipeline import PerceptionPipeline
 from ryl_ai_bot.runtime.safety import HotkeyPoller, beep_cue
+from ryl_ai_bot.ui.telemetry import TelemetryBus, TelemetrySnapshot, pipeline_index
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +56,9 @@ class BotRuntimeEngine:
         self._had_focus = False
         self._pause_lock = threading.Lock()
         self._pause_toggled_by_callback = False
+        self.telemetry: TelemetryBus | None = None
+        self._session_started_ts: float | None = None
+        self._pk_cache: tuple[float, int] = (-999.0, 0)
         self._clock_wall_base = time.time()
         self._clock_mono_base = time.monotonic()
         self.hotkeys = HotkeyPoller(
@@ -85,6 +89,60 @@ class BotRuntimeEngine:
             self.driver.release_all()
         elif action == "force_maint":
             self.hfsm.force_maintenance_requested = True
+
+    # ---- thread-safe controls used by the Tk UI (same effect as F9 / F7 / F10) ----
+    def toggle_pause(self) -> None:
+        with self._pause_lock:
+            self.hfsm.paused = not self.hfsm.paused
+        self.hfsm.notify_inputs_released(self._now())
+        self.driver.release_all()
+        logger.info("Bot paused=%s (UI)", self.hfsm.paused)
+
+    def request_force_maintenance(self) -> None:
+        self.hfsm.force_maintenance_requested = True
+        logger.info("Recall + Repair Now requested (UI)")
+
+    def request_stop(self) -> None:
+        self._on_hotkey_async("kill")
+        logger.info("Stop requested (UI)")
+
+    def _publish_telemetry(self, frame: PerceptionFrame, now: float) -> None:
+        bus = self.telemetry
+        if bus is None:
+            return
+        if self._session_started_ts is None:
+            self._session_started_ts = now
+        hf = self.hfsm
+        kills = hf.farm.total_kills
+        hours = max(1e-6, (now - self._session_started_ts) / 3600.0)
+        if (now - self._pk_cache[0]) >= 5.0:
+            pk_win = float(self.cfg.pk_guard.get("pk_window_minutes", 30.0)) * 60.0
+            self._pk_cache = (now, self.db.count_recent_pk_deaths(now, pk_win))
+        coords = None
+        dist = None
+        if frame.coords is not None:
+            coords = (int(frame.coords.x), int(frame.coords.y))
+            dist = float(hf._spot_center().distance_to(Point2D(frame.coords.x, frame.coords.y)))
+        bus.publish(
+            TelemetrySnapshot(
+                running=self._running,
+                paused=hf.paused,
+                live=self.live,
+                state=hf.state.value,
+                farm_phase=hf.farm.phase.value if hf.state == BotState.FARM_MOUSE else "-",
+                mode=hf.nav.known_interface_mode or "?",
+                pov=frame.pov.value,
+                coords=coords,
+                dist_spot=dist,
+                kills=kills,
+                kills_per_hour=kills / hours if (now - self._session_started_ts) >= 60.0 else 0.0,
+                maint_in_min=hf.maintenance_remaining_minutes(now),
+                backoff_active=now < hf.maintenance_backoff_until,
+                pk_deaths=self._pk_cache[1],
+                pk_max=int(self.cfg.pk_guard.get("max_pk_deaths", 3)),
+                pipeline_idx=pipeline_index(hf.state),
+            )
+        )
 
     def _is_killed(self) -> bool:
         if self._kill_requested or getattr(self.driver, "killed_by_hotkey", False):
@@ -204,6 +262,7 @@ class BotRuntimeEngine:
             skip_ui=skip_mid_combat_ui,
             zoom_focus_xy=zoom_focus,
         )
+        self._publish_telemetry(frame, now)
         black_thr = float(self.cfg.safety.get("black_frame_luma_threshold", 2.0))
         if frame.mean_luma < black_thr:
             self._black_frames += 1

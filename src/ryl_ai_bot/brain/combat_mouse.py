@@ -67,6 +67,8 @@ class MouseFarmController:
         self.stall_ignored_until: dict[int, float] = {}
         self.owned_mob_until: dict[int, float] = {}
         self.owned_mob_ids: set[int] = set()
+        self.ks_flagged_until: dict[int, float] = {}
+        self.engaged_mob_until: dict[int, float] = {}
         self.total_kills: int = 0
         self.total_loot_presses: int = 0
 
@@ -82,6 +84,8 @@ class MouseFarmController:
         self.stall_ignored_until.clear()
         self.owned_mob_until.clear()
         self.owned_mob_ids.clear()
+        self.ks_flagged_until.clear()
+        self.engaged_mob_until.clear()
         self.lock_start_coords = None
         self.last_obs_coords = None
         self.last_player_move_ts = -999.0
@@ -118,14 +122,47 @@ class MouseFarmController:
         expired_stall = [mid for mid, until in self.stall_ignored_until.items() if now >= until]
         for mid in expired_stall:
             del self.stall_ignored_until[mid]
-        return self.owned_mob_ids | set(self.owned_mob_until.keys()) | set(self.stall_ignored_until.keys())
+        expired_ks = [mid for mid, until in self.ks_flagged_until.items() if now >= until]
+        for mid in expired_ks:
+            del self.ks_flagged_until[mid]
+        return (
+            self.owned_mob_ids
+            | set(self.owned_mob_until.keys())
+            | set(self.stall_ignored_until.keys())
+            | set(self.ks_flagged_until.keys())
+        )
+
+    def _remember_engaged(self, track_id: int | None, now: float) -> None:
+        """Remember mobs WE attacked so a wounded one that flees is still recognised as ours (not another player's)."""
+        if track_id is not None:
+            self.engaged_mob_until[track_id] = now + float(self.cfg.farming.get("engaged_mob_memory_sec", 120.0))
+
+    def _valid_mobs(self, frame: PerceptionFrame) -> list[Detection]:
+        """Anti-KS filtered mobs with cross-frame memory of mobs another player is fighting."""
+        now = frame.timestamp
+        expired = [mid for mid, until in self.engaged_mob_until.items() if now >= until]
+        for mid in expired:
+            del self.engaged_mob_until[mid]
+        flagged: set[int] = set()
+        mobs = filter_valid_mobs(
+            frame,
+            self.cfg,
+            self.active_ignored_mob_ids(now),
+            own_mob_ids=set(self.engaged_mob_until.keys()),
+            flagged_out=flagged,
+        )
+        if flagged:
+            ttl = float(self.cfg.farming.get("anti_ks_memory_sec", 25.0))
+            for mid in flagged:
+                self.ks_flagged_until[mid] = now + ttl
+        return mobs
 
     def has_engageable_target(self, frame: PerceptionFrame) -> bool:
         """Return True if a lootable gold_bag or clickable valid monster is currently on screen."""
         now = frame.timestamp
         if now >= self.loot_ignore_until_ts and self._find_lootable_bags(frame):
             return True
-        for mob in filter_valid_mobs(frame, self.cfg, self.active_ignored_mob_ids(now)):
+        for mob in self._valid_mobs(frame):
             cx = int(round(mob.bbox.cx))
             cy = int(round(mob.bbox.y1 + mob.bbox.height * 0.62))
             if self.cfg.is_point_clickable(cx, cy):
@@ -350,6 +387,7 @@ class MouseFarmController:
 
         if best is not None and best.track_id is not None:
             self.locked_mob_id = best.track_id
+            self._remember_engaged(best.track_id, frame.timestamp)
             for other in all_mobs:
                 if other.track_id is not None and other.track_id != best.track_id:
                     self.bystander_mob_ids.add(other.track_id)
@@ -665,7 +703,7 @@ class MouseFarmController:
                 return [MmbPitchIntent(dy=-pitch_step, sx=400, sy=220, steps=5, reason="fix_pov_up_from_ground")]
 
         # PRIORITY #3 -> Scan valid Anti-KS mobs (wounded solo mobs prioritized automatically)
-        mobs = filter_valid_mobs(frame, self.cfg, self.active_ignored_mob_ids(now))
+        mobs = self._valid_mobs(frame)
         if mobs:
             target = mobs[0]
             click_x = int(round(target.bbox.cx))
@@ -674,6 +712,7 @@ class MouseFarmController:
                 self.idle_sweeps = 0
                 self.phase = FarmPhase.LOCKED_ATTACK
                 self.locked_mob_id = target.track_id
+                self._remember_engaged(target.track_id, now)
                 self.locked_last_pos = Point2D(float(click_x), float(click_y))
                 self.lock_started_ts = now
                 self.combat_engaged = False

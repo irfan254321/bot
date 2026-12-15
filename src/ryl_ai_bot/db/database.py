@@ -234,6 +234,22 @@ class BotDatabase:
                 ),
             )
 
+    def recent_maintenance(self, limit: int = 8) -> list[sqlite3.Row]:
+        return list(
+            self.conn.execute(
+                "SELECT timestamp, trigger_reason, repair_success FROM maintenance_logs ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        )
+
+    def recent_deaths(self, limit: int = 8) -> list[sqlite3.Row]:
+        return list(
+            self.conn.execute(
+                "SELECT timestamp, cause, coord_x, coord_y FROM death_logs ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        )
+
     def record_hard_negative(
         self,
         session_id: str,

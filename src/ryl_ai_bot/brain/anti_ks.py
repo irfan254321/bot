@@ -12,15 +12,31 @@ def filter_valid_mobs(
     frame: PerceptionFrame,
     cfg: BotConfig,
     owned_mob_ids: set[int] | None = None,
+    own_mob_ids: set[int] | None = None,
+    flagged_out: set[int] | None = None,
 ) -> list[Detection]:
-    """Return mob_target detections safe to click (not KS, not in HUD/sky, sorted closest)."""
+    """Return mob_target detections safe to click (not KS, not in HUD/sky, sorted closest).
+
+    own_mob_ids: track_ids WE engaged. When given (live bot), a damaged mob that is not ours is treated as someone
+        else's even if no other player is detected (off-screen / ranged / occluded attacker). None = legacy behaviour.
+    flagged_out: collects every track_id rejected as KS so the caller can remember it across frames.
+    """
     owned = owned_mob_ids if owned_mob_ids is not None else set()
+
+    def _flag(track_id: int | None) -> None:
+        if track_id is None:
+            return
+        owned.add(track_id)
+        if flagged_out is not None:
+            flagged_out.add(track_id)
+
     f_cfg = cfg.farming
     px, py = f_cfg.get("player_center", [400, 312])
     self_ignore_r = float(f_cfg.get("self_ignore_radius_px", 58.0))
     base_player_r = float(f_cfg.get("anti_ks_player_radius_px", 135.0))
     approach_cos = float(f_cfg.get("anti_ks_approach_cos", 0.72))
     min_untouched_hp = float(f_cfg.get("anti_ks_min_untouched_hp", 0.94))
+    clearly_wounded_hp = float(f_cfg.get("anti_ks_clearly_wounded_hp", 0.85))
     min_mob_click_y = float(f_cfg.get("min_mob_click_y", 214.0))
     min_horizon_h = float(f_cfg.get("min_horizon_mob_height", 44.0))
 
@@ -47,10 +63,14 @@ def filter_valid_mobs(
                 math.hypot(mob.bbox.cx - pl.bbox.cx, mob.bbox.cy - pl.bbox.cy) <= 250.0
                 for pl in other_players
             )
-            if near_other_player:
-                if mob.track_id is not None:
-                    owned.add(mob.track_id)
+            is_ours = own_mob_ids is None or (mob.track_id is not None and mob.track_id in own_mob_ids)
+            clearly_wounded = mob.hp_ratio_est is not None and mob.hp_ratio_est < clearly_wounded_hp
+            if near_other_player or (not is_ours and clearly_wounded):
+                _flag(mob.track_id)
                 continue
+            if not is_ours:
+                # Slightly-low bar on a mob we never touched = narrow distant full-HP bar, NOT a wounded priority target
+                is_damaged = False
 
         # Perspective depth scale: higher Y (closer to camera) -> wider pixel radius
         depth_scale = max(0.55, min(1.35, mob.bbox.cy / 300.0))
@@ -71,8 +91,7 @@ def filter_valid_mobs(
                     is_ks = True
                     break
         if is_ks:
-            if mob.track_id is not None:
-                owned.add(mob.track_id)
+            _flag(mob.track_id)
             continue
 
         dist_self = math.hypot(mob.bbox.cx - px, mob.bbox.cy - py)

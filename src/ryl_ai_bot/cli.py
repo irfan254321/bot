@@ -77,6 +77,8 @@ def main(argv: list[str] | None = None) -> int:
     run_p.add_argument("--ticks", type=int, default=None, help="Optional max tick count")
 
     sub.add_parser("status", help="Inspect SQLite WAL checkpoint and PK/maintenance logs")
+    ui_p = sub.add_parser("ui", help="Open the compact Vikings AI Studio control deck")
+    ui_p.add_argument("--dry-run", action="store_true", help="Start with Live unchecked (no real inputs)")
     sub.add_parser("diagnose", help="Step-by-step test of capture, AI models, and AHK inside VM")
 
     args = parser.parse_args(argv)
@@ -108,6 +110,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "diagnose":
         return _run_diagnose(cfg)
+
+    if args.cmd == "ui":
+        from ryl_ai_bot.ui.studio import launch_ui
+
+        return launch_ui(cfg, live=not args.dry_run)
 
     if args.cmd == "run":
         if args.no_focus_guard:
