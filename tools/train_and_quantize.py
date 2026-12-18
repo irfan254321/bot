@@ -386,6 +386,21 @@ def main() -> int:
                     im = cv2.imread(str(p))
                     if im is not None:
                         open_ideals.append(cv2.resize(im, (1920, 1080), interpolation=cv2.INTER_AREA))
+            # Include real daytime Caernarvon open-hill views from live recordings so hills/trees never trigger SKY_TOO_LOW!
+            extra_vids = [
+                (r"C:\Users\Desto\.gemini\antigravity\brain\701747cd-fd56-4709-b187-f8b062dabfbd\.user_uploaded\media_1797604408988_b0d981e6.mp4", (20, 30, 50, 75, 196, 220)),
+                (r"C:\Users\Desto\.gemini\antigravity\brain\701747cd-fd56-4709-b187-f8b062dabfbd\.user_uploaded\media_1797606376443_b66b0ae0.mp4", (25, 30, 35, 55, 60, 77, 80, 85, 110, 125)),
+            ]
+            for vp_str, secs in extra_vids:
+                if Path(vp_str).exists():
+                    vcap = cv2.VideoCapture(vp_str)
+                    vfps = max(1.0, vcap.get(cv2.CAP_PROP_FPS))
+                    for sec in secs:
+                        vcap.set(cv2.CAP_PROP_POS_FRAMES, int(sec * vfps))
+                        ok, vf = vcap.read()
+                        if ok and vf is not None:
+                            open_ideals.append(cv2.resize(vf, (1920, 1080), interpolation=cv2.INTER_AREA))
+                    vcap.release()
             town_views: list[np.ndarray] = []
             for sub in ("W4_npc_and_obstacles", "U4_mode_banners_dura"):
                 for p in sorted((root / sub).glob("*.png"))[::3]:

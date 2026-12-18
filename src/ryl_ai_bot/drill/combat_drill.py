@@ -33,6 +33,7 @@ class DrillCombatController:
         self.combat_engaged: bool = False
         self.bystander_mob_ids: set[int] = set()
         self.missing_since_ts: float | None = None
+        self.out_of_melee_since_ts: float | None = None
         self.last_hit_confirm_ts: float = -999.0
         self.last_damage_progress_ts: float = -999.0
         self.last_seen_hp_ratio: float | None = None
@@ -58,6 +59,7 @@ class DrillCombatController:
         self.lock_initial_hp_ratio = None
         self.bystander_mob_ids.clear()
         self.missing_since_ts = None
+        self.out_of_melee_since_ts = None
         self.last_hit_confirm_ts = -999.0
         self.last_damage_progress_ts = -999.0
         self.last_seen_hp_ratio = None
@@ -273,16 +275,16 @@ class DrillCombatController:
         now = frame.timestamp
         d_cfg = self.cfg.drill
         is_hd = self.cfg.screen_width >= 1400
-        point_blank_gap = float(d_cfg.get("point_blank_gap_px", 26.0 if is_hd else 22.0))
-        keep_gap = float(d_cfg.get("engaged_keep_gap_px", 80.0 if is_hd else 58.0))
-        whiff_check_sec = float(d_cfg.get("whiff_reposition_sec", 1.05))
-        stall_reposition_sec = float(d_cfg.get("damage_stall_reposition_sec", 1.25))
+        point_blank_gap = float(d_cfg.get("point_blank_gap_px", 32.0 if is_hd else 22.0))
+        keep_gap = float(d_cfg.get("engaged_keep_gap_px", 85.0 if is_hd else 58.0))
+        whiff_check_sec = float(d_cfg.get("whiff_reposition_sec", 1.4))
+        stall_reposition_sec = float(d_cfg.get("damage_stall_reposition_sec", 2.2))
         close_in_timeout = float(d_cfg.get("close_in_timeout_sec", 7.0))
         max_lock_sec = float(d_cfg.get("max_drill_lock_sec", 32.0))
-        post_kill_wait = float(d_cfg.get("post_kill_wait_sec", 0.55 if is_hd else 1.5))
+        post_kill_wait = float(d_cfg.get("post_kill_wait_sec", 0.60 if is_hd else 1.5))
         max_whiffs = int(d_cfg.get("max_whiff_retries", 6))
         cx_mid = self.cfg.screen_width * 0.5
-        engage_aim_err = float(d_cfg.get("engage_max_aim_err_px", 105.0 if is_hd else 72.0))
+        engage_aim_err = float(d_cfg.get("engage_max_aim_err_px", 125.0 if is_hd else 72.0))
 
         # Phase A: 360° Point-blank gap closer (smooth continuous HoldKey W until aligned body contact!)
         if self.phase == DrillPhase.AIM_AND_CLOSE_IN:
@@ -305,6 +307,22 @@ class DrillCombatController:
             self.missing_since_ts = None
             self.locked_last_pos = Point2D(mob.bbox.cx, mob.bbox.cy)
             gap_pb = self._mob_body_gap_px(mob)
+
+            # Intercept immediately if a closer valid monster is already in point-blank range while chasing a distant one!
+            if gap_pb > (point_blank_gap + (55.0 if is_hd else 35.0)):
+                for cand in self._valid_mobs(frame):
+                    cgap = self._mob_body_gap_px(cand)
+                    if cgap <= point_blank_gap and not self._is_mob_behind_character(cand):
+                        mob = cand
+                        gap_pb = cgap
+                        self.locked_mob_id = cand.track_id
+                        self.locked_last_pos = Point2D(cand.bbox.cx, cand.bbox.cy)
+                        if cand.track_id is not None:
+                            self.engaged_mob_until[cand.track_id] = now + float(
+                                self.cfg.farming.get("engaged_mob_memory_sec", 120.0)
+                            )
+                        self.lock_initial_hp_ratio = cand.hp_ratio_est
+                        break
 
             # In-Flight Anti-KS abort before engaging
             if not self.combat_engaged:
@@ -354,6 +372,7 @@ class DrillCombatController:
                 self.engage_started_ts = now
                 self.last_hit_confirm_ts = now
                 self.last_damage_progress_ts = now
+                self.out_of_melee_since_ts = None
                 self.last_seen_hp_ratio = mob.hp_ratio_est
                 self.whiff_streak = 0
                 if active_hp_bar:
@@ -438,18 +457,35 @@ class DrillCombatController:
                 self.combat_engaged = False
                 return self.set_drill(False, "drill_max_lock_timeout")
 
-            # Live stall/drift check even when combat_engaged=True: NEVER swing at empty air for 20s if mob moved behind/out!
+            # Live stall/drift check: keep Drill continuous while fighting; only break for genuine rear/away/untouched stall!
             if mob is not None:
                 gap_pb = self._mob_body_gap_px(mob)
                 off_center = abs(mob.bbox.cx - cx_mid)
-                behind_self = self._is_mob_behind_character(mob)
+                # Inside DRILL_ENGAGE, only abort for behind_self when mob sits clearly behind back (not a tall front mob swinging)
+                behind_self = mob.bbox.y1 > (self._player_center().y - (5.0 if is_hd else 5.0)) and self._is_mob_behind_character(mob)
+                far_thr = point_blank_gap + (44.0 if is_hd else 24.0)
+                if gap_pb > far_thr:
+                    if self.out_of_melee_since_ts is None:
+                        self.out_of_melee_since_ts = now
+                else:
+                    self.out_of_melee_since_ts = None
+                out_of_melee_sustained = (
+                    self.out_of_melee_since_ts is not None
+                    and (now - self.out_of_melee_since_ts) >= (0.65 if self.combat_engaged else 0.0)
+                )
                 no_dmg_stalled = (now - self.last_damage_progress_ts) >= stall_reposition_sec and elapsed >= stall_reposition_sec
-                out_of_melee = gap_pb > (point_blank_gap + (28.0 if is_hd else 18.0))
-                full_hp_untouched = mob.hp_ratio_est is not None and mob.hp_ratio_est >= 0.95
-                if behind_self or (no_dmg_stalled and (out_of_melee or off_center > 95.0 or full_hp_untouched or not active_hp_bar)):
+                full_hp_untouched = mob.hp_ratio_est is not None and mob.hp_ratio_est >= 0.97
+                should_reposition = (
+                    (behind_self and not self.combat_engaged)
+                    or (behind_self and (now - self.last_hit_confirm_ts) >= 0.85)
+                    or (self.combat_engaged and out_of_melee_sustained)
+                    or (self.combat_engaged and no_dmg_stalled and full_hp_untouched)
+                )
+                if should_reposition:
                     self.whiff_streak += 1
                     self.last_hit_confirm_ts = now
                     self.last_damage_progress_ts = now
+                    self.out_of_melee_since_ts = None
                     if self.whiff_streak >= max_whiffs:
                         if self.locked_mob_id is not None:
                             self.stall_ignored_until[self.locked_mob_id] = now + 8.0
@@ -467,23 +503,23 @@ class DrillCombatController:
                     else:
                         dx = self._aim_dx(mob)
                         if self.whiff_streak == 3:
-                            acts.append(TapKeyIntent(key="s", hold_ms=150, reason="drill_whiff_step_back_s"))
+                            acts.append(TapKeyIntent(key="s", hold_ms=140, reason="drill_whiff_step_back_s"))
                         if abs(dx) >= 6:
                             self._shift_on_camera_yaw(dx)
-                            acts.append(MouseLookIntent(dx=dx, dy=0, steps=4, reason=f"drill_reaim#{self.whiff_streak}"))
-                        step_ms = int(d_cfg.get("whiff_step_w_ms", 240))
+                            acts.append(MouseLookIntent(dx=dx, dy=0, steps=3, reason=f"drill_reaim#{self.whiff_streak}"))
+                        step_ms = int(d_cfg.get("whiff_step_w_ms", 140))
                         acts.append(TapKeyIntent(key="w", hold_ms=step_ms, reason=f"drill_whiff_step_w#{self.whiff_streak}"))
                     self.phase = DrillPhase.AIM_AND_CLOSE_IN
                     return acts
 
-                # Live micro re-aim without stopping Drill when mob shifts slightly left/right while still close!
-                if off_center > max(95.0, engage_aim_err) and gap_pb <= keep_gap and (now - self.last_live_reaim_ts) >= 0.35:
+                # Live micro re-aim without stopping Drill when mob shifts wide left/right while still close!
+                if off_center > max(135.0 if is_hd else 75.0, engage_aim_err) and gap_pb <= keep_gap and (now - self.last_live_reaim_ts) >= 0.65:
                     dx_live = self._aim_dx(mob)
-                    if abs(dx_live) >= 6:
+                    if abs(dx_live) >= 8:
                         self.last_live_reaim_ts = now
                         self._shift_on_camera_yaw(dx_live)
                         return move_stop + self.set_drill(True, "keep_drill_hard_locked") + [
-                            MouseLookIntent(dx=dx_live, dy=0, steps=3, reason="drill_live_reaim")
+                            MouseLookIntent(dx=dx_live, dy=0, steps=2, reason="drill_live_reaim")
                         ]
 
             # HARD-LOCK: While monster is in front & taking hits (or briefly occluded by damage numbers), keep drilling!
@@ -552,8 +588,8 @@ class DrillCombatController:
 
         # Phase C: SCAN_360 (0% looting; keep camera IDEAL_POV and sweep 360° via pure Keyboard MouseLook)
         acts_scan = self.release_move("stop_w_scanning") + self.set_drill(False, "stop_drill_scanning")
-        pitch_step = int(self.cfg.farming.get("pov_pitch_step_dy", 45))
-        if (now - self.last_pitch_fix_ts) >= 1.15:
+        pitch_step = int(self.cfg.farming.get("pov_pitch_step_dy", 32))
+        if (now - self.last_pitch_fix_ts) >= 2.4:
             if frame.pov == POVClass.SKY_TOO_LOW:
                 self.last_pitch_fix_ts = now
                 self.recent_other_players.clear()
@@ -589,6 +625,7 @@ class DrillCombatController:
                 self.engage_started_ts = now
                 self.last_hit_confirm_ts = now
                 self.last_damage_progress_ts = now
+                self.out_of_melee_since_ts = None
                 self.last_seen_hp_ratio = target.hp_ratio_est
                 if self._has_active_combat_hp_bar(frame):
                     self.combat_engaged = True

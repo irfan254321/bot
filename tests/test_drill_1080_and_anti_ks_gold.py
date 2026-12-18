@@ -510,11 +510,14 @@ def test_openvino_multithread_ui_skip_and_drill_stall_guard(tmp_path: Path):
     ctrl.step(PerceptionFrame(timestamp=10.0, pov=POVClass.IDEAL_POV, world_detections=[mob_engaged, bar_mid]))
     assert ctrl.phase == DrillPhase.DRILL_ENGAGE
     assert ctrl.combat_engaged is True
-    # Monster shifts aside/behind with full 1.0 bar -> after >=1.3s with 0 damage progress, must pause & reposition!
+    # Monster shifts aside with full 1.0 bar -> keeps Drill uninterrupted through 1s, then pauses & repositions after >=2.2s stall!
     mob_stalled = Detection(WorldClass.MOB_TARGET.value, 0.89, BBox(740, 455, 895, 625), track_id=1, hp_ratio_est=1.0)
     bar_full = Detection(WorldClass.MOB_HP_BAR.value, 0.80, BBox(785, 445, 849, 449))
     ctrl.step(PerceptionFrame(timestamp=10.5, pov=POVClass.IDEAL_POV, world_detections=[mob_stalled, bar_full]))
-    acts_reaim = ctrl.step(PerceptionFrame(timestamp=11.4, pov=POVClass.IDEAL_POV, world_detections=[mob_stalled, bar_full]))
+    acts_keep = ctrl.step(PerceptionFrame(timestamp=11.4, pov=POVClass.IDEAL_POV, world_detections=[mob_stalled, bar_full]))
+    assert ctrl.drill_active is True  # No premature 1s choppy pause while still fighting!
+    assert not any(isinstance(a, DrillLoopIntent) and not a.enabled for a in acts_keep)
+    acts_reaim = ctrl.step(PerceptionFrame(timestamp=12.4, pov=POVClass.IDEAL_POV, world_detections=[mob_stalled, bar_full]))
     assert ctrl.phase == DrillPhase.AIM_AND_CLOSE_IN
     assert ctrl.drill_active is False
     assert any(isinstance(a, DrillLoopIntent) and not a.enabled for a in acts_reaim)
@@ -541,3 +544,57 @@ def test_openvino_multithread_ui_skip_and_drill_stall_guard(tmp_path: Path):
     eng.step_once(blank, 102.0)
     assert ui_calls["n"] == 1  # strictly 0 UI calls during close-in & combat!
     db.close()
+
+
+def test_daytime_pov_sky_band_guard_and_point_blank_intercept():
+    import cv2
+    from ryl_ai_bot.perception.pov_classifier import OpenVinoPovClassifier, measure_daytime_sky_bands
+
+    cfg = load_config("config/drill_1920x1080.yaml")
+    pov = OpenVinoPovClassifier(
+        cfg.models["pov_pitch_cnn"]["path"],
+        tuple(cfg.models["pov_pitch_cnn"]["imgsz"]),
+        float(cfg.models["pov_pitch_cnn"]["conf_threshold"]),
+        threads=4,
+    )
+    # 1. Real 1080p W6 captures: sky_too_low stays SKY_TOO_LOW, ground_too_high stays GROUND_TOO_HIGH, ideal stays IDEAL_POV
+    im_sky = cv2.imread("dataset/raw_1920x1080/W6_sky_too_low/W6_sky_too_low_1797578493425.png")
+    im_gnd = cv2.imread("dataset/raw_1920x1080/W6_ground_too_high/W6_ground_too_high_1797578532875.png")
+    im_idl = cv2.imread("dataset/raw_1920x1080/W6_ideal_pov/W6_ideal_pov_1797578516330.png")
+    assert all(x is not None for x in (im_sky, im_gnd, im_idl))
+    assert pov.classify(im_sky)[0] == POVClass.SKY_TOO_LOW
+    assert pov.classify(im_gnd)[0] == POVClass.GROUND_TOO_HIGH
+    assert pov.classify(im_idl)[0] == POVClass.IDEAL_POV
+    _, sky_mid_sky, _ = measure_daytime_sky_bands(cv2.resize(im_sky, (160, 120)))
+    _, sky_mid_idl, _ = measure_daytime_sky_bands(cv2.resize(im_idl, (160, 120)))
+    assert sky_mid_sky >= 0.40 and sky_mid_idl < 0.18
+
+    # 2. Point-blank intercept while chasing far target + zero choppy pause on bars=0 flicker!
+    ctrl = DrillCombatController(cfg)
+    far_mob = Detection(WorldClass.MOB_TARGET.value, 0.90, BBox(1620, 440, 1780, 620), track_id=2)
+    ctrl.step(PerceptionFrame(timestamp=1.0, pov=POVClass.IDEAL_POV, world_detections=[far_mob]))
+    assert ctrl.phase == DrillPhase.AIM_AND_CLOSE_IN and ctrl.locked_mob_id == 2
+    pb_mob = Detection(WorldClass.MOB_TARGET.value, 0.92, BBox(895, 420, 1025, 585), track_id=9, hp_ratio_est=1.0)
+    pb_bar = Detection(WorldClass.MOB_HP_BAR.value, 0.85, BBox(925, 412, 976, 416))
+    acts_int = ctrl.step(PerceptionFrame(timestamp=1.3, pov=POVClass.IDEAL_POV, world_detections=[far_mob, pb_mob, pb_bar]))
+    assert ctrl.locked_mob_id == 9
+    assert ctrl.phase == DrillPhase.DRILL_ENGAGE
+    assert any(isinstance(a, DrillLoopIntent) and a.enabled for a in acts_int)
+    # After first hit lands (combat_engaged=True, hp drops 1.0->0.75), 1-frame HP bar flicker (bars=0) MUST keep Drill continuous!
+    ctrl.step(
+        PerceptionFrame(
+            timestamp=1.8,
+            pov=POVClass.IDEAL_POV,
+            world_detections=[Detection(WorldClass.MOB_TARGET.value, 0.91, BBox(895, 420, 1025, 585), track_id=9, hp_ratio_est=0.75), pb_bar],
+        )
+    )
+    assert ctrl.combat_engaged is True
+    acts_bar_flicker = ctrl.step(
+        PerceptionFrame(
+            timestamp=2.9,
+            pov=POVClass.IDEAL_POV,
+            world_detections=[Detection(WorldClass.MOB_TARGET.value, 0.91, BBox(895, 420, 1025, 585), track_id=9, hp_ratio_est=0.75)],
+        )
+    )
+    assert ctrl.drill_active is True
+    assert not any(isinstance(a, DrillLoopIntent) and not a.enabled for a in acts_bar_flicker)

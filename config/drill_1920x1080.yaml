@@ -113,33 +113,37 @@ farming:
   weather_mode: "day"
   weather_night_luma_threshold: 42.0
   weather_refresh_cooldown_sec: 45.0
+  pov_pitch_min_confidence: 0.85
+  pov_confirm_frames: 3
+  pov_pitch_step_dy: 32
   # Drill Mode NEVER picks up gold bags or items -> skip gold zoom & loot states completely
   zoom_before_loot: false
   gold_sweep_interval_sec: 999999.0
 
 drill:
   enabled: true
-  drill_key_hold_ms: 14
+  drill_key_hold_ms: 26
   drill_gap_ms: 50
-  drill_cycle_rest_ms: 28
+  drill_cycle_rest_ms: 30
   outdoor_ui_check_interval_sec: 1.5
-  # 360° body-contact gap around [960, 540]: <=26px + facing front starts Drill; no-damage stall watchdog prevents whiff lock
-  point_blank_gap_px: 26.0
-  engaged_keep_gap_px: 80.0
+  # Keep Drill continuous once engaged: <=32px + aligned front starts Drill; only pauses if genuinely away/untouched
+  point_blank_gap_px: 32.0
+  engaged_keep_gap_px: 85.0
+  engage_max_aim_err_px: 125.0
   max_acquire_gap_px: 480.0
   other_player_min_conf: 0.62
   rear_turn_yaw_px: 360
   point_blank_dist_px: 125.0
-  aim_tolerance_px: 68.0
+  aim_tolerance_px: 72.0
   max_aim_yaw_px: 280
   close_in_step_ms: 320
   close_in_timeout_sec: 7.0
-  whiff_reposition_sec: 1.05
-  damage_stall_reposition_sec: 1.25
-  whiff_step_w_ms: 240
+  whiff_reposition_sec: 1.4
+  damage_stall_reposition_sec: 2.2
+  whiff_step_w_ms: 140
   max_whiff_retries: 6
   max_drill_lock_sec: 32.0
-  post_kill_wait_sec: 0.55
+  post_kill_wait_sec: 0.60
   yaw_sweep_dx: 340
   yaw_sweep_interval_sec: 0.42
   max_idle_sweeps_before_recenter: 5
