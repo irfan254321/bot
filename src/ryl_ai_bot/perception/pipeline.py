@@ -238,7 +238,7 @@ class PerceptionPipeline:
         rx1 = max(190, int(px) - 460)
         rx2 = min(fw - 180, int(px) + 460)
         ry1 = max(150, int(py) - 340)
-        ry2 = min(fh - 160, int(py) + 170)
+        ry2 = min(fh - 160, int(py) + 25)
         if rx2 <= rx1 or ry2 <= ry1:
             return raw_world
         roi = bgr[ry1:ry2, rx1:rx2]

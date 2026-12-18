@@ -3,6 +3,9 @@ extends: "bot_800x600.yaml"
 
 bot_mode: "drill"
 
+input:
+  backend: "win32_direct"
+
 vm_display:
   width: 1920
   height: 1080
@@ -47,6 +50,8 @@ models:
 navigation:
   # Direct North overland walk from Caernarvon (1074, 2632) -> Giant Minotaur (1238, 3286); no teleporter needed
   require_teleport_from_city: false
+  force_keyboard_wasd_on_boot: true
+  lock_keyboard_mode: true
   city_spawn: [1077.0, 2630.0]
   city_radius: 85.0
   general_merchant: [1098.0, 2646.0]
@@ -107,6 +112,7 @@ farming:
 drill:
   enabled: true
   drill_gap_ms: 50
+  drill_cycle_rest_ms: 55
   # 360° body-contact gap around [960, 540]: <=38px starts Drill immediately; hard-locked until mob dies
   point_blank_gap_px: 38.0
   engaged_keep_gap_px: 90.0

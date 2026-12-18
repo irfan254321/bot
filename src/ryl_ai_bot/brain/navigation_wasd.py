@@ -113,7 +113,9 @@ class NavigationController:
             detected_mode = "keyboard"
             detected_conf = kb_banner.confidence
 
-        if detected_mode is not None:
+        if detected_mode is not None and not (
+            detected_mode == "mouse" and bool(self.cfg.navigation.get("lock_keyboard_mode", False))
+        ):
             if self.is_awaiting_mode_banner or self.known_interface_mode is None:
                 self.known_interface_mode = detected_mode
                 self.awaiting_mode_banner_until = 0.0
@@ -188,6 +190,17 @@ class NavigationController:
         if self.known_interface_mode == target_mode:
             self._pending_mode_after_esc = None
             return []
+
+        if (
+            target_mode == "keyboard"
+            and bool(self.cfg.navigation.get("force_keyboard_wasd_on_boot", False))
+            and (frame is None or not frame.has_open_ui_window())
+        ):
+            # Moving with WASD directly puts RYL in Keyboard Mode without slow ESC probe/toggles
+            self.known_interface_mode = "keyboard"
+            self._pending_mode_after_esc = None
+            self.awaiting_mode_banner_until = 0.0
+            return [TapKeyIntent(key="w", hold_ms=110, reason="boot_wasd_ensure_keyboard")]
 
         if frame is not None and frame.has_open_ui_window():
             if target_mode == "mouse" and self.known_interface_mode is None:

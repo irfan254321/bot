@@ -30,9 +30,10 @@ class DrillHFSM(BotHFSM):
     def notify_inputs_released(self, now: float) -> None:
         super().notify_inputs_released(now)
         self.combat.drill_active = False
+        self.combat.holding_close_w = False
 
     def _stop_drill(self, reason: str) -> list[ActionIntent]:
-        return self.combat.set_drill(False, reason)
+        return self.combat.release_move(f"{reason}_w") + self.combat.set_drill(False, reason)
 
     def _check_anti_loop_watchdog(self, frame: PerceptionFrame, coords: Point2D | None) -> list[ActionIntent] | None:
         if coords is None or (frame.coords and frame.coords.is_predicted):

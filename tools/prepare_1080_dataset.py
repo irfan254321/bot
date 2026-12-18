@@ -775,9 +775,97 @@ def build_world_1080_dataset() -> None:
     print("[World 1080p] Dataset built -> counts:", counts)
 
 
+def add_loot_pile_hard_negatives(video_path: str = r"C:\Users\Desto\.gemini\antigravity\brain\701747cd-fd56-4709-b187-f8b062dabfbd\.user_uploaded\media_1797590983654_8ccbad1e.mp4") -> None:
+    """Append solo drop-pile frames (zero players!) into dataset/world_1080 to eliminate loot->player false positives."""
+    det1080 = OpenVinoYoloDetector("models/onnx_1080/yolo_world_1080.onnx", WORLD_CLASSES, (544, 960), 0.35)
+    assert det1080.try_load(), "models/onnx_1080/yolo_world_1080.onnx missing"
+
+    out_root = Path("dataset/world_1080")
+    for split in ("train", "val"):
+        for pat in ("hn_live_*.png", "vid_solo_*.png"):
+            for p in (out_root / "images" / split).glob(pat):
+                p.unlink(missing_ok=True)
+        for pat in ("hn_live_*.txt", "vid_solo_*.txt"):
+            for p in (out_root / "labels" / split).glob(pat):
+                p.unlink(missing_ok=True)
+
+    frames_to_add: list[tuple[str, np.ndarray]] = []
+    for hp in sorted(Path("dataset/hard_negatives").glob("hn_1797584*_FARM_MOUSE_*.png")):
+        im = cv2.imread(str(hp))
+        if im is not None:
+            frames_to_add.append((f"hn_live_{hp.stem}", im))
+
+    vp = Path(video_path)
+    if vp.exists():
+        cap = cv2.VideoCapture(str(vp))
+        fps = max(1.0, cap.get(cv2.CAP_PROP_FPS))
+        for sec in range(2, 60, 2):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(sec * fps))
+            ok, fr = cap.read()
+            if ok and fr is not None:
+                im1080 = cv2.resize(fr, (1920, 1080), interpolation=cv2.INTER_LINEAR)
+                frames_to_add.append((f"vid_solo_{sec:02d}s", im1080))
+        cap.release()
+
+    previews: list[np.ndarray] = []
+    added = {"train": 0, "val": 0}
+    for idx, (stem, im) in enumerate(frames_to_add):
+        dets = det1080.detect(im)
+        mob_cands: list[tuple[float, float, float, float, float]] = []
+        boxes: list[tuple[int, float, float, float, float]] = []
+        for d in dets:
+            # High-conf Minotaurs only (drops false tree trunk & bottom-right floor shield loot boxes!)
+            if d.label == "mob_target" and d.confidence >= 0.56 and d.bbox.y2 <= 740.0 and d.bbox.y1 >= 180.0:
+                if _overlaps_hud(d.bbox.x1, d.bbox.y1, d.bbox.x2, d.bbox.y2):
+                    continue
+                # Reject mostly bare tree trunks (upper-left static tree x<380 on frames where Minotaur isn't there)
+                if d.bbox.x1 < 360.0 and d.bbox.y1 < 220.0 and d.confidence < 0.72:
+                    continue
+                mob_cands.append((d.bbox.x1, d.bbox.y1, d.bbox.x2, d.bbox.y2, float(d.confidence)))
+            elif d.label == "mob_hp_bar" and d.confidence >= 0.36 and d.bbox.y2 <= 540.0:
+                boxes.append((WORLD_CLS["mob_hp_bar"], d.bbox.x1, d.bbox.y1, d.bbox.x2, d.bbox.y2))
+        for bx1, by1, bx2, by2, _ in _nms_tups(mob_cands, iou_thr=0.38, contain_thr=0.60):
+            boxes.append((WORLD_CLS["mob_target"], bx1, by1, bx2, by2))
+        # Crisp thin horizontal HP bars only (reject green loot armor pieces on grass below y=540)
+        for cid, hx1, hy1, hx2, hy2 in _detect_mob_hp_bars_1080(im, []):
+            hw, hh = hx2 - hx1, hy2 - hy1
+            if hy2 <= 540.0 and hw >= 16.0 and hh <= 9.0 and (hw / max(1.0, hh)) >= 2.8:
+                boxes.append((cid, hx1, hy1, hx2, hy2))
+
+        split = "val" if (idx % 6 == 0) else "train"
+        lines = []
+        vis = im.copy()
+        for cid, x1, y1, x2, y2 in boxes:
+            ncx = ((x1 + x2) * 0.5) / 1920.0
+            ncy = ((y1 + y2) * 0.5) / 1080.0
+            nw = max(0.002, (x2 - x1) / 1920.0)
+            nh = max(0.002, (y2 - y1) / 1080.0)
+            lines.append(f"{cid} {ncx:.6f} {ncy:.6f} {nw:.6f} {nh:.6f}")
+            col = (0, 255, 0) if cid == 1 else (0, 0, 255)
+            cv2.rectangle(vis, (int(x1), int(y1)), (int(x2), int(y2)), col, 2)
+
+        cv2.imwrite(str(out_root / "images" / split / f"{stem}.png"), im)
+        (out_root / "labels" / split / f"{stem}.txt").write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+        added[split] += 1
+        # Keep 1 mild brightness copy of key frames (t=10..48) in train so drop piles strongly suppress player FP
+        if split == "train" and ("hn_live" in stem or any(s in stem for s in ("_12s", "_20s", "_26s", "_32s", "_36s", "_48s"))):
+            aug = np.clip(im.astype(np.float32) * 0.90 + 6.0, 0, 255).astype(np.uint8)
+            cv2.imwrite(str(out_root / "images" / "train" / f"{stem}_aug.png"), aug)
+            (out_root / "labels" / "train" / f"{stem}_aug.txt").write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+            added["train"] += 1
+        if len(previews) < 4 and ("hn_live_hn_1797584102163" in stem or "_26s" in stem or "_32s" in stem or "_48s" in stem):
+            previews.append(cv2.resize(vis, (640, 360)))
+
+    if len(previews) >= 2:
+        SCRATCH_DIR.mkdir(parents=True, exist_ok=True)
+        n = len(previews) - len(previews) % 2
+        cv2.imwrite(str(SCRATCH_DIR / "preview_loot_hn_1080.png"), np.vstack([np.hstack(previews[i : i + 2]) for i in range(0, n, 2)]))
+    print(f"[Loot HN 1080p] Added solo loot-pile negative frames -> {added}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--stage", choices=["ocr", "ui", "world", "all"], default="ocr")
+    parser.add_argument("--stage", choices=["ocr", "ui", "world", "loot_neg", "all"], default="ocr")
     args = parser.parse_args()
     if args.stage in ("ocr", "all"):
         build_ocr_1080_dataset()
@@ -785,6 +873,8 @@ def main() -> int:
         build_ui_1080_dataset()
     if args.stage in ("world", "all"):
         build_world_1080_dataset()
+    if args.stage == "loot_neg":
+        add_loot_pile_hard_negatives()
     return 0
 
 

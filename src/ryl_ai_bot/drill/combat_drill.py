@@ -7,7 +7,7 @@ import math
 
 from ryl_ai_bot.brain.anti_ks import filter_valid_mobs
 from ryl_ai_bot.config import BotConfig
-from ryl_ai_bot.input.intents import ActionIntent, DrillLoopIntent, MouseLookIntent, TapKeyIntent
+from ryl_ai_bot.input.intents import ActionIntent, DrillLoopIntent, HoldKeyIntent, MouseLookIntent, TapKeyIntent
 from ryl_ai_bot.models import BBox, Detection, PerceptionFrame, Point2D, POVClass, WorldClass
 
 
@@ -24,6 +24,7 @@ class DrillCombatController:
         self.cfg = cfg
         self.phase: DrillPhase = DrillPhase.SCAN_360
         self.drill_active: bool = False
+        self.holding_close_w: bool = False
         self.locked_mob_id: int | None = None
         self.locked_last_pos: Point2D | None = None
         self.lock_started_ts: float = 0.0
@@ -47,6 +48,7 @@ class DrillCombatController:
 
     def reset(self) -> None:
         self.phase = DrillPhase.SCAN_360
+        self.holding_close_w = False
         self.locked_mob_id = None
         self.locked_last_pos = None
         self.combat_engaged = False
@@ -68,6 +70,12 @@ class DrillCombatController:
         self.drill_active = enabled
         gap_ms = int(self.cfg.drill.get("drill_gap_ms", 50))
         return [DrillLoopIntent(enabled=enabled, gap_ms=gap_ms, reason=reason)]
+
+    def release_move(self, reason: str) -> list[ActionIntent]:
+        if not self.holding_close_w:
+            return []
+        self.holding_close_w = False
+        return [HoldKeyIntent(key="w", hold=False, reason=reason)]
 
     def _player_center(self) -> Point2D:
         px, py = self.cfg.farming.get(
@@ -263,13 +271,13 @@ class DrillCombatController:
         post_kill_wait = float(d_cfg.get("post_kill_wait_sec", 1.5))
         max_whiffs = int(d_cfg.get("max_whiff_retries", 6))
 
-        # Phase A: 360° Point-blank gap closer
+        # Phase A: 360° Point-blank gap closer (smooth continuous HoldKey W until body contact!)
         if self.phase == DrillPhase.AIM_AND_CLOSE_IN:
             active_hp_bar = self._has_active_combat_hp_bar(frame)
             others = self._other_players(frame, now)
             mob = self._resolve_locked_mob(frame, active_hp_bar)
             if mob is None:
-                prefix = self.set_drill(False, "stop_drill_while_closing_in")
+                prefix = self.release_move("stop_w_target_missing") + self.set_drill(False, "stop_drill_while_closing_in")
                 if self.missing_since_ts is None:
                     self.missing_since_ts = now
                 if (now - self.missing_since_ts) >= 0.55:
@@ -308,7 +316,7 @@ class DrillCombatController:
                         self.engaged_mob_until.pop(mid, None)
                     self.phase = DrillPhase.SCAN_360
                     self.locked_mob_id = None
-                    return self.set_drill(False, "abort_drill_ks_stolen")
+                    return self.release_move("stop_w_ks_abort") + self.set_drill(False, "abort_drill_ks_stolen")
 
             # Drill hits 360° around character body: as soon as mob touches/overlaps body from ANY side, DRILL IMMEDIATELY!
             if gap_pb <= point_blank_gap:
@@ -318,7 +326,7 @@ class DrillCombatController:
                 self.whiff_streak = 0
                 if active_hp_bar:
                     self.combat_engaged = True
-                return self.set_drill(True, f"start_drill_mob#{self.locked_mob_id}")
+                return self.release_move("stop_w_point_blank") + self.set_drill(True, f"start_drill_mob#{self.locked_mob_id}")
 
             prefix = self.set_drill(False, "stop_drill_while_closing_in")
             if (now - self.lock_started_ts) >= close_in_timeout:
@@ -326,32 +334,34 @@ class DrillCombatController:
                     self.stall_ignored_until[self.locked_mob_id] = now + 8.0
                 self.phase = DrillPhase.SCAN_360
                 self.locked_mob_id = None
-                return prefix
+                return self.release_move("stop_w_close_timeout") + prefix
 
             acts: list[ActionIntent] = list(prefix)
-            # Rear-monster guard: NEVER press W when monster is behind character's back (lower screen), turn camera 180° first!
+            # Rear-monster guard: NEVER hold/press W when monster is behind character's back (lower screen), turn camera 180° first!
             if self._is_mob_behind_character(mob):
                 turn_mag = int(d_cfg.get("rear_turn_yaw_px", round(155.0 * self.cfg.scale_x)))
                 turn_dx = turn_mag if mob.bbox.cx >= self._player_center().x else -turn_mag
                 self._shift_on_camera_yaw(turn_dx)
-                acts.append(MouseLookIntent(dx=turn_dx, dy=0, steps=4, reason=f"drill_turn_rear_mob#{mob.track_id}"))
-                return acts
+                return self.release_move("stop_w_turn_rear") + acts + [
+                    MouseLookIntent(dx=turn_dx, dy=0, steps=4, reason=f"drill_turn_rear_mob#{mob.track_id}")
+                ]
 
             dx = self._aim_dx(mob)
             if abs(dx) >= 6:
                 self._shift_on_camera_yaw(dx)
                 acts.append(MouseLookIntent(dx=dx, dy=0, steps=4, reason=f"drill_aim_mob#{mob.track_id}"))
 
-            if abs(dx) <= int(180 * self.cfg.scale_x) and (now - self.last_step_ts) >= 0.28:
-                self.last_step_ts = now
-                full_ms = int(d_cfg.get("close_in_step_ms", 320))
-                # Shorten final step when close (< 95px gap) so character stops chest-to-chest instead of running past!
-                hold_ms = min(full_ms, 200) if gap_pb < (point_blank_gap + 55.0) else full_ms
-                acts.append(TapKeyIntent(key="w", hold_ms=hold_ms, reason=f"drill_close_in_w gap={int(gap_pb)}"))
+            if abs(dx) <= int(180 * self.cfg.scale_x):
+                if not self.holding_close_w:
+                    self.holding_close_w = True
+                    acts.append(HoldKeyIntent(key="w", hold=True, reason=f"drill_hold_w gap={int(gap_pb)}"))
+            else:
+                acts.extend(self.release_move("stop_w_wide_aim"))
             return acts
 
         # Phase B: Drilling at 360° point-blank -> HARD-LOCK continuously until monster dies!
         if self.phase == DrillPhase.DRILL_ENGAGE:
+            move_stop = self.release_move("stop_w_in_drill")
             elapsed = now - self.engage_started_ts
             active_hp_bar = self._has_active_combat_hp_bar(frame)
             mob = self._resolve_locked_mob(frame, active_hp_bar)
@@ -395,9 +405,9 @@ class DrillCombatController:
                     self.phase = DrillPhase.SCAN_360
                     self.locked_mob_id = None
                     self.combat_engaged = False
-                    return self.set_drill(False, "drill_mob_killed_no_loot")
+                    return move_stop + self.set_drill(False, "drill_mob_killed_no_loot")
                 # Keep drilling through brief damage-number occlusion (e.g. '1670' covering mob for < 1.5s)
-                return self.set_drill(True, "keep_drill_confirming_kill")
+                return move_stop + self.set_drill(True, "keep_drill_confirming_kill")
 
             # Not yet combat_engaged (waiting for first hit to register)
             if mob is not None:
@@ -447,7 +457,7 @@ class DrillCombatController:
             return []
 
         # Phase C: SCAN_360 (0% looting; keep camera IDEAL_POV and sweep 360° via pure Keyboard MouseLook)
-        acts_scan = self.set_drill(False, "stop_drill_scanning")
+        acts_scan = self.release_move("stop_w_scanning") + self.set_drill(False, "stop_drill_scanning")
         pitch_step = int(self.cfg.farming.get("pov_pitch_step_dy", 45))
         if (now - self.last_pitch_fix_ts) >= 1.15:
             if frame.pov == POVClass.SKY_TOO_LOW:

@@ -315,6 +315,7 @@ def main() -> int:
     parser.add_argument("--profile", choices=["800", "1080p"], default="800")
     parser.add_argument("--epochs", type=int, default=120)
     parser.add_argument("--batch", type=int, default=16)
+    parser.add_argument("--weights", default="yolo11n.pt")
     parser.add_argument("--out-dir", default="models/openvino")
     args = parser.parse_args()
 
@@ -325,7 +326,7 @@ def main() -> int:
         onnx_1080 = Path("models/onnx_1080")
         onnx_1080.mkdir(parents=True, exist_ok=True)
         if args.task == "world":
-            m = YOLO("yolo11n.pt")
+            m = YOLO(args.weights)
             m.train(data=args.data, epochs=args.epochs, batch=args.batch, imgsz=960, rect=True, workers=0, scale=0.25, mosaic=0.5, copy_paste=0.3, hsv_v=0.35, hsv_s=0.30, fliplr=0.5, project="runs/train", name="yolo_world_1080p", exist_ok=True)
             best = YOLO(str(Path(m.trainer.save_dir) / "weights" / "best.pt"))
             ox = best.export(format="onnx", imgsz=[544, 960], opset=17, simplify=True)

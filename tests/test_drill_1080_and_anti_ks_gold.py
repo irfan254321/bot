@@ -21,6 +21,7 @@ from ryl_ai_bot.input.intents import (
     ClickIntent,
     DrillLoopIntent,
     HeartbeatIntent,
+    HoldKeyIntent,
     MouseLookIntent,
     TapKeyIntent,
 )
@@ -195,9 +196,9 @@ def test_drill_1080p_point_blank_anti_whiff_zero_loot_and_phase3_repair(tmp_path
             )
         )
         assert any(isinstance(a, MouseLookIntent) and a.dx > 0 for a in acts_close)
-        assert any(isinstance(a, TapKeyIntent) and a.key == "w" for a in acts_close)
+        assert any(isinstance(a, HoldKeyIntent) and a.key == "w" and a.hold for a in acts_close)
 
-        # 3. Once squared & chest-to-chest point-blank (cx=965, y2=615) -> starts DRILL|ON|50 + Heartbeat!
+        # 3. Once squared & chest-to-chest point-blank (cx=965, y2=615) -> releases W and starts DRILL|ON|50 + Heartbeat!
         mob_pb = Detection(WorldClass.MOB_TARGET.value, 0.92, BBox(920, 460, 1010, 615), track_id=31, hp_ratio_est=1.0)
         acts_drill = hfsm.step(
             PerceptionFrame(
@@ -209,6 +210,8 @@ def test_drill_1080p_point_blank_anti_whiff_zero_loot_and_phase3_repair(tmp_path
             )
         )
         assert hfsm.combat.phase == DrillPhase.DRILL_ENGAGE
+        assert hfsm.combat.holding_close_w is False
+        assert any(isinstance(a, HoldKeyIntent) and a.key == "w" and not a.hold for a in acts_drill)
         assert hfsm.combat.drill_active is True
         assert any(isinstance(a, DrillLoopIntent) and a.enabled and a.gap_ms == 50 for a in acts_drill)
         assert any(isinstance(a, HeartbeatIntent) for a in acts_drill)
@@ -428,3 +431,50 @@ def test_drill_360_rear_contact_hard_lock_until_kill_and_native_4px_hp_bar(tmp_p
     f_b = pipe.process(im_w2_b, now=50.5, state=BotState.FARM_MOUSE, skip_ui=True)
     assert len(f_a.find_world(WorldClass.MOB_HP_BAR)) >= 1
     assert len(f_b.find_world(WorldClass.MOB_HP_BAR)) >= 1
+
+
+def test_win32_direct_driver_boot_wasd_and_ocr_328_guard():
+    from ryl_ai_bot.input.win32_direct import SCANCODES, Win32DirectInputDriver
+    from ryl_ai_bot.perception.hud_reader import CoordKalman2D
+
+    cfg = load_config("config/drill_1920x1080.yaml")
+    assert cfg.raw.get("input", {}).get("backend") == "win32_direct"
+    assert SCANCODES["w"] == 0x11 and SCANCODES["space"] == 0x39
+
+    # 1. Zero-AHK Win32DirectInputDriver holds/releases scancodes & manages Drill thread event cleanly
+    drv = Win32DirectInputDriver(cfg, dry_run=True)
+    assert drv.execute(HoldKeyIntent(key="w", hold=True, reason="test_hold"))
+    assert "w" in drv._held_keys
+    drv.release_all()
+    assert drv._held_keys == set()
+    assert drv.execute(DrillLoopIntent(enabled=True, gap_ms=50, reason="test_drill"))
+    assert drv._drill_event.is_set()
+    assert drv.execute(HeartbeatIntent(reason="hb"))
+    assert drv.execute(DrillLoopIntent(enabled=False, reason="stop"))
+    assert not drv._drill_event.is_set()
+    drv.emergency_stop()
+    assert drv.killed_by_hotkey is True
+
+    # 2. Boot WASD -> immediately enters Keyboard Mode with W tap (0 ESC probes!) and stays locked to Keyboard
+    nav = NavigationController(cfg)
+    assert nav.known_interface_mode is None
+    boot_acts = nav.ensure_mode("keyboard", 1.0, PerceptionFrame(timestamp=1.0))
+    assert nav.known_interface_mode == "keyboard"
+    assert any(isinstance(a, TapKeyIntent) and a.key == "w" and a.reason == "boot_wasd_ensure_keyboard" for a in boot_acts)
+    assert not any(getattr(a, "key", None) == "esc" for a in boot_acts)
+    # Spurious mouse banner must NEVER unlock Keyboard Mode when lock_keyboard_mode=true
+    for i in range(4):
+        nav.observe_frame(
+            PerceptionFrame(
+                timestamp=2.0 + i * 0.2,
+                ui_detections=[Detection("banner_mode_mouse", 0.99, BBox(661, 109, 1220, 168))],
+            )
+        )
+    assert nav.known_interface_mode == "keyboard"
+
+    # 3. Single-frame OCR truncated 4-digit Y typo (3288 -> 328) MUST be ignored by CoordKalman2D!
+    kal = CoordKalman2D()
+    r1 = kal.update(CoordReading(1239.0, 3288.0, 0.98), now=10.0)
+    assert r1 is not None and int(r1.y) == 3288
+    r_typo = kal.update(CoordReading(1239.0, 328.0, 0.95), now=10.2)
+    assert r_typo is not None and r_typo.is_predicted and r_typo.y > 3200.0

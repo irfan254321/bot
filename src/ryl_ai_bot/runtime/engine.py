@@ -16,6 +16,7 @@ from ryl_ai_bot.db.database import BotDatabase
 from ryl_ai_bot.drill.combat_drill import DrillPhase
 from ryl_ai_bot.drill.drill_hfsm import DrillHFSM
 from ryl_ai_bot.input.ahk_client import AhkBridgeClient, InputDriver, MockInputDriver
+from ryl_ai_bot.input.win32_direct import Win32DirectInputDriver
 from ryl_ai_bot.models import BotState, PerceptionFrame, Point2D, WorldClass
 from ryl_ai_bot.perception.capture import FrameCapture, WindowGuard
 from ryl_ai_bot.perception.pipeline import PerceptionPipeline
@@ -38,7 +39,6 @@ class BotRuntimeEngine:
         self.cfg = cfg
         self.db = db or BotDatabase(cfg.database["path"])
         self.live = live
-        self.driver: InputDriver = driver or (AhkBridgeClient(cfg) if live else MockInputDriver(cfg))
         self.capture = FrameCapture(
             width=int(cfg.vm_display.get("width", 800)),
             height=int(cfg.vm_display.get("height", 600)),
@@ -47,6 +47,14 @@ class BotRuntimeEngine:
             process_aliases=list(cfg.vm_display.get("process_aliases", [])),
             title_aliases=list(cfg.vm_display.get("title_aliases", [])),
         )
+        if driver is not None:
+            self.driver: InputDriver = driver
+        elif not live:
+            self.driver = MockInputDriver(cfg)
+        elif str(cfg.raw.get("input", {}).get("backend", "ahk")).strip().lower() == "win32_direct":
+            self.driver = Win32DirectInputDriver(cfg, is_focused_fn=self.window_guard.is_game_focused)
+        else:
+            self.driver = AhkBridgeClient(cfg)
         self.perception = PerceptionPipeline(cfg)
         self.hfsm: BotHFSM = DrillHFSM(cfg, self.db) if cfg.bot_mode == "drill" else BotHFSM(cfg, self.db)
         self._running = False
@@ -289,10 +297,11 @@ class BotRuntimeEngine:
                 BotState.TOWN_DECIDER,
                 BotState.TRAVEL_WASD_TO_SPOT,
                 BotState.MAINTENANCE_WALK_MERCHANT,
-                BotState.FARM_MOUSE,
             ):
                 self.perception.hud_ocr.kalman.arm_teleport_jump()
                 self.perception.tracker.reset()
+                self.perception.reset_pov_cache()
+            elif self.hfsm.state == BotState.FARM_MOUSE:
                 self.perception.reset_pov_cache()
         for intent in intents:
             if self._is_killed() or self.hfsm.paused:
@@ -347,8 +356,8 @@ class BotRuntimeEngine:
         return intents
 
     def run(self, max_ticks: int | None = None) -> None:
-        if self.live and isinstance(self.driver, AhkBridgeClient):
-            self.driver.start()
+        if self.live and hasattr(self.driver, "start"):
+            self.driver.start()  # type: ignore[attr-defined]
         self._running = True
         ticks = 0
         logger.info("BotRuntimeEngine started (live=%s, session=%s)", self.live, self.hfsm.session_id)
