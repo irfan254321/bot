@@ -80,6 +80,10 @@ class BotConfig:
         return str(self.raw.get("bot_mode", "mouse_farm")).strip().lower()
 
     @property
+    def is_drill_mode(self) -> bool:
+        return self.bot_mode == "drill"
+
+    @property
     def screen_width(self) -> int:
         return max(320, int(self.vm_display.get("width", 800)))
 

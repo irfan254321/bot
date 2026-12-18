@@ -8,7 +8,7 @@ from ryl_ai_bot.brain.navigation_wasd import NavigationController
 from ryl_ai_bot.config import BotConfig
 from ryl_ai_bot.db.database import BotDatabase
 from ryl_ai_bot.input.intents import ActionIntent, ClickIntent, MmbPitchIntent, MmbYawIntent, MouseLookIntent, NpcClickIntent, TapKeyIntent
-from ryl_ai_bot.models import PerceptionFrame, Point2D, POVClass, UIClass, WorldClass
+from ryl_ai_bot.models import Detection, PerceptionFrame, Point2D, POVClass, UIClass, WorldClass
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +48,7 @@ class TownMaintenanceController:
         self.rewalk_attempt_used: bool = False
         self.merchant_find_misses: int = 0
         self.teleport_find_misses: int = 0
+        self.locked_merchant_cx: float | None = None
 
     def reset_maintenance(self, trigger_reason: str = "timer_3h", keep_rewalk_flag: bool = False) -> None:
         self.last_action_ts = -999.0
@@ -71,6 +72,7 @@ class TownMaintenanceController:
         self.need_abort_to_teleporter = False
         self.need_rewalk_merchant = False
         self.merchant_find_misses = 0
+        self.locked_merchant_cx = None
         if not keep_rewalk_flag:
             self.rewalk_attempt_used = False
             self.trigger_reason = trigger_reason
@@ -160,6 +162,45 @@ class TownMaintenanceController:
             return self.nav.steer_toward(coords, next_pt, next_name, frame.timestamp, next_r, frame=frame)
         return (intents, arrived and is_last)
 
+    def _trade_row_click_xy(self, trade_det: Detection) -> tuple[int, int]:
+        """Target the lower 'Trade/Store' row inside a 2-row Talk/Trade popup (never row 1 'Talk')."""
+        b = trade_det.bbox
+        tx = int(round(b.cx))
+        if self.cfg.screen_width >= 1400:
+            if b.height > 52.0:
+                # 60px template-padded popup (y ~ 266..329; popup border 270..312, 'Trade' row 292..309)
+                ty = int(round(min(b.y2 - 10.0, b.y1 + 36.0)))
+            elif b.height >= 35.0:
+                # Tight 2-row Talk/Trade popup (y ~ 270..313; 'Talk' 271..291, 'Trade' 292..309 -> y ~ 302)
+                ty = int(round(b.y1 + b.height * 0.74))
+            else:
+                ty = int(round(b.cy))
+        else:
+            if b.height >= 32.0:
+                ty = int(round(b.y1 + b.height * 0.74))
+            else:
+                ty = int(round(b.cy))
+        return (tx, ty)
+
+    def _select_merchant_npc(self, frame: PerceptionFrame) -> Detection | None:
+        """Keep locked onto one Merchant NPC instead of ping-ponging between side-by-side merchants."""
+        candidates = frame.find_world(WorldClass.NPC_MERCHANT)
+        if not candidates:
+            return None
+        near = [c for c in candidates if c.bbox.height >= (48.0 * self.cfg.scale_y)]
+        pool = near if near else candidates
+        if self.locked_merchant_cx is not None:
+            locked_cx = self.locked_merchant_cx
+            matches = [c for c in pool if abs(c.bbox.cx - locked_cx) <= (130.0 * self.cfg.scale_x)]
+            if matches:
+                chosen = min(matches, key=lambda c: abs(c.bbox.cx - locked_cx))
+                self.locked_merchant_cx = chosen.bbox.cx
+                return chosen
+        cx_mid = self.cfg.screen_width * 0.5
+        chosen = min(pool, key=lambda c: abs(c.bbox.cx - cx_mid))
+        self.locked_merchant_cx = chosen.bbox.cx
+        return chosen
+
     def step_open_merchant(self, frame: PerceptionFrame) -> tuple[list[ActionIntent], bool]:
         """Hover-Settle Click NPC -> Handle accidental Talk OK/Enter -> Click Trade/Store."""
         now = frame.timestamp
@@ -198,11 +239,18 @@ class TownMaintenanceController:
         if (now - self.last_action_ts) < 0.75:
             return ([], False)
 
-        # Accidental 'Talk' popup -> dismiss with OK (closing dialog hides cursor, so re-arm 1x Tab if needed)
+        # Accidental 'Talk' popup -> dismiss cleanly (Enter on 1080p Drill without Tab toggle; OK click on VM)
         talk_ok = frame.best_ui(UIClass.DIALOG_OK_BTN)
         if talk_ok is not None:
             self.merchant_find_misses = 0
             self.last_action_ts = now
+            if self.cfg.is_drill_mode:
+                self.ui_menu_click_retries = 0
+                self.merchant_tab_sent = False
+                return (
+                    [TapKeyIntent(key="enter", hold_ms=45, reason="dismiss_merchant_talk_enter")],
+                    False,
+                )
             self.ui_menu_click_retries += 1
             tab_prefix: list[ActionIntent] = []
             if self.nav.known_interface_mode == "keyboard" and (
@@ -225,11 +273,27 @@ class TownMaintenanceController:
                 False,
             )
 
-        # Trade/Store menu visible -> click it (re-arm Tab if cursor is missing after 3 failed menu clicks)
+        # Trade/Store menu visible -> click exact lower 'Trade' row (never toggle Tab off while popup is open in Drill!)
         trade_btn = frame.best_ui(UIClass.MENU_NPC_TRADE)
         if trade_btn is not None:
             self.merchant_find_misses = 0
             self.last_action_ts = now
+            tx, ty = self._trade_row_click_xy(trade_btn)
+            if self.cfg.is_drill_mode:
+                self.merchant_tab_sent = True
+                self.ui_menu_click_retries = 0
+                return (
+                    [
+                        ClickIntent(
+                            x=tx,
+                            y=ty,
+                            button="left",
+                            allow_ui_zone=True,
+                            reason="click_merchant_trade",
+                        )
+                    ],
+                    False,
+                )
             self.ui_menu_click_retries += 1
             tab_prefix = []
             if self.nav.known_interface_mode == "keyboard" and (
@@ -242,8 +306,8 @@ class TownMaintenanceController:
                 tab_prefix
                 + [
                     ClickIntent(
-                        x=int(trade_btn.bbox.cx),
-                        y=int(trade_btn.bbox.cy),
+                        x=tx,
+                        y=ty,
                         button="left",
                         allow_ui_zone=True,
                         reason="click_merchant_trade",
@@ -254,21 +318,37 @@ class TownMaintenanceController:
 
         self.ui_menu_click_retries = 0
 
+        m_xy = self.cfg.navigation["general_merchant"]
+        dist_merchant = (
+            Point2D(frame.coords.x, frame.coords.y).distance_to(Point2D(float(m_xy[0]), float(m_xy[1])))
+            if frame.coords is not None
+            else 999.0
+        )
+        close_range_limit = max(5.5, float(self.cfg.navigation.get("merchant_arrival_radius", 3.5)) + 2.0)
+        cx_mid = self.cfg.screen_width * 0.5
+        is_hd = self.cfg.screen_width >= 1400
+
         # Detect General Items Merchant 3D body directly via yolo_world: press Tab 1x ONCE, then click NPC!
-        npc = frame.best_world(WorldClass.NPC_MERCHANT)
+        npc = self._select_merchant_npc(frame)
         if npc is not None:
             self.merchant_find_misses = 0
             self.last_action_ts = now
             self.npc_retries += 1
-            # Closed-loop step-closer: in Keyboard Mode clicking an out-of-range NPC will NOT auto-walk closer,
-            # so on retries #3/#6/#9 aim toward the NPC and step forward with W!
-            if self.npc_retries in (3, 6, 9):
+            already_close_and_clear = (
+                self.cfg.is_drill_mode
+                and dist_merchant <= close_range_limit
+                and npc.bbox.height >= (48.0 * self.cfg.scale_y)
+                and abs(npc.bbox.cx - cx_mid) <= (320.0 * self.cfg.scale_x)
+            )
+            # Only step closer or rotate angle if genuinely out of range (never pace/spin like a bot when already standing at NPC!)
+            if not already_close_and_clear and self.npc_retries in (3, 6, 9):
                 step_acts: list[ActionIntent] = []
-                cx_mid = self.cfg.screen_width * 0.5
                 sy_mid = int(round(220.0 * self.cfg.scale_y))
                 err_px = npc.bbox.cx - cx_mid
                 if abs(err_px) > (48.0 * self.cfg.scale_x):
-                    yaw_dx = int(max(-int(round(85.0 * self.cfg.scale_x)), min(int(round(85.0 * self.cfg.scale_x)), round(err_px * 0.50))))
+                    yaw_gain = 0.10 if is_hd else 0.50
+                    max_yaw = 60 if is_hd else int(round(85.0 * self.cfg.scale_x))
+                    yaw_dx = int(max(-max_yaw, min(max_yaw, round(err_px * yaw_gain))))
                     if abs(yaw_dx) >= 6:
                         if self.nav.known_interface_mode == "keyboard" and not self.merchant_tab_sent:
                             step_acts.append(
@@ -297,19 +377,21 @@ class TownMaintenanceController:
                     )
                 )
                 return (step_acts, False)
-            if self.npc_retries in (5, 11):
+            if not already_close_and_clear and self.npc_retries in (5, 11):
                 sx_mid = int(round(400.0 * self.cfg.scale_x))
                 sy_mid = int(round(220.0 * self.cfg.scale_y))
+                rot_dx = 60 if is_hd else int(round(65.0 * self.cfg.scale_x))
                 return (
-                    [MmbYawIntent(dx=int(round(65.0 * self.cfg.scale_x)), sx=sx_mid, sy=sy_mid, steps=4, reason=f"rotate_clear_merchant_angle#{self.npc_retries}")],
+                    [MmbYawIntent(dx=rot_dx, sx=sx_mid, sy=sy_mid, steps=4, reason=f"rotate_clear_merchant_angle#{self.npc_retries}")],
                     False,
                 )
-            spiral_offsets = [(0, 0), (0, -8), (8, 0), (-8, 0), (0, 8)]
+            spiral_offsets = [(0, 0), (0, -6), (6, 0), (-6, 0), (0, 6)] if already_close_and_clear else [(0, 0), (0, -8), (8, 0), (-8, 0), (0, 8)]
             ox, oy = spiral_offsets[(self.npc_retries - 1) % len(spiral_offsets)]
             torso_y = int(round(npc.bbox.y1 + npc.bbox.height * 0.60))
             tab_prefix: list[ActionIntent] = []
+            need_rearm_tab = (self.npc_retries == 8) if already_close_and_clear else (self.npc_retries > 0 and self.npc_retries % 7 == 0)
             if self.nav.known_interface_mode == "keyboard" and (
-                not self.merchant_tab_sent or (self.npc_retries > 0 and self.npc_retries % 7 == 0)
+                not self.merchant_tab_sent or need_rearm_tab
             ):
                 self.merchant_tab_sent = True
                 tab_prefix.append(TapKeyIntent(key="tab", hold_ms=55, reason="tap_tab_once_merchant"))
@@ -345,15 +427,15 @@ class TownMaintenanceController:
                     return ([MouseLookIntent(dx=0, dy=pitch_step, steps=4, reason="town_merchant_pov_down")], False)
                 return ([MmbPitchIntent(dy=pitch_step, sx=sx_mid, sy=sy_mid, steps=5, reason="town_merchant_pov_down")], False)
 
-        # Rotate camera slightly if merchant is off-screen or blocked by players/tree trunk
+        # Rotate camera gently if merchant is off-screen (skip backward S steps when already at merchant plaza in Drill Mode!)
         self.last_action_ts = now
         self.merchant_find_misses += 1
-        if self.merchant_find_misses % 8 == 0:
+        if not (self.cfg.is_drill_mode and dist_merchant <= close_range_limit) and self.merchant_find_misses % 8 == 0:
             return (
                 [TapKeyIntent(key="s", hold_ms=320, reason=f"unocclude_merchant_step_back#{self.merchant_find_misses}")],
                 False,
             )
-        yaw_find = int(round(75.0 * self.cfg.scale_x))
+        yaw_find = 65 if is_hd else int(round(75.0 * self.cfg.scale_x))
         if use_mouselook:
             return ([MouseLookIntent(dx=yaw_find, dy=0, steps=4, reason="find_merchant_mouselook")], False)
         return ([MmbYawIntent(dx=yaw_find, sx=sx_mid, sy=sy_mid, steps=4, reason="find_merchant_yaw")], False)

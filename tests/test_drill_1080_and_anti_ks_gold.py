@@ -630,3 +630,119 @@ def test_daytime_pov_sky_band_guard_and_point_blank_intercept():
     )
     assert ctrl.drill_active is True
     assert not any(isinstance(a, DrillLoopIntent) and not a.enabled for a in acts_bar_flicker)
+
+
+def test_1080p_merchant_trade_row_precision_and_spot_arrival_first_hit_advance(tmp_path: Path):
+    import cv2
+    from ryl_ai_bot.models import UIClass
+    from ryl_ai_bot.perception.pipeline import PerceptionPipeline
+
+    cfg = load_config("config/drill_1920x1080.yaml")
+    db = BotDatabase(tmp_path / "fix_verify.sqlite3")
+    try:
+        hfsm = DrillHFSM(cfg, db)
+        hfsm.nav.known_interface_mode = "keyboard"
+        hfsm.transition(BotState.MAINTENANCE_OPEN_MERCHANT, 10.0)
+
+        # 1. Merchant precision: locks onto centered merchant (cx=970) over higher-conf side merchant (cx=1142),
+        #    and across 6 retries emits ZERO W-steps, ZERO MmbYaw camera spins, and ZERO backward S-steps!
+        armor_npc = Detection(WorldClass.NPC_MERCHANT.value, 0.90, BBox(933, 422, 1006, 550))
+        weapon_npc = Detection(WorldClass.NPC_MERCHANT.value, 0.94, BBox(1103, 516, 1178, 645))
+        for i in range(6):
+            acts = hfsm.step(
+                PerceptionFrame(
+                    timestamp=11.0 + i * 0.9,
+                    coords=CoordReading(1098, 2646, 0.99),
+                    world_detections=[weapon_npc, armor_npc],
+                )
+            )
+            assert not any(isinstance(a, TapKeyIntent) and a.key in ("w", "s") for a in acts)
+            assert not any("rotate_clear_merchant_angle" in a.reason for a in acts)
+            npc_clicks = [a for a in acts if a.reason.startswith("hover_click_merchant")]
+            assert len(npc_clicks) == 1 and abs(npc_clicks[0].x - 970) <= 10
+
+        # 2. All 3 MENU_NPC_TRADE bbox shapes (2-row 270..313, 60px padded 266..329, single-row 291..318)
+        #    plus real U1_npc_dialogs screenshots MUST click inside 'Trade' row (y=293..308, NEVER 'Talk' y<=291)
+        #    and NEVER press Tab while the popup is open!
+        for idx, box in enumerate(
+            [
+                BBox(1019.1, 270.1, 1074.3, 313.6),
+                BBox(1018.5, 266.0, 1076.7, 329.3),
+                BBox(1019.9, 291.0, 1071.8, 318.5),
+            ]
+        ):
+            acts_tr = hfsm.step(
+                PerceptionFrame(
+                    timestamp=20.0 + idx * 1.0,
+                    coords=CoordReading(1098, 2646, 0.99),
+                    ui_detections=[Detection(UIClass.MENU_NPC_TRADE.value, 0.92, box)],
+                )
+            )
+            assert not any(isinstance(a, TapKeyIntent) and a.key == "tab" for a in acts_tr)
+            clicks = [a for a in acts_tr if isinstance(a, ClickIntent) and a.reason == "click_merchant_trade"]
+            assert len(clicks) == 1 and 293 <= clicks[0].y <= 308
+
+        pipe = PerceptionPipeline(cfg)
+        for u1_name in ("U1_npc_dialogs_1797578074704.png", "U1_npc_dialogs_1797578080882.png"):
+            u1_png = Path("dataset/raw_1920x1080/U1_npc_dialogs") / u1_name
+            bgr = cv2.imread(str(u1_png))
+            assert bgr is not None
+            ui_dets = [d for d in pipe.detect_ui_verified(bgr) if d.label == UIClass.MENU_NPC_TRADE.value]
+            assert ui_dets, f"MENU_NPC_TRADE not detected on {u1_png.name}"
+            for det in ui_dets:
+                _, ty = hfsm.maint._trade_row_click_xy(det)
+                assert 293 <= ty <= 308, f"Expected Trade row y in [293,308], got {ty} on {u1_png.name}"
+
+        # Accidental Talk dialog in 1080p Drill dismisses immediately via Enter without Tab toggle!
+        acts_talk = hfsm.step(
+            PerceptionFrame(
+                timestamp=25.0,
+                coords=CoordReading(1098, 2646, 0.99),
+                ui_detections=[Detection(UIClass.DIALOG_OK_BTN.value, 0.92, BBox(920, 540, 1000, 570))],
+            )
+        )
+        assert any(isinstance(a, TapKeyIntent) and a.key == "enter" and a.reason == "dismiss_merchant_talk_enter" for a in acts_talk)
+        assert not any(isinstance(a, TapKeyIntent) and a.key == "tab" for a in acts_talk)
+
+        # 3. Spot Arrival Air-Drilling Fix (06-13-36.mp4 distant hill Minotaurs y2=510..517):
+        #    MUST hold W to walk closer instead of stopping 15m early, and reject untouched far full-HP bars!
+        ctrl = DrillCombatController(cfg)
+        far_pack_a = Detection(WorldClass.MOB_TARGET.value, 0.92, BBox(998, 317, 1199, 517), track_id=41)
+        far_pack_b = Detection(WorldClass.MOB_TARGET.value, 0.91, BBox(943, 286, 1142, 510), track_id=42)
+        far_full_bar = Detection(WorldClass.MOB_HP_BAR.value, 0.85, BBox(1065, 298, 1133, 302))  # 68px untouched far bar
+        assert ctrl._mob_body_gap_px(far_pack_a) > 18.0
+        assert ctrl._mob_body_gap_px(far_pack_b) > 18.0
+        assert ctrl._has_active_combat_hp_bar(PerceptionFrame(timestamp=30.0, world_detections=[far_full_bar])) is False
+
+        ctrl.step(PerceptionFrame(timestamp=30.0, pov=POVClass.IDEAL_POV, world_detections=[far_pack_a, far_pack_b, far_full_bar]))
+        assert ctrl.phase == DrillPhase.AIM_AND_CLOSE_IN
+        acts_walk_in = ctrl.step(PerceptionFrame(timestamp=30.1, pov=POVClass.IDEAL_POV, world_detections=[far_pack_a, far_pack_b, far_full_bar]))
+        assert any(isinstance(a, HoldKeyIntent) and a.key == "w" and a.hold for a in acts_walk_in)
+        assert ctrl.drill_active is False
+
+        # 4. Closed-loop First-Hit Verification: if Drill starts (y2=545 -> gap=13<=18) but 0.85s passes with zero hit,
+        #    MUST stop Drill and push W forward for 0.55s even while gap <= 18, then blacklist after 3 failed pushes!
+        ctrl.reset()
+        edge_mob = Detection(WorldClass.MOB_TARGET.value, 0.92, BBox(915, 380, 1005, 545), track_id=77)
+        assert ctrl._mob_body_gap_px(edge_mob) <= 18.0
+        ctrl.step(PerceptionFrame(timestamp=40.0, pov=POVClass.IDEAL_POV, world_detections=[edge_mob]))
+        assert ctrl.phase == DrillPhase.DRILL_ENGAGE and ctrl.combat_engaged is False
+
+        acts_push1 = ctrl.step(PerceptionFrame(timestamp=40.90, pov=POVClass.IDEAL_POV, world_detections=[edge_mob]))
+        assert ctrl.phase == DrillPhase.AIM_AND_CLOSE_IN
+        assert any(isinstance(a, DrillLoopIntent) and not a.enabled and "reclose_unengaged_drill#1" in a.reason for a in acts_push1)
+        assert any(isinstance(a, HoldKeyIntent) and a.key == "w" and a.hold for a in acts_push1)
+        # During the 0.55s force-advance window (t=41.15 < 41.45), keeps holding W even though gap <= 18!
+        ctrl.step(PerceptionFrame(timestamp=41.15, pov=POVClass.IDEAL_POV, world_detections=[edge_mob]))
+        assert ctrl.phase == DrillPhase.AIM_AND_CLOSE_IN and ctrl.holding_close_w is True
+
+        # After window expires (t=41.50), re-enters DRILL_ENGAGE; 2 more unengaged timeouts blacklist track_id=77!
+        ctrl.step(PerceptionFrame(timestamp=41.50, pov=POVClass.IDEAL_POV, world_detections=[edge_mob]))
+        assert ctrl.phase == DrillPhase.DRILL_ENGAGE
+        ctrl.step(PerceptionFrame(timestamp=42.40, pov=POVClass.IDEAL_POV, world_detections=[edge_mob]))  # push #2
+        ctrl.step(PerceptionFrame(timestamp=43.00, pov=POVClass.IDEAL_POV, world_detections=[edge_mob]))  # engage #3
+        acts_abandon = ctrl.step(PerceptionFrame(timestamp=43.90, pov=POVClass.IDEAL_POV, world_detections=[edge_mob]))  # push #3 -> abandon!
+        assert any(isinstance(a, DrillLoopIntent) and not a.enabled and a.reason == "abandon_unengaged_mob" for a in acts_abandon)
+        assert 77 in ctrl.unreachable_mob_until
+    finally:
+        db.close()

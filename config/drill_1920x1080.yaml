@@ -129,9 +129,16 @@ drill:
   drill_gap_ms: 50
   drill_cycle_rest_ms: 16
   outdoor_ui_check_interval_sec: 1.5
-  # 3-phase constant Drill: calibrated linear FOV yaw (0.10*err, max 85) + continuous Drill macro
-  point_blank_gap_px: 35.0
+  # 3-phase constant Drill: calibrated 3D feet/body contact box + First-Hit Verification + continuous Drill macro
+  self_body_center_y: 588.0
+  self_body_half_w_px: 24.0
+  self_body_top_px: 30.0
+  self_body_bot_px: 34.0
+  point_blank_gap_px: 18.0
   engaged_keep_gap_px: 95.0
+  first_hit_confirm_sec: 0.85
+  reclose_advance_sec: 0.55
+  max_unengaged_pushes: 3
   engage_max_aim_err_px: 150.0
   max_acquire_gap_px: 480.0
   other_player_min_conf: 0.62

@@ -96,6 +96,13 @@ MOUSEEVENTF_RIGHTDOWN = 0x0008
 MOUSEEVENTF_RIGHTUP = 0x0010
 MOUSEEVENTF_MIDDLEDOWN = 0x0020
 MOUSEEVENTF_MIDDLEUP = 0x0040
+MOUSEEVENTF_VIRTUALDESK = 0x4000
+MOUSEEVENTF_ABSOLUTE = 0x8000
+
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
 
 
 class _MOUSEINPUT(ctypes.Structure):
@@ -245,8 +252,32 @@ class Win32DirectInputDriver:
         return True
 
     def _mouse_move_abs(self, x: int, y: int) -> None:
+        if self.dry_run:
+            return
+        u32 = ctypes.windll.user32
+        tx, ty = int(x), int(y)
+        u32.SetCursorPos(tx, ty)
+        vx = int(u32.GetSystemMetrics(SM_XVIRTUALSCREEN))
+        vy = int(u32.GetSystemMetrics(SM_YVIRTUALSCREEN))
+        vw = int(u32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
+        vh = int(u32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
+        if vw <= 1 or vh <= 1:
+            vx, vy = 0, 0
+            vw = max(2, int(u32.GetSystemMetrics(0)))
+            vh = max(2, int(u32.GetSystemMetrics(1)))
+        nx = max(0, min(65535, int(round(((tx - vx) * 65535) / max(1, vw - 1)))))
+        ny = max(0, min(65535, int(round(((ty - vy) * 65535) / max(1, vh - 1)))))
+        _send_mouse_event(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, dx=nx, dy=ny)
+
+    def _hover_settle_at(self, x: int, y: int, settle_ms: float = 55.0) -> None:
+        """Move DirectInput cursor to (x, y) and emit a micro-jiggle so Minia.exe updates UI hover state."""
+        self._mouse_move_abs(x, y)
+        self._sleep_ms(16.0)
         if not self.dry_run:
-            ctypes.windll.user32.SetCursorPos(int(x), int(y))
+            _send_mouse_event(MOUSEEVENTF_MOVE, dx=2, dy=0)
+            self._sleep_ms(14.0)
+            _send_mouse_event(MOUSEEVENTF_MOVE, dx=-2, dy=0)
+        self._sleep_ms(max(20.0, float(settle_ms)))
 
     def _mouse_rel_steps(self, dx: int, dy: int, steps: int, delay_ms: float) -> None:
         prev_x = 0
@@ -379,21 +410,21 @@ class Win32DirectInputDriver:
             if isinstance(intent, ClickIntent):
                 if not intent.allow_ui_zone and not self.cfg.is_point_clickable(intent.x, intent.y):
                     return False
-                self._mouse_move_abs(int(intent.x) + ox, int(intent.y) + oy)
-                self._sleep_ms(32.0)
+                if intent.allow_ui_zone:
+                    self._drill_event.clear()
+                self._hover_settle_at(int(intent.x) + ox, int(intent.y) + oy, settle_ms=55.0)
                 self._mouse_down_up(intent.button, True)
-                self._sleep_ms(float(max(15, intent.hold_ms)))
+                self._sleep_ms(float(max(35, intent.hold_ms)))
                 self._mouse_down_up(intent.button, False)
                 return True
 
             if isinstance(intent, DoubleClickIntent):
                 self._drill_event.clear()
                 self._release_held_unlocked()
-                self._mouse_move_abs(int(intent.x) + ox, int(intent.y) + oy)
-                self._sleep_ms(35.0)
+                self._hover_settle_at(int(intent.x) + ox, int(intent.y) + oy, settle_ms=45.0)
                 for idx in range(2):
                     self._mouse_down_up("left", True)
-                    self._sleep_ms(float(max(15, intent.hold_ms)))
+                    self._sleep_ms(float(max(25, intent.hold_ms)))
                     self._mouse_down_up("left", False)
                     if idx == 0:
                         self._sleep_ms(95.0)
