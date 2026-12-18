@@ -89,11 +89,12 @@ class NavigationController:
         self._pre_turn_heading_deg = None
         self._non_rotating_streak = 0
 
-    @staticmethod
-    def _is_valid_banner_box(det: Detection | None) -> bool:
+    def _is_valid_banner_box(self, det: Detection | None) -> bool:
         if det is None:
             return False
-        return 310.0 <= det.bbox.cx <= 490.0 and 42.0 <= det.bbox.cy <= 112.0
+        sx = self.cfg.scale_x
+        sy = self.cfg.scale_y
+        return (310.0 * sx) <= det.bbox.cx <= (490.0 * sx) and (42.0 * sy) <= det.bbox.cy <= (112.0 * sy)
 
     def observe_frame(self, frame: PerceptionFrame) -> None:
         raw_mouse = frame.best_ui(UIClass.BANNER_MODE_MOUSE)
@@ -265,13 +266,40 @@ class NavigationController:
 
     @staticmethod
     def select_forward_travel_wp_index(coords: Point2D, waypoints: list) -> int:
-        """Pick the first travel waypoint ahead (Westward) of coords so mid-route resumes never U-turn East."""
+        """Pick the next travel waypoint along the polyline (works for Westward, Northward +Y, or any direction)."""
         if not waypoints:
             return 0
-        for idx, wp in enumerate(waypoints):
-            if wp.point.x < (coords.x - 8.0):
-                return idx
-        return len(waypoints) - 1
+        if len(waypoints) == 1:
+            return 0
+
+        best_seg = 0
+        best_dist = float("inf")
+        best_t = 0.0
+        for i in range(len(waypoints) - 1):
+            a = waypoints[i].point
+            b = waypoints[i + 1].point
+            vx = b.x - a.x
+            vy = b.y - a.y
+            seg_len2 = vx * vx + vy * vy
+            if seg_len2 <= 1e-6:
+                t = 0.0
+                px, py = a.x, a.y
+            else:
+                t = max(0.0, min(1.0, ((coords.x - a.x) * vx + (coords.y - a.y) * vy) / seg_len2))
+                px = a.x + t * vx
+                py = a.y + t * vy
+            d = math.hypot(coords.x - px, coords.y - py)
+            if d < best_dist - 1e-6 or (abs(d - best_dist) <= 1e-6 and i > best_seg):
+                best_dist = d
+                best_seg = i
+                best_t = t
+
+        target_idx = best_seg + 1
+        if best_t >= 0.92 and target_idx + 1 < len(waypoints):
+            target_idx += 1
+        elif coords.distance_to(waypoints[target_idx].point) <= 12.0 and target_idx + 1 < len(waypoints):
+            target_idx += 1
+        return min(target_idx, len(waypoints) - 1)
 
     def steer_toward(
         self,

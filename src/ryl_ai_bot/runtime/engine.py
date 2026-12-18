@@ -13,6 +13,8 @@ from ryl_ai_bot.brain.combat_mouse import FarmPhase
 from ryl_ai_bot.brain.hfsm import BotHFSM
 from ryl_ai_bot.config import BotConfig
 from ryl_ai_bot.db.database import BotDatabase
+from ryl_ai_bot.drill.combat_drill import DrillPhase
+from ryl_ai_bot.drill.drill_hfsm import DrillHFSM
 from ryl_ai_bot.input.ahk_client import AhkBridgeClient, InputDriver, MockInputDriver
 from ryl_ai_bot.models import BotState, PerceptionFrame, Point2D, WorldClass
 from ryl_ai_bot.perception.capture import FrameCapture, WindowGuard
@@ -46,7 +48,7 @@ class BotRuntimeEngine:
             title_aliases=list(cfg.vm_display.get("title_aliases", [])),
         )
         self.perception = PerceptionPipeline(cfg)
-        self.hfsm = BotHFSM(cfg, self.db)
+        self.hfsm: BotHFSM = DrillHFSM(cfg, self.db) if cfg.bot_mode == "drill" else BotHFSM(cfg, self.db)
         self._running = False
         self._kill_requested = False
         self._black_frames = 0
@@ -212,6 +214,8 @@ class BotRuntimeEngine:
         if self.hfsm.state == BotState.FARM_MOUSE and self.hfsm.farm.phase in (
             FarmPhase.LOCKED_ATTACK,
             FarmPhase.LOOT_E,
+            DrillPhase.AIM_AND_CLOSE_IN,
+            DrillPhase.DRILL_ENGAGE,
         ):
             return
         if frame.coords is None and self.hfsm.state in (
@@ -240,19 +244,16 @@ class BotRuntimeEngine:
         client_origin: tuple[int, int] = (0, 0),
     ) -> list:
         want_zoom = (
-            self.hfsm.state == BotState.FARM_MOUSE
+            self.cfg.bot_mode != "drill"
+            and self.hfsm.state == BotState.FARM_MOUSE
             and self.hfsm.farm.phase in (FarmPhase.SCAN, FarmPhase.LOOT_E)
         )
         skip_mid_combat_ui = (
             self.hfsm.state == BotState.FARM_MOUSE
-            and self.hfsm.nav.known_interface_mode == "mouse"
-            and self.hfsm.farm.phase in (FarmPhase.LOCKED_ATTACK, FarmPhase.LOOT_E)
+            and self.hfsm.farm.phase in (FarmPhase.LOCKED_ATTACK, FarmPhase.LOOT_E, DrillPhase.DRILL_ENGAGE)
         )
-        zoom_focus = (
-            self.hfsm.farm.preferred_zoom_focus_xy()
-            if self.hfsm.state == BotState.FARM_MOUSE
-            else None
-        )
+        zoom_focus_fn = getattr(self.hfsm.farm, "preferred_zoom_focus_xy", None)
+        zoom_focus = zoom_focus_fn() if (callable(zoom_focus_fn) and self.hfsm.state == BotState.FARM_MOUSE) else None
         frame = self.perception.process(
             bgr=bgr,
             now=now,
@@ -386,7 +387,8 @@ class BotRuntimeEngine:
 
                 require_focus = bool(self.cfg.vm_display.get("require_focus", True))
                 if self.live and require_focus and not self.window_guard.is_game_focused():
-                    if self._had_focus or self.hfsm.auto_loot_e_active or self.hfsm.nav._holding_w:
+                    drill_on = bool(getattr(self.hfsm.farm, "drill_active", False))
+                    if self._had_focus or self.hfsm.auto_loot_e_active or drill_on or self.hfsm.nav._holding_w:
                         self.hfsm.notify_inputs_released(now)
                         self.driver.release_all()
                     self._had_focus = False
@@ -403,14 +405,15 @@ class BotRuntimeEngine:
                     self.driver.client_origin = origin
                 img = self.capture.grab_region(origin[0], origin[1])
                 if "capture" in triggers:
-                    snap_dir = Path("dataset/manual_f8")
+                    snap_dir = Path(self.cfg.database.get("dataset_capture_dir", "dataset/manual_f8"))
                     snap_dir.mkdir(parents=True, exist_ok=True)
                     import cv2
 
-                    out = snap_dir / f"vm800_{int(now * 1000)}.png"
+                    prefix = f"{self.cfg.bot_mode}_{self.cfg.screen_width}x{self.cfg.screen_height}"
+                    out = snap_dir / f"{prefix}_{int(now * 1000)}.png"
                     cv2.imwrite(str(out), img.bgr)
                     beep_cue(1320, 70)
-                    logger.info("Saved 800x600 snapshot: %s", out)
+                    logger.info("Saved %dx%d snapshot: %s", self.cfg.screen_width, self.cfg.screen_height, out)
 
                 self.step_once(img.bgr, now, client_origin=origin)
                 if self._is_killed():
@@ -437,7 +440,7 @@ class BotRuntimeEngine:
             self.db.end_session(
                 session_id=self.hfsm.session_id,
                 total_kills=self.hfsm.farm.total_kills,
-                total_loot_presses=self.hfsm.farm.total_loot_presses,
+                total_loot_presses=int(getattr(self.hfsm.farm, "total_loot_presses", 0)),
                 leash_recoveries=self.hfsm.leash_recoveries,
             )
             self.db.close()

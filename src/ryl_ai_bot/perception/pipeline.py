@@ -152,7 +152,11 @@ class PerceptionPipeline:
             min_confidence=float(ocr_cfg["min_confidence"]),
             threads=int(ocr_cfg["threads"]),
         )
-        self.tracker = ByteTracker()
+        f_cfg = cfg.farming
+        self.tracker = ByteTracker(
+            full_hp_bar_width_px=float(f_cfg.get("full_hp_bar_width_px", 64.0 * cfg.scale_x)),
+            screen_scale=cfg.scale_x,
+        )
         self.cursor_detector = GauntletCursorDetector()
         self._last_pov_check_ts = -999.0
         self._cached_pov: tuple[POVClass, float] = (POVClass.UNKNOWN, 0.0)
@@ -174,11 +178,13 @@ class PerceptionPipeline:
         base_conf = float(self.cfg.models["yolo_ui"]["conf_threshold"])
         verified_ui: list[Detection] = []
         banner_labels = (UIClass.BANNER_MODE_KEYBOARD.value, UIClass.BANNER_MODE_MOUSE.value)
+        sx = self.cfg.scale_x
+        sy = self.cfg.scale_y
         for det in raw_ui:
             if det.label not in banner_labels:
                 verified_ui.append(det)
                 continue
-            if not (310.0 <= det.bbox.cx <= 490.0 and 42.0 <= det.bbox.cy <= 112.0):
+            if not ((310.0 * sx) <= det.bbox.cx <= (490.0 * sx) and (42.0 * sy) <= det.bbox.cy <= (112.0 * sy)):
                 continue
             mode = verify_mode_banner_crop(bgr, det.bbox)
             if mode == "keyboard":
@@ -238,7 +244,12 @@ class PerceptionPipeline:
             raw_world = self.yolo_world.detect(bgr)
             if want_zoom_loot:
                 yw_cfg = self.cfg.models["yolo_world"]
-                p_center = tuple(self.cfg.farming.get("player_center", [400, 312]))
+                p_center = tuple(
+                    self.cfg.farming.get(
+                        "player_center",
+                        [int(round(400 * self.cfg.scale_x)), int(round(312 * self.cfg.scale_y))],
+                    )
+                )
                 focus_xy = zoom_focus_xy if zoom_focus_xy is not None else (int(p_center[0]), int(p_center[1]))
                 crop_hw = tuple(yw_cfg.get("zoom_crop_size", [360, 520]))
                 zoom_bags = self.yolo_world.detect_zoom_crop(

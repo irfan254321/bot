@@ -92,3 +92,14 @@ class ReleaseAllIntent(ActionIntent):
 @dataclass(slots=True)
 class AutoLootEIntent(ActionIntent):
     enabled: bool = True
+
+
+@dataclass(slots=True)
+class DrillLoopIntent(ActionIntent):
+    enabled: bool = True
+    gap_ms: int = 50
+
+
+@dataclass(slots=True)
+class HeartbeatIntent(ActionIntent):
+    pass

@@ -312,12 +312,44 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Host PC YOLO11n Training & OpenVINO Export")
     parser.add_argument("--task", choices=["world", "ui", "ocr", "pov"], required=True)
     parser.add_argument("--data", required=True, help="Path to Ultralytics dataset YAML (or root dir for pov)")
+    parser.add_argument("--profile", choices=["800", "1080p"], default="800")
     parser.add_argument("--epochs", type=int, default=120)
     parser.add_argument("--batch", type=int, default=16)
     parser.add_argument("--out-dir", default="models/openvino")
     args = parser.parse_args()
 
     out_dir = Path(args.out_dir)
+    if args.profile == "1080p":
+        from ultralytics import YOLO
+
+        onnx_1080 = Path("models/onnx_1080")
+        onnx_1080.mkdir(parents=True, exist_ok=True)
+        if args.task == "world":
+            m = YOLO("yolo11n.pt")
+            m.train(data=args.data, epochs=args.epochs, batch=args.batch, imgsz=960, rect=True, scale=0.25, mosaic=0.5, copy_paste=0.3, hsv_v=0.35, hsv_s=0.30, fliplr=0.5, project="runs/train", name="yolo_world_1080p", exist_ok=True)
+            best = YOLO(str(Path(m.trainer.save_dir) / "weights" / "best.pt"))
+            ox = best.export(format="onnx", imgsz=[544, 960], opset=17, simplify=True)
+            shutil.copy2(ox, onnx_1080 / "yolo_world_1080.onnx")
+        elif args.task == "ui":
+            m = YOLO("yolo11n.pt")
+            m.train(data=args.data, epochs=args.epochs, batch=args.batch, imgsz=640, rect=True, fliplr=0.0, scale=0.15, mosaic=0.0, project="runs/train", name="yolo_ui_1080p", exist_ok=True)
+            best = YOLO(str(Path(m.trainer.save_dir) / "weights" / "best.pt"))
+            ox = best.export(format="onnx", imgsz=[384, 640], opset=17, simplify=True)
+            shutil.copy2(ox, onnx_1080 / "yolo_ui_1080.onnx")
+        elif args.task == "ocr":
+            train_hud_ocr(args.data, args.epochs, out_dir, batch=args.batch)
+            best_pt = Path("runs/train/hud_ocr_digits/weights/best.pt")
+            if best_pt.exists():
+                ox = YOLO(str(best_pt)).export(format="onnx", imgsz=[96, 320], opset=17, simplify=True)
+                shutil.copy2(ox, onnx_1080 / "hud_ocr_1080.onnx")
+        elif args.task == "pov":
+            train_pov_cnn(args.data, args.epochs, out_dir)
+            pov_src = Path("models/onnx/pov_pitch.onnx")
+            if pov_src.exists():
+                shutil.copy2(pov_src, onnx_1080 / "pov_pitch_1080.onnx")
+        print(f"1080p Export complete -> {onnx_1080}")
+        return 0
+
     if args.task == "world":
         train_yolo_world(args.data, args.epochs, out_dir, batch=args.batch)
     elif args.task == "ui":

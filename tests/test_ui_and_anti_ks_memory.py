@@ -120,4 +120,4 @@ def test_studio_ui_is_compact_for_800x600_and_refreshes(tmp_path: Path):
         app._refresh_history()
         assert app.running is False
     finally:
-        app.root.destroy()
+        app.on_close()

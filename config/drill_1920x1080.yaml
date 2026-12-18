@@ -1,0 +1,109 @@
+# Main Windows 1920x1080 Drill Mode Profile (Space + Left-Click Loop, 0% Pick Item, Phase 1-3)
+# Inherits shared city town maintenance & safety foundations from bot_800x600.yaml via `extends`.
+
+extends: "bot_800x600.yaml"
+bot_mode: "drill"
+
+vm_display:
+  width: 1920
+  height: 1080
+  require_focus: true
+  safe_horizon_min_y: 260
+  # Provisional 1920x1080 HUD masks (auto-calibrated cleanly from 1080p screenshots in Stage B)
+  hud_exclusion_masks:
+    minimap_and_bars: [0, 0, 420, 260]
+    chat_and_skillbar: [560, 840, 1920, 1080]
+    bottom_right_counts: [1740, 640, 1920, 760]
+  adaptive_fps:
+    farming_hz: 12.0
+    travel_hz: 8.0
+    town_ui_hz: 5.0
+    wait_hz: 2.0
+
+models:
+  yolo_world:
+    path: "models/onnx_1080/yolo_world_1080.onnx"
+    imgsz: [544, 960]   # 16:9 native aspect aligned for 1920x1080
+    conf_threshold: 0.40
+    mob_hp_bar_conf: 0.30
+    player_conf: 0.35
+    npc_conf: 0.45
+    iou_threshold: 0.45
+    threads: 2
+    zoom_crop_size: [540, 960]
+  yolo_ui:
+    path: "models/onnx_1080/yolo_ui_1080.onnx"
+    imgsz: [384, 640]   # 16:9 stride-32
+    conf_threshold: 0.45
+    iou_threshold: 0.45
+    threads: 1
+  pov_pitch_cnn:
+    path: "models/onnx_1080/pov_pitch_1080.onnx"
+    imgsz: [120, 160]
+    conf_threshold: 0.62
+    threads: 1
+  hud_ocr_ai:
+    path: "models/onnx_1080/hud_ocr_1080.onnx"
+    # Placeholder 1080p ROIs — calibrated automatically from F8 dataset captures in Stage B
+    coords_roi: [8, 220, 220, 260]
+    gold_fallback_roi: [1200, 1030, 1580, 1080]
+    gold_extra_rois:
+      - [1200, 1030, 1580, 1080]
+      - [1200, 955, 1580, 995]
+    upscale_factor: 3
+    min_confidence: 0.55
+    threads: 1
+
+database:
+  path: "data/drill_state.sqlite3"
+  hard_negative_dir: "dataset/hard_negatives_1080"
+  dataset_capture_dir: "dataset/raw_1920x1080"
+
+navigation:
+  # Placeholder Northward (+Y) spot coordinates after Teleport — will be calibrated exactly from user's video in Stage B!
+  spot_center: [1408.0, 2050.0]
+  leash_radius: 70.0
+  hard_leash_radius: 125.0
+  leash_return_radius: 24.0
+  leash_monster_resume_radius: 45.0
+  travel_waypoints:
+    - name: teleport_gate
+      x: 1408.0
+      y: 1778.0
+    - name: north_path_1
+      x: 1408.0
+      y: 1915.0
+    - name: drill_spot_center
+      x: 1408.0
+      y: 2050.0
+
+farming:
+  player_center: [960, 562]       # Center character on 1920x1080
+  self_ignore_radius_px: 130.0
+  anti_ks_player_radius_px: 360.0
+  anti_ks_clearly_wounded_hp: 0.86
+  full_hp_bar_width_px: 128.0
+  min_mob_click_y: 385.0
+  min_horizon_mob_height: 75.0
+  min_other_player_height_px: 45.0
+  pov_pitch_step_dy: 78
+  weather_mode: "day"             # Lock bright daytime weather (/setweather 11) in Main Windows
+  weather_command: "/setweather 11"
+  weather_night_luma_threshold: 38.0
+  weather_refresh_cooldown_sec: 45.0
+
+drill:
+  drill_gap_ms: 50                # Macro timing: Space -> 50ms -> Left Click
+  point_blank_dist_px: 172.0      # Must step W until chest-to-chest on 1920x1080 before/while drilling
+  aim_tolerance_px: 130.0
+  max_aim_yaw_px: 360
+  close_in_step_ms: 320
+  close_in_timeout_sec: 6.5
+  whiff_reposition_sec: 1.0       # If 1.0s drilling registers no hit, aim & step W forward closer
+  whiff_step_w_ms: 280
+  max_whiff_retries: 6
+  max_drill_lock_sec: 32.0
+  post_kill_wait_sec: 1.3
+  yaw_sweep_dx: 540
+  yaw_sweep_interval_sec: 0.95
+  max_idle_sweeps_before_recenter: 4

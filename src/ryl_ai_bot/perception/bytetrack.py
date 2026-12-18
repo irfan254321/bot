@@ -28,10 +28,14 @@ class ByteTracker:
         iou_threshold: float = 0.22,
         max_center_dist_px: float = 125.0,
         max_missed_frames: int = 16,
+        full_hp_bar_width_px: float = 64.0,
+        screen_scale: float = 1.0,
     ) -> None:
         self.iou_threshold = iou_threshold
-        self.max_center_dist_px = max_center_dist_px
+        self.max_center_dist_px = max_center_dist_px * max(0.5, float(screen_scale))
         self.max_missed_frames = max_missed_frames
+        self.full_hp_bar_width_px = max(24.0, float(full_hp_bar_width_px))
+        self.screen_scale = max(0.5, float(screen_scale))
         self._next_id = 1
         self._tracks: dict[int, _Track] = {}
 
@@ -102,7 +106,12 @@ class ByteTracker:
                 matched_tracks.add(tid)
 
             tr_ref = self._tracks[tid]
-            hp_est = self._attach_hp_bar(det, hp_bars) if det.label == WorldClass.MOB_TARGET.value else None
+            hp_est = self._attach_hp_bar(
+                det,
+                hp_bars,
+                full_bar_w=self.full_hp_bar_width_px,
+                scale=self.screen_scale,
+            ) if det.label == WorldClass.MOB_TARGET.value else None
             updated.append(
                 Detection(
                     label=det.label,
@@ -129,11 +138,16 @@ class ByteTracker:
         return updated + passthrough
 
     @staticmethod
-    def _attach_hp_bar(mob: Detection, hp_bars: list[Detection]) -> float | None:
-        """Associate a mob_hp_bar near/over a mob_target bounding box (full bar ~64px on 800x600)."""
+    def _attach_hp_bar(
+        mob: Detection,
+        hp_bars: list[Detection],
+        full_bar_w: float = 64.0,
+        scale: float = 1.0,
+    ) -> float | None:
+        """Associate a mob_hp_bar near/over a mob_target bounding box (handles raised bars above damage text)."""
         for bar in hp_bars:
-            horz_ok = abs(bar.bbox.cx - mob.bbox.cx) <= max(44.0, mob.bbox.width * 0.95)
+            horz_ok = abs(bar.bbox.cx - mob.bbox.cx) <= max(46.0 * scale, mob.bbox.width * 1.05)
             vert_gap = mob.bbox.y1 - bar.bbox.cy
-            if horz_ok and -55.0 <= vert_gap <= 45.0:
-                return max(0.05, min(1.0, bar.bbox.width / 64.0))
+            if horz_ok and (-58.0 * scale) <= vert_gap <= (68.0 * scale):
+                return max(0.05, min(1.0, bar.bbox.width / max(24.0, full_bar_w)))
         return None

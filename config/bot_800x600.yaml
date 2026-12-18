@@ -26,7 +26,7 @@ models:
     conf_threshold: 0.40
     gold_bag_conf: 0.14
     mob_hp_bar_conf: 0.30
-    player_conf: 0.50
+    player_conf: 0.35
     npc_conf: 0.45
     iou_threshold: 0.45
     threads: 1
@@ -163,9 +163,14 @@ farming:
   single_click_lock: true
   player_center: [400, 312]   # [x, y] on 800x600
   self_ignore_radius_px: 58.0
-  anti_ks_player_radius_px: 135.0
+  anti_ks_player_radius_px: 155.0
   anti_ks_approach_cos: 0.72
   anti_ks_min_untouched_hp: 0.94
+  anti_ks_clearly_wounded_hp: 0.86
+  foreign_loot_radius_px: 185.0
+  foreign_loot_memory_sec: 18.0
+  other_player_memory_sec: 3.5
+  full_hp_bar_width_px: 64.0
   min_mob_click_y: 214.0
   min_horizon_mob_height: 44.0
   combat_engage_confirm_sec: 3.5
