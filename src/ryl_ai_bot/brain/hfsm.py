@@ -41,6 +41,7 @@ class BotHFSM:
         self.auto_loot_e_active: bool = False
         self._last_auto_e_refresh_ts: float = -999.0
         self._kill_cmd_attempts: int = 0
+        self._durability_red_streak: int = 0
         self._corpse_confirm_streak: int = 0
         self._dead_enter_coords: Point2D | None = None
         self._dead_last_corpse_ts: float = 0.0
@@ -244,7 +245,12 @@ class BotHFSM:
             return (True, "manual_f7")
         in_backoff = frame.timestamp < self.maintenance_backoff_until
         if not in_backoff and frame.best_ui(UIClass.TOOLTIP_DURABILITY_RED) is not None:
-            return (True, "durability_red")
+            self._durability_red_streak += 1
+            if self._durability_red_streak >= 2:
+                self._durability_red_streak = 0
+                return (True, "durability_red")
+        else:
+            self._durability_red_streak = 0
         if self.cfg.buy_gold_enabled and not in_backoff:
             if frame.best_ui(UIClass.NOTICE_GOLD_OVERFLOW) is not None:
                 return (True, "gold_overflow_4b")

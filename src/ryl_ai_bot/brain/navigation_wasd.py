@@ -268,7 +268,8 @@ class NavigationController:
         center = Point2D(float(cs[0]), float(cs[1]))
         if coords.distance_to(center) <= float(self.cfg.navigation.get("city_radius", 175.0)):
             return True
-        return 880.0 <= coords.x <= 1260.0 and 2450.0 <= coords.y <= 2840.0
+        bx = self.cfg.navigation.get("city_box", [880.0, 2450.0, 1260.0, 2840.0])
+        return float(bx[0]) <= coords.x <= float(bx[2]) and float(bx[1]) <= coords.y <= float(bx[3])
 
     def is_near_addon_keep(self, coords: Point2D | None) -> bool:
         if coords is None:
@@ -331,11 +332,12 @@ class NavigationController:
         if dist <= arrival_radius:
             return (self.release_walk(f"arrived_{target_name}"), True)
 
-        # Closed-loop guard: if camera failed to rotate across 2 walked segments, re-sync Keyboard Mode via ESC!
+        # Closed-loop guard: preserve Keyboard Mode when locked so travel never halts for fake mode reprobes!
+        keep_kb = bool(self.cfg.navigation.get("lock_keyboard_mode", False))
         if self._non_rotating_streak >= 2:
             self._non_rotating_streak = 0
             stop = self.release_walk("non_rotating_mode_desync_reprobe")
-            self.invalidate_after_respawn(now, settle_sec=0.25, preserve_mode=False)
+            self.invalidate_after_respawn(now, settle_sec=0.15 if keep_kb else 0.25, preserve_mode=keep_kb)
             return (stop, False)
 
         intents: list[ActionIntent] = []
@@ -385,7 +387,7 @@ class NavigationController:
                 self._zero_move_origin is None or self._zero_move_origin.distance_to(coords) < 1.0
             ):
                 stop = self.release_walk("zero_move_mode_desync_reprobe")
-                self.invalidate_after_respawn(now, settle_sec=0.35)
+                self.invalidate_after_respawn(now, settle_sec=0.20 if keep_kb else 0.35, preserve_mode=keep_kb)
                 return (stop, False)
 
             stage = ((self._unstick_count - 1) % 4) + 1

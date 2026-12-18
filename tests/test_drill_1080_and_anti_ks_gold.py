@@ -216,24 +216,33 @@ def test_drill_1080p_point_blank_anti_whiff_zero_loot_and_phase3_repair(tmp_path
         assert any(isinstance(a, DrillLoopIntent) and a.enabled and a.gap_ms == 50 for a in acts_drill)
         assert any(isinstance(a, HeartbeatIntent) for a in acts_drill)
 
-        # 4. Anti-whiff reposition: if mob actually steps away out of overlap (gap > 66px) with no HP bar for 1.15s, pauses drill & steps W!
-        mob_stepped_out = Detection(WorldClass.MOB_TARGET.value, 0.92, BBox(920, 320, 1010, 425), track_id=31, hp_ratio_est=1.0)
-        acts_whiff = hfsm.step(
+        # 4. Out-of-range resume chase: if mob flees beyond engaged_keep_gap_px (95px) for >=1.2s with no HP bar, cleanly resumes CHASE!
+        mob_stepped_out = Detection(WorldClass.MOB_TARGET.value, 0.92, BBox(920, 290, 1010, 395), track_id=31, hp_ratio_est=1.0)
+        hfsm.step(
             PerceptionFrame(
-                timestamp=104.3,
+                timestamp=104.0,
                 coords=CoordReading(1238, 3286, 0.99),
                 pov=POVClass.IDEAL_POV,
                 mean_luma=75.0,
                 world_detections=[mob_stepped_out],
             )
         )
-        assert any(isinstance(a, DrillLoopIntent) and not a.enabled for a in acts_whiff)
-        assert any(isinstance(a, TapKeyIntent) and a.key == "w" and "drill_whiff_step_w" in a.reason for a in acts_whiff)
+        acts_resume = hfsm.step(
+            PerceptionFrame(
+                timestamp=105.3,
+                coords=CoordReading(1238, 3286, 0.99),
+                pov=POVClass.IDEAL_POV,
+                mean_luma=75.0,
+                world_detections=[mob_stepped_out],
+            )
+        )
+        assert any(isinstance(a, DrillLoopIntent) and not a.enabled and a.reason == "resume_chase_mob_out_of_range" for a in acts_resume)
+        assert hfsm.combat.phase == DrillPhase.AIM_AND_CLOSE_IN
 
-        # Re-engage point-blank & mob dies -> after 0.65s post_kill_wait, total_kills == 1 with 0 loot attempts!
-        hfsm.step(PerceptionFrame(timestamp=104.7, coords=CoordReading(1238, 3286, 0.99), mean_luma=75.0, world_detections=[mob_pb]))
+        # Re-engage point-blank & mob dies -> after 0.55s post_kill_wait, total_kills == 1 with 0 loot attempts!
+        hfsm.step(PerceptionFrame(timestamp=105.6, coords=CoordReading(1238, 3286, 0.99), mean_luma=75.0, world_detections=[mob_pb]))
         hfsm.step(PerceptionFrame(timestamp=106.3, coords=CoordReading(1238, 3286, 0.99), mean_luma=75.0, world_detections=[bag_only]))
-        hfsm.step(PerceptionFrame(timestamp=107.1, coords=CoordReading(1238, 3286, 0.99), mean_luma=75.0, world_detections=[bag_only]))
+        hfsm.step(PerceptionFrame(timestamp=107.0, coords=CoordReading(1238, 3286, 0.99), mean_luma=75.0, world_detections=[bag_only]))
         assert hfsm.combat.total_kills == 1
         assert hfsm.combat.phase == DrillPhase.SCAN_360
 
@@ -503,27 +512,35 @@ def test_openvino_multithread_ui_skip_and_drill_stall_guard(tmp_path: Path):
     assert ctrl.holding_close_w is True
     assert not any(isinstance(a, HoldKeyIntent) and a.key == "w" and not a.hold for a in acts_flicker)
 
-    # 3. No-damage stall guard (video t=70..92s scenario): full-HP 1.0 mob + green bar must NOT lock Drill 22s!
+    # 3. FOV-calibrated yaw + constant Drill macro: never overshoot 4x or emit choppy pauses!
+    assert ctrl._aim_dx(Detection(WorldClass.MOB_TARGET.value, 0.9, BBox(1310, 400, 1410, 560))) == 40
+    assert abs(ctrl._aim_dx(Detection(WorldClass.MOB_TARGET.value, 0.9, BBox(1780, 400, 1900, 560)))) <= 85
     ctrl.reset()
     mob_engaged = Detection(WorldClass.MOB_TARGET.value, 0.90, BBox(885, 390, 1035, 560), track_id=1, hp_ratio_est=0.88)
     bar_mid = Detection(WorldClass.MOB_HP_BAR.value, 0.80, BBox(925, 382, 995, 386))
     ctrl.step(PerceptionFrame(timestamp=10.0, pov=POVClass.IDEAL_POV, world_detections=[mob_engaged, bar_mid]))
     assert ctrl.phase == DrillPhase.DRILL_ENGAGE
-    assert ctrl.combat_engaged is True
-    # Monster shifts aside with full 1.0 bar -> keeps Drill uninterrupted through 1s, then pauses & repositions after >=2.2s stall!
-    mob_stalled = Detection(WorldClass.MOB_TARGET.value, 0.89, BBox(740, 455, 895, 625), track_id=1, hp_ratio_est=1.0)
-    bar_full = Detection(WorldClass.MOB_HP_BAR.value, 0.80, BBox(785, 445, 849, 449))
-    ctrl.step(PerceptionFrame(timestamp=10.5, pov=POVClass.IDEAL_POV, world_detections=[mob_stalled, bar_full]))
-    acts_keep = ctrl.step(PerceptionFrame(timestamp=11.4, pov=POVClass.IDEAL_POV, world_detections=[mob_stalled, bar_full]))
-    assert ctrl.drill_active is True  # No premature 1s choppy pause while still fighting!
-    assert not any(isinstance(a, DrillLoopIntent) and not a.enabled for a in acts_keep)
-    acts_reaim = ctrl.step(PerceptionFrame(timestamp=12.4, pov=POVClass.IDEAL_POV, world_detections=[mob_stalled, bar_full]))
-    assert ctrl.phase == DrillPhase.AIM_AND_CLOSE_IN
-    assert ctrl.drill_active is False
-    assert any(isinstance(a, DrillLoopIntent) and not a.enabled for a in acts_reaim)
-    assert any(isinstance(a, MouseLookIntent) for a in acts_reaim)
+    assert ctrl.drill_active is True
+    # Wide side shift (cx=770 -> err=-190px) nudges camera gently (<=45 mickeys) WITHOUT stopping constant Drill loop!
+    mob_side = Detection(WorldClass.MOB_TARGET.value, 0.89, BBox(700, 410, 840, 580), track_id=1, hp_ratio_est=0.65)
+    acts_nudge = ctrl.step(PerceptionFrame(timestamp=11.4, pov=POVClass.IDEAL_POV, world_detections=[mob_side, bar_mid]))
+    assert ctrl.phase == DrillPhase.DRILL_ENGAGE and ctrl.drill_active is True
+    assert not any(isinstance(a, DrillLoopIntent) and not a.enabled for a in acts_nudge)
+    assert any(isinstance(a, MouseLookIntent) and abs(a.dx) <= 45 for a in acts_nudge)
+    # SKY_TOO_LOW during SCAN_360 never pushes camera down when allow_pov_down_in_drill=false
+    ctrl.reset()
+    acts_sky = ctrl.step(PerceptionFrame(timestamp=20.0, pov=POVClass.SKY_TOO_LOW, world_detections=[]))
+    assert not any(a.reason == "drill_pov_down" for a in acts_sky)
 
-    # 4. Drill Engine skips YOLO_UI during AIM_AND_CLOSE_IN & throttles outdoor UI polling in SCAN_360
+    # 4. City box keeps north_road_2820 outside city + lock_keyboard_mode preserved on non_rotating_streak + 2-frame durability_red!
+    nav = NavigationController(cfg)
+    assert nav.is_in_city(Point2D(1077.0, 2630.0)) is True
+    assert nav.is_in_city(Point2D(1026.0, 2820.0)) is False
+    nav.known_interface_mode = "keyboard"
+    nav._non_rotating_streak = 2
+    nav.steer_toward(Point2D(1026.0, 2820.0), Point2D(1062.0, 2920.0), "north", 30.0, 14.0)
+    assert nav.known_interface_mode == "keyboard"
+
     db = BotDatabase(tmp_path / "drill_ui_skip.sqlite3")
     eng = BotRuntimeEngine(cfg, db=db, live=False)
     ui_calls = {"n": 0}
@@ -543,6 +560,12 @@ def test_openvino_multithread_ui_skip_and_drill_stall_guard(tmp_path: Path):
     eng.hfsm.farm.phase = DrillPhase.AIM_AND_CLOSE_IN
     eng.step_once(blank, 102.0)
     assert ui_calls["n"] == 1  # strictly 0 UI calls during close-in & combat!
+    # 1-frame noisy durability tooltip must NOT trigger /kill; requires 2 consecutive frames
+    from ryl_ai_bot.models import UIClass
+
+    dura_det = [Detection(UIClass.TOOLTIP_DURABILITY_RED.value, 0.70, BBox(1500, 300, 1600, 330))]
+    assert eng.hfsm._maintenance_due(PerceptionFrame(timestamp=200.0, ui_detections=dura_det)) == (False, "")
+    assert eng.hfsm._maintenance_due(PerceptionFrame(timestamp=200.2, ui_detections=dura_det)) == (True, "durability_red")
     db.close()
 
 

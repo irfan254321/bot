@@ -165,6 +165,7 @@ class Win32DirectInputDriver:
         self._is_focused_fn = is_focused_fn or (lambda: True)
         self.dry_run = dry_run
         self.killed_by_hotkey: bool = False
+        self._focused_cached: bool = True
         self.client_origin: tuple[int, int] = (0, 0)
         self._io_lock = threading.RLock()
         self._held_keys: set[str] = set()
@@ -172,9 +173,14 @@ class Win32DirectInputDriver:
 
         self._drill_event = threading.Event()
         self._stop_event = threading.Event()
-        self._drill_key_hold_ms: float = float(max(12, int(cfg.drill.get("drill_key_hold_ms", 26))))
+        self._drill_key_hold_ms: float = float(max(12, int(cfg.drill.get("drill_key_hold_ms", 18))))
         self._drill_gap_ms: int = max(20, int(cfg.drill.get("drill_gap_ms", 50)))
-        self._drill_cycle_rest_ms: int = max(15, int(cfg.drill.get("drill_cycle_rest_ms", 30)))
+        self._drill_cycle_rest_ms: int = max(12, int(cfg.drill.get("drill_cycle_rest_ms", 16)))
+
+    def set_focus_state(self, focused: bool) -> None:
+        self._focused_cached = bool(focused)
+        if not self._focused_cached:
+            self._drill_event.clear()
         self._last_heartbeat_mono: float = time.monotonic()
         self._drill_thread: threading.Thread | None = None
         self._timer_period_set: bool = False
@@ -278,6 +284,12 @@ class Win32DirectInputDriver:
 
     def _drill_worker(self) -> None:
         """Dedicated 1ms-aligned Space -> gap_ms -> Left-Click macro loop with 3.0s dead-man guard."""
+        if not self.dry_run:
+            try:
+                k32 = ctypes.windll.kernel32
+                k32.SetThreadPriority(k32.GetCurrentThread(), 2)  # THREAD_PRIORITY_HIGHEST
+            except Exception:
+                pass
         while not self._stop_event.is_set():
             if not self._drill_event.wait(timeout=0.05):
                 continue
@@ -286,18 +298,18 @@ class Win32DirectInputDriver:
             if (time.monotonic() - self._last_heartbeat_mono) > 3.0:
                 self._drill_event.clear()
                 continue
-            if not self._is_focused_fn():
+            if not self._focused_cached:
                 self._drill_event.clear()
                 continue
 
             _send_scancode_event(SCANCODES["space"], key_up=False)
             self._sleep_ms(self._drill_key_hold_ms)
             _send_scancode_event(SCANCODES["space"], key_up=True)
-            if not self._drill_event.is_set() or not self._is_focused_fn():
+            if not self._drill_event.is_set() or not self._focused_cached:
                 continue
 
             self._sleep_ms(float(self._drill_gap_ms))
-            if not self._drill_event.is_set() or not self._is_focused_fn():
+            if not self._drill_event.is_set() or not self._focused_cached:
                 continue
 
             _send_mouse_event(MOUSEEVENTF_LEFTDOWN)
@@ -341,7 +353,7 @@ class Win32DirectInputDriver:
                 return self._tap_key(intent.key, intent.hold_ms)
 
             if isinstance(intent, MouseLookIntent):
-                self._mouse_rel_steps(int(intent.dx), int(intent.dy), max(1, int(intent.steps)), 4.0)
+                self._mouse_rel_steps(int(intent.dx), int(intent.dy), max(6, int(intent.steps)), 2.0)
                 return True
 
             if isinstance(intent, MmbYawIntent):

@@ -408,7 +408,10 @@ class BotRuntimeEngine:
                     logger.info("F7 Recall + Repair Now triggered! (3h automatic schedule stays active)")
 
                 require_focus = bool(self.cfg.vm_display.get("require_focus", True))
-                if self.live and require_focus and not self.window_guard.is_game_focused():
+                focused = (not self.live) or (not require_focus) or self.window_guard.is_game_focused()
+                if hasattr(self.driver, "set_focus_state"):
+                    self.driver.set_focus_state(focused)
+                if not focused:
                     drill_on = bool(getattr(self.hfsm.farm, "drill_active", False))
                     if self._had_focus or self.hfsm.auto_loot_e_active or drill_on or self.hfsm.nav._holding_w:
                         self.hfsm.notify_inputs_released(now)

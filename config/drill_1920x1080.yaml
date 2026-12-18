@@ -17,8 +17,8 @@ vm_display:
     bottom_right_counts: [1820, 340, 1920, 420]
     skillbar_left: [0, 620, 245, 1080]
   adaptive_fps:
-    farming_hz: 20.0
-    travel_hz: 12.0
+    farming_hz: 14.0
+    travel_hz: 10.0
 
 database:
   path: "data/drill_state.sqlite3"
@@ -33,19 +33,19 @@ models:
     mob_hp_bar_conf: 0.30
     player_conf: 0.62
     npc_conf: 0.45
-    threads: 6
+    threads: 4
     zoom_crop_size: [540, 960]
   yolo_ui:
     path: "models/onnx_1080/yolo_ui_1080.onnx"
     imgsz: [544, 960]
     conf_threshold: 0.35
     banner_conf: 0.25
-    threads: 4
+    threads: 2
   pov_pitch_cnn:
     path: "models/onnx_1080/pov_pitch_1080.onnx"
     imgsz: [120, 160]
     conf_threshold: 0.55
-    threads: 4
+    threads: 2
   hud_ocr_ai:
     path: "models/onnx_1080/hud_ocr_1080.onnx"
     coords_roi: [4, 120, 100, 138]
@@ -53,7 +53,7 @@ models:
     gold_extra_rois:
       - [1580, 580, 1730, 608]
       - [1580, 535, 1730, 560]
-    threads: 4
+    threads: 2
 
 navigation:
   # Direct North overland walk from Caernarvon (1074, 2632) -> Giant Minotaur (1238, 3286); no teleporter needed
@@ -61,7 +61,8 @@ navigation:
   force_keyboard_wasd_on_boot: true
   lock_keyboard_mode: true
   city_spawn: [1077.0, 2630.0]
-  city_radius: 85.0
+  city_radius: 65.0
+  city_box: [880.0, 2480.0, 1220.0, 2705.0]
   general_merchant: [1098.0, 2646.0]
   merchant_arrival_radius: 3.5
   merchant_waypoints:
@@ -113,39 +114,37 @@ farming:
   weather_mode: "day"
   weather_night_luma_threshold: 42.0
   weather_refresh_cooldown_sec: 45.0
+  allow_pov_down_in_drill: false
   pov_pitch_min_confidence: 0.85
-  pov_confirm_frames: 3
-  pov_pitch_step_dy: 32
+  pov_confirm_frames: 4
+  pov_pitch_step_dy: 24
+  loop_watchdog_timeout_sec: 180.0
   # Drill Mode NEVER picks up gold bags or items -> skip gold zoom & loot states completely
   zoom_before_loot: false
   gold_sweep_interval_sec: 999999.0
 
 drill:
   enabled: true
-  drill_key_hold_ms: 26
+  drill_key_hold_ms: 18
   drill_gap_ms: 50
-  drill_cycle_rest_ms: 30
+  drill_cycle_rest_ms: 16
   outdoor_ui_check_interval_sec: 1.5
-  # Keep Drill continuous once engaged: <=32px + aligned front starts Drill; only pauses if genuinely away/untouched
-  point_blank_gap_px: 32.0
-  engaged_keep_gap_px: 85.0
-  engage_max_aim_err_px: 125.0
+  # 3-phase constant Drill: calibrated linear FOV yaw (0.10*err, max 85) + continuous Drill macro
+  point_blank_gap_px: 35.0
+  engaged_keep_gap_px: 95.0
+  engage_max_aim_err_px: 150.0
   max_acquire_gap_px: 480.0
   other_player_min_conf: 0.62
-  rear_turn_yaw_px: 360
+  aim_yaw_gain: 0.10
+  max_aim_yaw_px: 85
+  rear_turn_yaw_px: 140
   point_blank_dist_px: 125.0
   aim_tolerance_px: 72.0
-  max_aim_yaw_px: 280
-  close_in_step_ms: 320
   close_in_timeout_sec: 7.0
-  whiff_reposition_sec: 1.4
-  damage_stall_reposition_sec: 2.2
-  whiff_step_w_ms: 140
-  max_whiff_retries: 6
-  max_drill_lock_sec: 32.0
-  post_kill_wait_sec: 0.60
-  yaw_sweep_dx: 340
-  yaw_sweep_interval_sec: 0.42
+  max_drill_lock_sec: 25.0
+  post_kill_wait_sec: 0.55
+  yaw_sweep_dx: 95
+  yaw_sweep_interval_sec: 0.45
   max_idle_sweeps_before_recenter: 5
   heartbeat_timeout_ms: 3000
 

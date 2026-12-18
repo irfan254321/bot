@@ -45,6 +45,7 @@ class DrillHFSM(BotHFSM):
 
         if (
             self._loop_anchor_coords is None
+            or self.combat.combat_engaged
             or self.combat.total_kills > self._loop_anchor_kills
             or (self.state == BotState.TRAVEL_WASD_TO_SPOT and self.nav.travel_wp_index != self._loop_anchor_wp)
             or self._loop_anchor_coords.distance_to(coords) > loop_r
@@ -56,8 +57,6 @@ class DrillHFSM(BotHFSM):
         if self._loop_recovery_stage == 0 and elapsed >= timeout_s:
             self._loop_recovery_stage = 1
             self._loop_anchor_ts = now
-            self.combat.owned_mob_until.clear()
-            self.combat.stall_ignored_until.clear()
             self.combat.ks_flagged_until.clear()
             self.combat.phase = DrillPhase.SCAN_360
             self.nav._holding_w = True
