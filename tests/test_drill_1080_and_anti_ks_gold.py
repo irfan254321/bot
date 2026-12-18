@@ -155,8 +155,8 @@ def test_drill_1080p_point_blank_anti_whiff_zero_loot_and_phase3_repair(tmp_path
     assert format_ahk_command(HeartbeatIntent(), cfg) == "HEARTBEAT"
 
     # Northward (+Y) polyline resume picks next forward waypoint north, never U-turning back to gate!
-    next_idx = NavigationController.select_forward_travel_wp_index(Point2D(1408, 1915), cfg.travel_waypoints)
-    assert cfg.travel_waypoints[next_idx].point.y > 1915.0
+    next_idx = NavigationController.select_forward_travel_wp_index(Point2D(1035, 2860), cfg.travel_waypoints)
+    assert cfg.travel_waypoints[next_idx].point.y > 2860.0
 
     db = BotDatabase(tmp_path / "drill_test.sqlite3")
     try:
@@ -167,7 +167,7 @@ def test_drill_1080p_point_blank_anti_whiff_zero_loot_and_phase3_repair(tmp_path
         hfsm.transition(BotState.FARM_MOUSE, 100.0)
 
         # 1. Daytime weather /setweather 11 activates automatically when screen is too dark (mean_luma=22.0)
-        acts_w = hfsm.step(PerceptionFrame(timestamp=100.5, coords=CoordReading(1408, 2050, 0.99), mean_luma=22.0))
+        acts_w = hfsm.step(PerceptionFrame(timestamp=100.5, coords=CoordReading(1238, 3286, 0.99), mean_luma=22.0))
         assert any(isinstance(a, ChatCommandIntent) and a.command == "/setweather 11" for a in acts_w)
 
         # 2. Ignore gold_bags 100% and engage a mob on the right (cx=1420, distant) -> aim + step W forward!
@@ -176,7 +176,7 @@ def test_drill_1080p_point_blank_anti_whiff_zero_loot_and_phase3_repair(tmp_path
         acts_lock = hfsm.step(
             PerceptionFrame(
                 timestamp=102.0,
-                coords=CoordReading(1408, 2050, 0.99),
+                coords=CoordReading(1238, 3286, 0.99),
                 pov=POVClass.IDEAL_POV,
                 mean_luma=75.0,
                 world_detections=[mob_right, bag_only],
@@ -188,7 +188,7 @@ def test_drill_1080p_point_blank_anti_whiff_zero_loot_and_phase3_repair(tmp_path
         acts_close = hfsm.step(
             PerceptionFrame(
                 timestamp=102.4,
-                coords=CoordReading(1408, 2050, 0.99),
+                coords=CoordReading(1238, 3286, 0.99),
                 pov=POVClass.IDEAL_POV,
                 mean_luma=75.0,
                 world_detections=[mob_right, bag_only],
@@ -202,7 +202,7 @@ def test_drill_1080p_point_blank_anti_whiff_zero_loot_and_phase3_repair(tmp_path
         acts_drill = hfsm.step(
             PerceptionFrame(
                 timestamp=102.8,
-                coords=CoordReading(1408, 2050, 0.99),
+                coords=CoordReading(1238, 3286, 0.99),
                 pov=POVClass.IDEAL_POV,
                 mean_luma=75.0,
                 world_detections=[mob_pb],
@@ -217,7 +217,7 @@ def test_drill_1080p_point_blank_anti_whiff_zero_loot_and_phase3_repair(tmp_path
         acts_whiff = hfsm.step(
             PerceptionFrame(
                 timestamp=104.0,
-                coords=CoordReading(1408, 2050, 0.99),
+                coords=CoordReading(1238, 3286, 0.99),
                 pov=POVClass.IDEAL_POV,
                 mean_luma=75.0,
                 world_detections=[mob_pb],
@@ -227,15 +227,15 @@ def test_drill_1080p_point_blank_anti_whiff_zero_loot_and_phase3_repair(tmp_path
         assert any(isinstance(a, TapKeyIntent) and a.key == "w" and "drill_whiff_step_w" in a.reason for a in acts_whiff)
 
         # Re-engage point-blank & mob dies -> after 1.3s post_kill_wait, total_kills == 1 with 0 loot attempts!
-        hfsm.step(PerceptionFrame(timestamp=104.4, coords=CoordReading(1408, 2050, 0.99), mean_luma=75.0, world_detections=[mob_pb]))
-        hfsm.step(PerceptionFrame(timestamp=105.9, coords=CoordReading(1408, 2050, 0.99), mean_luma=75.0, world_detections=[bag_only]))
-        hfsm.step(PerceptionFrame(timestamp=107.4, coords=CoordReading(1408, 2050, 0.99), mean_luma=75.0, world_detections=[bag_only]))
+        hfsm.step(PerceptionFrame(timestamp=104.4, coords=CoordReading(1238, 3286, 0.99), mean_luma=75.0, world_detections=[mob_pb]))
+        hfsm.step(PerceptionFrame(timestamp=105.9, coords=CoordReading(1238, 3286, 0.99), mean_luma=75.0, world_detections=[bag_only]))
+        hfsm.step(PerceptionFrame(timestamp=107.4, coords=CoordReading(1238, 3286, 0.99), mean_luma=75.0, world_detections=[bag_only]))
         assert hfsm.combat.total_kills == 1
         assert hfsm.combat.phase == DrillPhase.SCAN_360
 
         # 5. Phase 3: 3-hour repair triggers RECALL_SUICIDE_KILL cleanly and stops drill!
         db.update_maintenance_checkpoint(now=-12000.0, gold_balance=0)
-        acts_kill = hfsm.step(PerceptionFrame(timestamp=108.0, coords=CoordReading(1408, 2050, 0.99), mean_luma=75.0))
+        acts_kill = hfsm.step(PerceptionFrame(timestamp=108.0, coords=CoordReading(1238, 3286, 0.99), mean_luma=75.0))
         assert hfsm.state == BotState.RECALL_SUICIDE_KILL
         assert hfsm.combat.drill_active is False
         assert not any(isinstance(a, AutoLootEIntent) for a in acts_kill)
@@ -267,3 +267,74 @@ def test_ui_capture_tab_saves_1080p_and_drill_profile_accent(tmp_path: Path):
         assert app.count_category_files("W3_anti_ks_players") == 1
     finally:
         app.on_close()
+
+
+def test_drill_walk_only_city_exit_and_1080p_banner_box(tmp_path: Path):
+    cfg1080 = load_config("config/drill_1920x1080.yaml")
+    cfg800 = load_config("config/bot_800x600.yaml")
+
+    nav1080 = NavigationController(cfg1080)
+    nav800 = NavigationController(cfg800)
+    assert nav1080._is_valid_banner_box(Detection("banner_mode_mouse", 0.98, BBox(661, 109, 1220, 168)))
+    assert nav800._is_valid_banner_box(Detection("banner_mode_mouse", 0.98, BBox(315, 58, 485, 96)))
+    assert not nav1080._is_valid_banner_box(Detection("banner_mode_mouse", 0.98, BBox(100, 109, 300, 168)))
+
+    db = BotDatabase(tmp_path / "walk_only.sqlite3")
+    try:
+        db.update_maintenance_checkpoint(now=900.0, gold_balance=0)
+        hfsm = DrillHFSM(cfg1080, db)
+        hfsm.nav.known_interface_mode = "keyboard"
+        # Boot inside Caernarvon -> TOWN_DECIDER -> skips TELEPORT_ADDON_KEEP directly to TRAVEL_WASD_TO_SPOT!
+        hfsm.step(PerceptionFrame(timestamp=1000.0, coords=CoordReading(1074, 2632, 0.99)))
+        assert hfsm.state == BotState.TOWN_DECIDER
+        hfsm.step(PerceptionFrame(timestamp=1000.2, coords=CoordReading(1074, 2632, 0.99)))
+        assert hfsm.state == BotState.TRAVEL_WASD_TO_SPOT
+        # Walking overland inside town must NOT bounce back to TOWN_DECIDER
+        acts = hfsm.step(PerceptionFrame(timestamp=1000.5, coords=CoordReading(1074, 2635, 0.99)))
+        assert hfsm.state == BotState.TRAVEL_WASD_TO_SPOT
+        assert isinstance(acts, list)
+    finally:
+        db.close()
+
+
+def test_models_onnx_1080_real_captures_pipeline(tmp_path: Path):
+    import cv2
+    from ryl_ai_bot.perception.pipeline import PerceptionPipeline
+
+    cfg = load_config("config/drill_1920x1080.yaml")
+    pipe = PerceptionPipeline(cfg)
+    assert pipe.yolo_world.try_load()
+    assert pipe.yolo_ui.try_load()
+    assert pipe.pov_classifier.try_load()
+    assert pipe.hud_ocr.try_load()
+
+    im_u4 = cv2.imread(str(sorted(Path("dataset/raw_1920x1080/U4_mode_banners_dura").glob("*.png"))[2]))
+    im_u2 = cv2.imread(str(sorted(Path("dataset/raw_1920x1080/U2_repair_ui").glob("*.png"))[0]))
+    im_w1 = cv2.imread(str(sorted(Path("dataset/raw_1920x1080/W1_mobs").glob("*.png"))[0]))
+    im_w5 = cv2.imread(str(sorted(Path("dataset/raw_1920x1080/W5_player_corpse").glob("*.png"))[0]))
+    im_sky = cv2.imread(str(sorted(Path("dataset/raw_1920x1080/W6_sky_too_low").glob("*.png"))[0]))
+    assert all(x is not None for x in (im_u4, im_u2, im_w1, im_w5, im_sky))
+
+    c_u4 = pipe.hud_ocr.read_coords(im_u4, now=10.0)
+    assert c_u4 is not None and int(c_u4.x) == 1081 and int(c_u4.y) == 2637
+    u4_ui = pipe.detect_ui_verified(im_u4)
+    assert any(d.label == "banner_mode_keyboard" for d in u4_ui)
+    assert not any(d.label == WorldClass.MOB_TARGET.value for d in pipe.yolo_world.detect(im_u4))
+
+    u2_ui = pipe.detect_ui_verified(im_u2)
+    assert any(d.label == "btn_repair_all" for d in u2_ui)
+
+    # Large teleport/map jump confirms after 2 consecutive consistent frames (Kalman jump guard)
+    pipe.hud_ocr.read_coords(im_w1, now=12.0)
+    c_w1 = pipe.hud_ocr.read_coords(im_w1, now=12.1)
+    assert c_w1 is not None and not c_w1.is_predicted and int(c_w1.x) == 1226 and int(c_w1.y) == 3278
+    w1_world = pipe.yolo_world.detect(im_w1)
+    assert sum(1 for d in w1_world if d.label == WorldClass.MOB_TARGET.value) >= 3
+    w1_pov, _ = pipe.pov_classifier.classify(im_w1)
+    assert w1_pov == POVClass.IDEAL_POV
+
+    w5_world = pipe.yolo_world.detect(im_w5)
+    assert sum(1 for d in w5_world if d.label == WorldClass.PLAYER_CORPSE.value) == 1
+
+    sky_pov, _ = pipe.pov_classifier.classify(im_sky)
+    assert sky_pov == POVClass.SKY_TOO_LOW

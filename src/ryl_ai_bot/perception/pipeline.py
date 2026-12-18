@@ -178,13 +178,12 @@ class PerceptionPipeline:
         base_conf = float(self.cfg.models["yolo_ui"]["conf_threshold"])
         verified_ui: list[Detection] = []
         banner_labels = (UIClass.BANNER_MODE_KEYBOARD.value, UIClass.BANNER_MODE_MOUSE.value)
-        sx = self.cfg.scale_x
-        sy = self.cfg.scale_y
+        half_w = self.cfg.screen_width * 0.5
         for det in raw_ui:
             if det.label not in banner_labels:
                 verified_ui.append(det)
                 continue
-            if not ((310.0 * sx) <= det.bbox.cx <= (490.0 * sx) and (42.0 * sy) <= det.bbox.cy <= (112.0 * sy)):
+            if not (abs(det.bbox.cx - half_w) <= 220.0 and 42.0 <= det.bbox.cy <= 190.0):
                 continue
             mode = verify_mode_banner_crop(bgr, det.bbox)
             if mode == "keyboard":

@@ -72,6 +72,14 @@ class DrillHFSM(BotHFSM):
         return None
 
     def transition(self, new_state: BotState, now: float, reason: str = "") -> None:
+        if (
+            new_state == BotState.TELEPORT_ADDON_KEEP
+            and not bool(self.cfg.navigation.get("require_teleport_from_city", True))
+        ):
+            self.nav.heading_deg = None
+            self._weather_pending_after_travel = True
+            new_state = BotState.TRAVEL_WASD_TO_SPOT
+            reason = f"{reason}->walk_only_no_tp" if reason else "walk_only_no_tp"
         if new_state == self.state:
             return
         super().transition(new_state, now, reason)
@@ -155,9 +163,15 @@ class DrillHFSM(BotHFSM):
                 self.transition(BotState.RECALL_SUICIDE_KILL, now, "manual_f7")
                 return self._stop_drill("f7_stop_drill_before_kill") + self.nav.release_walk("f7_recall_stop")
 
-        # Hard Invariant: Never walk overland from city -> always teleport first!
+        require_tp = bool(self.cfg.navigation.get("require_teleport_from_city", True))
+        # Hard Invariant: Never walk overland from city when teleporter is required -> always teleport first!
+        city_guard_states = (
+            (BotState.TRAVEL_WASD_TO_SPOT, BotState.LEASH_RETURN_WASD, BotState.FARM_MOUSE)
+            if require_tp
+            else (BotState.LEASH_RETURN_WASD, BotState.FARM_MOUSE)
+        )
         if (
-            self.state in (BotState.TRAVEL_WASD_TO_SPOT, BotState.LEASH_RETURN_WASD, BotState.FARM_MOUSE)
+            self.state in city_guard_states
             and coords is not None
             and not (frame.coords and frame.coords.is_predicted)
             and self.nav.is_in_city(coords)
@@ -189,6 +203,9 @@ class DrillHFSM(BotHFSM):
                 stop_acts = self._stop_drill("dead_stop_drill")
                 if stop_acts:
                     return stop_acts
+            if self.state == BotState.TELEPORT_ADDON_KEEP and not require_tp:
+                self.transition(BotState.TRAVEL_WASD_TO_SPOT, now, "walk_only_no_tp")
+                return []
             return super().step(frame)
 
         # Leash return back to drill spot center via Keyboard WASD

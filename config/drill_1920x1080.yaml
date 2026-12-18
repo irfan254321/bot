@@ -1,109 +1,129 @@
-# Main Windows 1920x1080 Drill Mode Profile (Space + Left-Click Loop, 0% Pick Item, Phase 1-3)
-# Inherits shared city town maintenance & safety foundations from bot_800x600.yaml via `extends`.
-
+# Main Windows 1920x1080 Drill Mode Profile (extends shared VM config for DB/maintenance/PK logic)
 extends: "bot_800x600.yaml"
+
 bot_mode: "drill"
 
 vm_display:
   width: 1920
   height: 1080
-  require_focus: true
-  safe_horizon_min_y: 260
-  # Provisional 1920x1080 HUD masks (auto-calibrated cleanly from 1080p screenshots in Stage B)
+  safe_horizon_min_y: 175
+  # Calibrated 1:1 corner-anchored HUD exclusion masks on 1920x1080
   hud_exclusion_masks:
-    minimap_and_bars: [0, 0, 420, 260]
-    chat_and_skillbar: [560, 840, 1920, 1080]
-    bottom_right_counts: [1740, 640, 1920, 760]
-  adaptive_fps:
-    farming_hz: 12.0
-    travel_hz: 8.0
-    town_ui_hz: 5.0
-    wait_hz: 2.0
+    minimap_and_party: [0, 0, 185, 280]
+    skillbar_and_hp: [0, 620, 245, 1080]
+    chat_and_menus: [1340, 765, 1920, 1080]
+    world_counts: [1820, 340, 1920, 420]
 
 models:
   yolo_world:
     path: "models/onnx_1080/yolo_world_1080.onnx"
-    imgsz: [544, 960]   # 16:9 native aspect aligned for 1920x1080
-    conf_threshold: 0.40
+    imgsz: [544, 960]
+    conf_threshold: 0.35
     mob_hp_bar_conf: 0.30
-    player_conf: 0.35
+    player_conf: 0.38
     npc_conf: 0.45
-    iou_threshold: 0.45
-    threads: 2
     zoom_crop_size: [540, 960]
   yolo_ui:
     path: "models/onnx_1080/yolo_ui_1080.onnx"
-    imgsz: [384, 640]   # 16:9 stride-32
-    conf_threshold: 0.45
-    iou_threshold: 0.45
-    threads: 1
+    imgsz: [544, 960]
+    conf_threshold: 0.35
+    banner_conf: 0.25
   pov_pitch_cnn:
     path: "models/onnx_1080/pov_pitch_1080.onnx"
     imgsz: [120, 160]
-    conf_threshold: 0.62
-    threads: 1
+    conf_threshold: 0.55
   hud_ocr_ai:
     path: "models/onnx_1080/hud_ocr_1080.onnx"
-    # Placeholder 1080p ROIs — calibrated automatically from F8 dataset captures in Stage B
-    coords_roi: [8, 220, 220, 260]
-    gold_fallback_roi: [1200, 1030, 1580, 1080]
+    coords_roi: [4, 120, 100, 138]
+    gold_fallback_roi: [1580, 580, 1730, 608]
     gold_extra_rois:
-      - [1200, 1030, 1580, 1080]
-      - [1200, 955, 1580, 995]
-    upscale_factor: 3
-    min_confidence: 0.55
-    threads: 1
-
-database:
-  path: "data/drill_state.sqlite3"
-  hard_negative_dir: "dataset/hard_negatives_1080"
-  dataset_capture_dir: "dataset/raw_1920x1080"
+      - [1580, 580, 1730, 608]
+      - [1580, 535, 1730, 560]
 
 navigation:
-  # Placeholder Northward (+Y) spot coordinates after Teleport — will be calibrated exactly from user's video in Stage B!
-  spot_center: [1408.0, 2050.0]
-  leash_radius: 70.0
-  hard_leash_radius: 125.0
-  leash_return_radius: 24.0
-  leash_monster_resume_radius: 45.0
+  # Direct North overland walk from Caernarvon (1074, 2632) -> Giant Minotaur (1238, 3286); no teleporter needed
+  require_teleport_from_city: false
+  city_spawn: [1077.0, 2630.0]
+  city_radius: 85.0
+  general_merchant: [1098.0, 2646.0]
+  merchant_arrival_radius: 3.5
+  merchant_waypoints:
+    - name: beginner_armor_merchant
+      x: 1098.0
+      y: 2646.0
+  spot_center: [1238.0, 3286.0]
+  leash_radius: 75.0
+  hard_leash_radius: 135.0
+  leash_return_radius: 26.0
+  leash_monster_resume_radius: 48.0
+  travel_arrival_radius: 14.0
   travel_waypoints:
-    - name: teleport_gate
-      x: 1408.0
-      y: 1778.0
-    - name: north_path_1
-      x: 1408.0
-      y: 1915.0
-    - name: drill_spot_center
-      x: 1408.0
-      y: 2050.0
+    - name: caernarvon_north_gate
+      x: 1049.0
+      y: 2691.0
+    - name: road_bend_nw
+      x: 1018.0
+      y: 2749.0
+    - name: north_road_2820
+      x: 1026.0
+      y: 2820.0
+    - name: north_road_2920
+      x: 1062.0
+      y: 2920.0
+    - name: north_road_3015
+      x: 1109.0
+      y: 3015.0
+    - name: north_road_3111
+      x: 1155.0
+      y: 3111.0
+    - name: north_road_3208
+      x: 1200.0
+      y: 3208.0
+    - name: spot_center
+      x: 1238.0
+      y: 3286.0
 
 farming:
-  player_center: [960, 562]       # Center character on 1920x1080
-  self_ignore_radius_px: 130.0
-  anti_ks_player_radius_px: 360.0
-  anti_ks_clearly_wounded_hp: 0.86
-  full_hp_bar_width_px: 128.0
-  min_mob_click_y: 385.0
-  min_horizon_mob_height: 75.0
-  min_other_player_height_px: 45.0
-  pov_pitch_step_dy: 78
-  weather_mode: "day"             # Lock bright daytime weather (/setweather 11) in Main Windows
+  player_center: [960, 540]
+  self_ignore_radius_px: 70.0
+  anti_ks_player_radius_px: 220.0
+  other_player_memory_sec: 4.0
+  min_other_player_height_px: 44.0
+  full_hp_bar_width_px: 64.0     # HUD HP bar stays 1:1 64px wide on 1920x1080
+  min_mob_click_y: 235.0
+  min_horizon_mob_height: 48.0
   weather_command: "/setweather 11"
-  weather_night_luma_threshold: 38.0
+  weather_mode: "day"
+  weather_night_luma_threshold: 42.0
   weather_refresh_cooldown_sec: 45.0
+  # Drill Mode NEVER picks up gold bags or items -> skip gold zoom & loot states completely
+  zoom_before_loot: false
+  gold_sweep_interval_sec: 999999.0
 
 drill:
-  drill_gap_ms: 50                # Macro timing: Space -> 50ms -> Left Click
-  point_blank_dist_px: 172.0      # Must step W until chest-to-chest on 1920x1080 before/while drilling
-  aim_tolerance_px: 130.0
-  max_aim_yaw_px: 360
+  enabled: true
+  drill_gap_ms: 50
+  # Giant Minotaur is 140-220px tall -> feet chest-to-chest distance ~95-125px around [960, 540]
+  point_blank_dist_px: 125.0
+  aim_tolerance_px: 85.0
+  max_aim_yaw_px: 260
   close_in_step_ms: 320
-  close_in_timeout_sec: 6.5
-  whiff_reposition_sec: 1.0       # If 1.0s drilling registers no hit, aim & step W forward closer
+  close_in_timeout_sec: 7.0
+  whiff_reposition_sec: 1.05
   whiff_step_w_ms: 280
   max_whiff_retries: 6
   max_drill_lock_sec: 32.0
-  post_kill_wait_sec: 1.3
-  yaw_sweep_dx: 540
-  yaw_sweep_interval_sec: 0.95
-  max_idle_sweeps_before_recenter: 4
+  post_kill_wait_sec: 1.15
+  yaw_sweep_dx: 340
+  yaw_sweep_interval_sec: 0.90
+  max_idle_sweeps_before_recenter: 5
+  heartbeat_timeout_ms: 3000
+
+ahk:
+  target_resolution: [1920, 1080]
+  repair_all_btn_fallback: [1525, 548]
+  confirm_yes_btn_fallback: [1004, 558]
+  tunic_tab_fallback: [1508, 224]
+  gold_coin_item_fallback: [1520, 315]
+  mouse_look_step_delay_ms: 8
+  click_delay_ms: 22

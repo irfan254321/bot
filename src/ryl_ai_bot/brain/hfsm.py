@@ -341,9 +341,15 @@ class BotHFSM:
                 self.transition(BotState.RECALL_SUICIDE_KILL, now, "manual_f7")
                 return self._set_auto_loot_e(False, "f7_stop_e_before_kill") + self.nav.release_walk("f7_recall_stop") + brake
 
-        # Hard Invariant: NEVER walk overland from city to farming spot — MUST teleport via Addon Keep first!
+        require_tp = bool(self.cfg.navigation.get("require_teleport_from_city", True))
+        city_guard_states = (
+            (BotState.TRAVEL_WASD_TO_SPOT, BotState.LEASH_RETURN_WASD, BotState.FARM_MOUSE)
+            if require_tp
+            else (BotState.LEASH_RETURN_WASD, BotState.FARM_MOUSE)
+        )
+        # Hard Invariant (when teleporter required): NEVER walk overland from city to farming spot — MUST teleport first!
         if (
-            self.state in (BotState.TRAVEL_WASD_TO_SPOT, BotState.LEASH_RETURN_WASD, BotState.FARM_MOUSE)
+            self.state in city_guard_states
             and coords is not None
             and not (frame.coords and frame.coords.is_predicted)
             and self.nav.is_in_city(coords)

@@ -92,9 +92,9 @@ class NavigationController:
     def _is_valid_banner_box(self, det: Detection | None) -> bool:
         if det is None:
             return False
-        sx = self.cfg.scale_x
-        sy = self.cfg.scale_y
-        return (310.0 * sx) <= det.bbox.cx <= (490.0 * sx) and (42.0 * sy) <= det.bbox.cy <= (112.0 * sy)
+        # Banner INTERFACE TYPE berukuran pixel 1:1 pada 800x600 maupun 1920x1080 dan selalu di top-center.
+        half_w = self.cfg.screen_width * 0.5
+        return abs(det.bbox.cx - half_w) <= 220.0 and 42.0 <= det.bbox.cy <= 190.0
 
     def observe_frame(self, frame: PerceptionFrame) -> None:
         raw_mouse = frame.best_ui(UIClass.BANNER_MODE_MOUSE)

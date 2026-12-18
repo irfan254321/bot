@@ -326,27 +326,161 @@ def main() -> int:
         onnx_1080.mkdir(parents=True, exist_ok=True)
         if args.task == "world":
             m = YOLO("yolo11n.pt")
-            m.train(data=args.data, epochs=args.epochs, batch=args.batch, imgsz=960, rect=True, scale=0.25, mosaic=0.5, copy_paste=0.3, hsv_v=0.35, hsv_s=0.30, fliplr=0.5, project="runs/train", name="yolo_world_1080p", exist_ok=True)
+            m.train(data=args.data, epochs=args.epochs, batch=args.batch, imgsz=960, rect=True, workers=0, scale=0.25, mosaic=0.5, copy_paste=0.3, hsv_v=0.35, hsv_s=0.30, fliplr=0.5, project="runs/train", name="yolo_world_1080p", exist_ok=True)
             best = YOLO(str(Path(m.trainer.save_dir) / "weights" / "best.pt"))
             ox = best.export(format="onnx", imgsz=[544, 960], opset=17, simplify=True)
             shutil.copy2(ox, onnx_1080 / "yolo_world_1080.onnx")
         elif args.task == "ui":
             m = YOLO("yolo11n.pt")
-            m.train(data=args.data, epochs=args.epochs, batch=args.batch, imgsz=640, rect=True, fliplr=0.0, scale=0.15, mosaic=0.0, project="runs/train", name="yolo_ui_1080p", exist_ok=True)
+            m.train(data=args.data, epochs=args.epochs, batch=args.batch, imgsz=960, rect=True, workers=0, fliplr=0.0, scale=0.15, mosaic=0.0, project="runs/train", name="yolo_ui_1080p", exist_ok=True)
             best = YOLO(str(Path(m.trainer.save_dir) / "weights" / "best.pt"))
-            ox = best.export(format="onnx", imgsz=[384, 640], opset=17, simplify=True)
+            ox = best.export(format="onnx", imgsz=[544, 960], opset=17, simplify=True)
             shutil.copy2(ox, onnx_1080 / "yolo_ui_1080.onnx")
         elif args.task == "ocr":
-            train_hud_ocr(args.data, args.epochs, out_dir, batch=args.batch)
-            best_pt = Path("runs/train/hud_ocr_digits/weights/best.pt")
-            if best_pt.exists():
-                ox = YOLO(str(best_pt)).export(format="onnx", imgsz=[96, 320], opset=17, simplify=True)
-                shutil.copy2(ox, onnx_1080 / "hud_ocr_1080.onnx")
+            m = YOLO("yolo11n.pt")
+            m.train(
+                data=args.data,
+                epochs=args.epochs,
+                batch=args.batch,
+                imgsz=320,
+                rect=True,
+                workers=0,
+                fliplr=0.0,
+                flipud=0.0,
+                degrees=0.0,
+                mosaic=0.0,
+                scale=0.10,
+                project="runs/train",
+                name="hud_ocr_1080p",
+                exist_ok=True,
+            )
+            best_pt = Path(m.trainer.save_dir) / "weights" / "best.pt"
+            ox = YOLO(str(best_pt)).export(format="onnx", imgsz=[96, 320], opset=17, simplify=True)
+            shutil.copy2(ox, onnx_1080 / "hud_ocr_1080.onnx")
         elif args.task == "pov":
-            train_pov_cnn(args.data, args.epochs, out_dir)
-            pov_src = Path("models/onnx/pov_pitch.onnx")
-            if pov_src.exists():
-                shutil.copy2(pov_src, onnx_1080 / "pov_pitch_1080.onnx")
+            import cv2
+            import numpy as np
+            import torch
+            import torch.nn as nn
+            from ryl_ai_bot.perception.pov_classifier import mask_pov_hud_120x160
+
+            def prep_rgb_1080(im_bgr: np.ndarray) -> np.ndarray:
+                resized = cv2.resize(im_bgr, (160, 120), interpolation=cv2.INTER_AREA)
+                rgb = resized[:, :, ::-1].astype(np.float32) / 255.0
+                out = mask_pov_hud_120x160(rgb)
+                out[68:120, 0:22, :] = 0.0  # 1080p left skillbar extends higher than 800x600
+                return out
+
+            root = Path(args.data)
+            samples_1080: list[tuple[np.ndarray, int]] = []
+            for cls_idx, sub in ((0, "W6_sky_too_low"), (1, "W6_ideal_pov"), (2, "W6_ground_too_high")):
+                for p in sorted((root / sub).glob("*.png")):
+                    im = cv2.imread(str(p))
+                    if im is not None:
+                        samples_1080.append((prep_rgb_1080(im), cls_idx))
+
+            open_ideals: list[np.ndarray] = []
+            for sub in ("W1_mobs", "W2_combat_drop"):
+                for p in sorted((root / sub).glob("*.png"))[:25]:
+                    im = cv2.imread(str(p))
+                    if im is not None:
+                        open_ideals.append(cv2.resize(im, (1920, 1080), interpolation=cv2.INTER_AREA))
+            town_views: list[np.ndarray] = []
+            for sub in ("W4_npc_and_obstacles", "U4_mode_banners_dura"):
+                for p in sorted((root / sub).glob("*.png"))[::3]:
+                    im = cv2.imread(str(p))
+                    if im is not None:
+                        town_views.append(cv2.resize(im, (1920, 1080), interpolation=cv2.INTER_AREA))
+
+            for im1080 in open_ideals:
+                samples_1080.append((prep_rgb_1080(im1080), 1))
+                # Ground-too-high crop (looking steep down at ground)
+                grass = cv2.resize(im1080[460:860, 260:1660], (1920, 1080), interpolation=cv2.INTER_LINEAR)
+                samples_1080.append((prep_rgb_1080(grass), 2))
+                for sky_h in (370, 460, 560, 680, 790):
+                    sky_band = cv2.resize(im1080[0:220, 320:1920], (1920, sky_h), interpolation=cv2.INTER_LINEAR)
+                    gnd_band = cv2.resize(im1080[360:720, 0:1920], (1920, 1080 - sky_h), interpolation=cv2.INTER_LINEAR)
+                    samples_1080.append((prep_rgb_1080(np.vstack([sky_band, gnd_band])), 0))
+
+            for im1080 in town_views:
+                samples_1080.append((prep_rgb_1080(im1080), 1))
+                cobble = cv2.resize(im1080[520:880, 260:1600], (1920, 1080), interpolation=cv2.INTER_LINEAR)
+                samples_1080.append((prep_rgb_1080(cobble), 2))
+
+            rng_p = random.Random(42)
+            rng_p.shuffle(samples_1080)
+            val_n = max(12, len(samples_1080) // 5)
+            val_s, tr_s = samples_1080[:val_n], samples_1080[val_n:]
+            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+            class TinyPovNet1080(nn.Module):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.features = nn.Sequential(
+                        nn.Conv2d(3, 16, 3, padding=1), nn.BatchNorm2d(16), nn.ReLU(), nn.MaxPool2d(2),
+                        nn.Conv2d(16, 32, 3, padding=1), nn.BatchNorm2d(32), nn.ReLU(), nn.MaxPool2d(2),
+                        nn.Conv2d(32, 64, 3, padding=1), nn.BatchNorm2d(64), nn.ReLU(), nn.MaxPool2d(2),
+                        nn.Conv2d(64, 64, 3, padding=1), nn.BatchNorm2d(64), nn.ReLU(),
+                        nn.AvgPool2d(kernel_size=(3, 10)),
+                    )
+                    self.head = nn.Sequential(nn.Dropout(0.15), nn.Linear(64 * 5 * 2, 3))
+
+                def forward(self, x: torch.Tensor) -> torch.Tensor:
+                    return self.head(self.features(x).flatten(1))
+
+            net = TinyPovNet1080().to(device)
+            opt = torch.optim.AdamW(net.parameters(), lr=1.5e-3, weight_decay=2e-4)
+            loss_fn = nn.CrossEntropyLoss()
+
+            def mk_batch(items: list[tuple[np.ndarray, int]], aug: bool) -> tuple[torch.Tensor, torch.Tensor]:
+                xs, ys = [], []
+                for im_arr, lbl in items:
+                    arr = im_arr.copy()
+                    if aug:
+                        if rng_p.random() < 0.5:
+                            arr = mask_pov_hud_120x160(arr[:, ::-1, :].copy())
+                        gamma = rng_p.uniform(0.55, 1.85)
+                        gain = rng_p.uniform(0.75, 1.30)
+                        arr = mask_pov_hud_120x160(np.clip(np.power(np.clip(arr, 0.0, 1.0), gamma) * gain, 0.0, 1.0))
+                        arr[68:120, 0:22, :] = 0.0
+                    xs.append(np.transpose(arr, (2, 0, 1)))
+                    ys.append(lbl)
+                return torch.tensor(np.stack(xs), device=device), torch.tensor(ys, dtype=torch.long, device=device)
+
+            best_acc, best_st = -1.0, None
+            for _ in range(max(45, args.epochs)):
+                net.train()
+                rng_p.shuffle(tr_s)
+                for st in range(0, len(tr_s), 24):
+                    ch = tr_s[st : st + 24]
+                    if len(ch) < 4:
+                        continue
+                    bx, by = mk_batch(ch, True)
+                    opt.zero_grad()
+                    loss = loss_fn(net(bx), by)
+                    loss.backward()
+                    opt.step()
+                net.eval()
+                with torch.no_grad():
+                    vx, vy = mk_batch(val_s, False)
+                    acc = float((net(vx).argmax(dim=1) == vy).float().mean().item())
+                    if acc >= best_acc:
+                        best_acc = acc
+                        best_st = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
+            assert best_st is not None
+            net.load_state_dict(best_st)
+            net.eval().cpu()
+            print(f"[POV 1080p CNN] Best val accuracy: {best_acc * 100:.1f}% ({len(val_s)} val, {len(tr_s)} train)")
+            dummy = torch.randn(1, 3, 120, 160)
+            torch.onnx.export(
+                net,
+                dummy,
+                str(onnx_1080 / "pov_pitch_1080.onnx"),
+                input_names=["input"],
+                output_names=["logits"],
+                opset_version=17,
+                dynamo=False,
+            )
         print(f"1080p Export complete -> {onnx_1080}")
         return 0
 

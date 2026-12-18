@@ -8,3 +8,7 @@ runs/
 data/*.sqlite3
 data/*.sqlite3-shm
 data/*.sqlite3-wal
+dataset/raw_1920x1080/
+dataset/ocr_1080/
+dataset/ui_1080/
+dataset/world_1080/
