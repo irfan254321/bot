@@ -34,6 +34,7 @@ SetWinDelay -1
 ; =============================================================================
 
 InstallKeybdHook()
+try DllCall("winmm\timeBeginPeriod", "UInt", 1)
 
 global gHeldKeys := Map()
 global gHeldButtons := Map()
@@ -192,9 +193,12 @@ DrillTick() {
     if (!IsGameWindowActive()) {
         return
     }
+    ; Thread-local zero key/mouse delay so hardware macro cadence (Space -> 50ms -> LClick) stays 1ms crisp
+    SetKeyDelay -1, -1
+    SetMouseDelay -1
     try {
         SendEvent("{Space down}")
-        Sleep 18
+        Sleep 20
         SendEvent("{Space up}")
         if (!gDrillActive || !IsGameWindowActive()) {
             return
@@ -203,9 +207,9 @@ DrillTick() {
         if (!gDrillActive || !IsGameWindowActive()) {
             return
         }
-        Click("Left Down")
-        Sleep 18
-        Click("Left Up")
+        DllCall("mouse_event", "UInt", 0x0002, "Int", 0, "Int", 0, "UInt", 0, "UPtr", 0)
+        Sleep 20
+        DllCall("mouse_event", "UInt", 0x0004, "Int", 0, "Int", 0, "UInt", 0, "UPtr", 0)
     }
 }
 

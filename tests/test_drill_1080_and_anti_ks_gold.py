@@ -213,23 +213,24 @@ def test_drill_1080p_point_blank_anti_whiff_zero_loot_and_phase3_repair(tmp_path
         assert any(isinstance(a, DrillLoopIntent) and a.enabled and a.gap_ms == 50 for a in acts_drill)
         assert any(isinstance(a, HeartbeatIntent) for a in acts_drill)
 
-        # 4. Anti-whiff reposition: if 1.40s drilling registers no HP bar / hit, pauses drill & steps W closer!
+        # 4. Anti-whiff reposition: if mob actually steps away out of overlap (gap > 66px) with no HP bar for 1.15s, pauses drill & steps W!
+        mob_stepped_out = Detection(WorldClass.MOB_TARGET.value, 0.92, BBox(920, 320, 1010, 425), track_id=31, hp_ratio_est=1.0)
         acts_whiff = hfsm.step(
             PerceptionFrame(
                 timestamp=104.3,
                 coords=CoordReading(1238, 3286, 0.99),
                 pov=POVClass.IDEAL_POV,
                 mean_luma=75.0,
-                world_detections=[mob_pb],
+                world_detections=[mob_stepped_out],
             )
         )
         assert any(isinstance(a, DrillLoopIntent) and not a.enabled for a in acts_whiff)
         assert any(isinstance(a, TapKeyIntent) and a.key == "w" and "drill_whiff_step_w" in a.reason for a in acts_whiff)
 
-        # Re-engage point-blank & mob dies -> after 1.5s post_kill_wait, total_kills == 1 with 0 loot attempts!
+        # Re-engage point-blank & mob dies -> after 0.65s post_kill_wait, total_kills == 1 with 0 loot attempts!
         hfsm.step(PerceptionFrame(timestamp=104.7, coords=CoordReading(1238, 3286, 0.99), mean_luma=75.0, world_detections=[mob_pb]))
         hfsm.step(PerceptionFrame(timestamp=106.3, coords=CoordReading(1238, 3286, 0.99), mean_luma=75.0, world_detections=[bag_only]))
-        hfsm.step(PerceptionFrame(timestamp=108.0, coords=CoordReading(1238, 3286, 0.99), mean_luma=75.0, world_detections=[bag_only]))
+        hfsm.step(PerceptionFrame(timestamp=107.1, coords=CoordReading(1238, 3286, 0.99), mean_luma=75.0, world_detections=[bag_only]))
         assert hfsm.combat.total_kills == 1
         assert hfsm.combat.phase == DrillPhase.SCAN_360
 
@@ -355,12 +356,30 @@ def test_drill_360_rear_contact_hard_lock_until_kill_and_native_4px_hp_bar(tmp_p
     assert any(isinstance(a, MouseLookIntent) and "drill_turn_rear_mob" in a.reason for a in acts_rear)
     assert not any(isinstance(a, TapKeyIntent) and a.key == "w" for a in acts_rear)
 
-    # 2. Distant 800px horizon mob is ignored by max_acquire_gap_px so bot never chases across hills
+    # 2. Stale 800x600 chat_and_skillbar masks MUST NOT cover center-left 1080p mobs, and loot-pile 'player' (0.41) is ignored!
+    assert cfg.is_point_clickable(728.0, 539.0)
+    assert cfg.is_point_clickable(480.0, 533.0)
     ctrl.reset()
+    fake_loot_player = Detection(WorldClass.PLAYER.value, 0.41, BBox(1026, 545, 1089, 617), track_id=90)
+    near_minotaur = Detection(WorldClass.MOB_TARGET.value, 0.78, BBox(642, 442, 815, 599), track_id=76)
     far_hill_mob = Detection(WorldClass.MOB_TARGET.value, 0.90, BBox(1710, 240, 1790, 340), track_id=75)
-    acts_far = ctrl.step(PerceptionFrame(timestamp=20.0, pov=POVClass.IDEAL_POV, world_detections=[far_hill_mob]))
-    assert ctrl.phase == DrillPhase.SCAN_360
-    assert any(isinstance(a, MouseLookIntent) for a in acts_far)
+    ctrl.step(
+        PerceptionFrame(
+            timestamp=20.0,
+            pov=POVClass.IDEAL_POV,
+            world_detections=[fake_loot_player, far_hill_mob, near_minotaur],
+        )
+    )
+    assert ctrl.phase == DrillPhase.AIM_AND_CLOSE_IN
+    assert ctrl.locked_mob_id == 76
+
+    # Tall Minotaur standing directly in front can place its HP bar up at dy=-260px (y=280) and must confirm hit
+    assert ctrl._has_active_combat_hp_bar(
+        PerceptionFrame(
+            timestamp=20.1,
+            world_detections=[Detection(WorldClass.MOB_HP_BAR.value, 0.82, BBox(930, 278, 990, 282))],
+        )
+    )
 
     # 3. 360° Rear/Side Overlapping Giant Minotaur with downward axe swing (y2=745, like W2_combat_drop_430411):
     #    gap_px == 0 -> engages DRILL|ON|50 immediately, and once HP bar appears, HARD-LOCKS with 0 pauses until dead!
@@ -388,13 +407,13 @@ def test_drill_360_rear_contact_hard_lock_until_kill_and_native_4px_hp_bar(tmp_p
         assert not any(isinstance(a, DrillLoopIntent) and not a.enabled for a in acts_mid)
         assert not any(isinstance(a, TapKeyIntent) and a.key == "w" for a in acts_mid)
 
-    # Brief 1.0s full occlusion by '1670' numbers (< 1.5s post_kill_wait) STILL keeps drilling uninterrupted!
-    acts_occ = ctrl.step(PerceptionFrame(timestamp=33.1, pov=POVClass.IDEAL_POV, world_detections=[]))
+    # Brief 0.45s full occlusion by '1670' numbers (< 0.65s post_kill_wait) STILL keeps drilling uninterrupted!
+    acts_occ = ctrl.step(PerceptionFrame(timestamp=32.65, pov=POVClass.IDEAL_POV, world_detections=[]))
     assert ctrl.drill_active is True
     assert not any(isinstance(a, DrillLoopIntent) and not a.enabled for a in acts_occ)
 
-    # Monster & HP bar truly gone for >= 1.5s -> cleanly stops drill & increments total_kills!
-    acts_done = ctrl.step(PerceptionFrame(timestamp=34.7, pov=POVClass.IDEAL_POV, world_detections=[]))
+    # Monster & HP bar truly gone for >= 0.65s -> cleanly stops drill & increments total_kills!
+    acts_done = ctrl.step(PerceptionFrame(timestamp=33.35, pov=POVClass.IDEAL_POV, world_detections=[]))
     assert ctrl.total_kills == 1
     assert ctrl.phase == DrillPhase.SCAN_360
     assert ctrl.drill_active is False

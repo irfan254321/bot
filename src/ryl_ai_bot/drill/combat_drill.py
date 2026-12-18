@@ -126,12 +126,15 @@ class DrillCombatController:
         p_center = self._player_center()
         self_ignore_r = float(self.cfg.farming.get("self_ignore_radius_px", 58.0 * self.cfg.scale_x))
         min_h = float(self.cfg.farming.get("min_other_player_height_px", 26.0 * self.cfg.scale_y))
+        min_player_conf = float(self.cfg.drill.get("other_player_min_conf", 0.56 if self.cfg.screen_width >= 1400 else 0.35))
         ttl = float(self.cfg.farming.get("other_player_memory_sec", 3.5))
         self.recent_other_players = [(pt, until) for pt, until in self.recent_other_players if now < until]
         others = [
             pl
             for pl in frame.find_world(WorldClass.PLAYER)
-            if (pl.bbox.height >= min_h or pl.confidence >= 0.50)
+            if pl.confidence >= min_player_conf
+            and pl.bbox.height >= min_h
+            and (pl.bbox.width / max(1.0, pl.bbox.height)) <= 1.10
             and math.hypot(pl.bbox.cx - p_center.x, pl.bbox.cy - p_center.y) > self_ignore_r
         ]
         for pl in others:
@@ -153,6 +156,16 @@ class DrillCombatController:
             flagged_out=flagged,
             recent_other_players=[pt for pt, _ in self.recent_other_players],
         )
+        if not mobs and self.stall_ignored_until:
+            # Never leave bot frozen idle when visible monsters exist just because temporary stall_ignored hadn't expired
+            mobs = filter_valid_mobs(
+                frame,
+                self.cfg,
+                set(self.owned_mob_until) | set(self.ks_flagged_until),
+                own_mob_ids=set(self.engaged_mob_until.keys()),
+                flagged_out=None,
+                recent_other_players=[pt for pt, _ in self.recent_other_players],
+            )
         if flagged:
             ttl = float(self.cfg.farming.get("anti_ks_memory_sec", 25.0))
             for mid in flagged:
@@ -162,20 +175,19 @@ class DrillCombatController:
         nearby = [m for m in mobs_sorted if self._mob_body_gap_px(m) <= max_acq]
         if nearby:
             return nearby
-        # Allow slightly farther visible target only within 1.25x cap (never chase 800px horizon mobs)
-        return [m for m in mobs_sorted if self._mob_body_gap_px(m) <= (max_acq * 1.25)]
+        return mobs_sorted
 
     def has_engageable_target(self, frame: PerceptionFrame) -> bool:
         return bool(self._valid_mobs(frame))
 
     def _has_active_combat_hp_bar(self, frame: PerceptionFrame) -> bool:
-        """True when a green monster HP bar is visible in point-blank melee range (excluding distant background mobs)."""
+        """True when a green monster HP bar is visible in point-blank melee range (including tall Minotaurs in front)."""
         p_center = self._player_center()
         is_hd = self.cfg.screen_width >= 1400
-        max_dx = 195.0 if is_hd else 145.0
-        min_dy = -210.0 if is_hd else -135.0
-        max_dy = 95.0 if is_hd else 65.0
-        lock_r = 140.0 if is_hd else 105.0
+        max_dx = 240.0 if is_hd else 155.0
+        min_dy = -310.0 if is_hd else -155.0
+        max_dy = 120.0 if is_hd else 75.0
+        lock_r = 165.0 if is_hd else 110.0
         for bar in frame.find_world(WorldClass.MOB_HP_BAR):
             dy = bar.bbox.cy - p_center.y
             near_self = abs(bar.bbox.cx - p_center.x) <= max_dx and (min_dy <= dy <= max_dy)
@@ -260,7 +272,7 @@ class DrillCombatController:
                 prefix = self.set_drill(False, "stop_drill_while_closing_in")
                 if self.missing_since_ts is None:
                     self.missing_since_ts = now
-                if (now - self.missing_since_ts) >= 1.8:
+                if (now - self.missing_since_ts) >= 0.55:
                     self.phase = DrillPhase.SCAN_360
                     self.locked_mob_id = None
                 return prefix
@@ -389,6 +401,10 @@ class DrillCombatController:
 
             # Not yet combat_engaged (waiting for first hit to register)
             if mob is not None:
+                gap_pb = self._mob_body_gap_px(mob)
+                # While monster is STILL physically overlapping / touching us, NEVER pause drill or step W!
+                if gap_pb <= (point_blank_gap + (28.0 if is_hd else 16.0)):
+                    return self.set_drill(True, "keep_drill_contact_overlap")
                 if (now - self.last_hit_confirm_ts) >= whiff_check_sec:
                     self.whiff_streak += 1
                     self.last_hit_confirm_ts = now

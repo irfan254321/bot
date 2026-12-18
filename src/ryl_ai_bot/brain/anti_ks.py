@@ -44,10 +44,13 @@ def filter_valid_mobs(
     min_mob_click_y = float(f_cfg.get("min_mob_click_y", 214.0 * scale_y))
     min_horizon_h = float(f_cfg.get("min_horizon_mob_height", 44.0 * scale_y))
     min_player_h = float(f_cfg.get("min_other_player_height_px", 26.0 * scale_y))
+    min_player_conf = float(cfg.models.get("yolo_world", {}).get("player_conf", 0.35))
     ref_cy = 300.0 * scale_y
 
     other_players: list[Detection] = []
     for p in frame.find_world(WorldClass.PLAYER):
+        if p.confidence < min_player_conf:
+            continue
         if p.bbox.height < min_player_h and p.confidence < 0.50:
             continue
         if math.hypot(p.bbox.cx - px, p.bbox.cy - py) <= self_ignore_r:

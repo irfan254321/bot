@@ -7,12 +7,16 @@ vm_display:
   width: 1920
   height: 1080
   safe_horizon_min_y: 175
-  # Calibrated 1:1 corner-anchored HUD exclusion masks on 1920x1080
+  # Calibrated 1:1 corner-anchored HUD exclusion masks on 1920x1080 (override ALL bot_800x600 keys!)
   hud_exclusion_masks:
-    minimap_and_party: [0, 0, 185, 280]
-    skillbar_and_hp: [0, 620, 245, 1080]
-    chat_and_menus: [1340, 765, 1920, 1080]
-    world_counts: [1820, 340, 1920, 420]
+    minimap_and_bars: [0, 0, 185, 280]
+    chat_and_skillbar: [1340, 765, 1920, 1080]
+    bottom_right_counts: [1820, 340, 1920, 420]
+    skillbar_left: [0, 620, 245, 1080]
+
+database:
+  path: "data/drill_state.sqlite3"
+  hard_negative_dir: "dataset/hard_negatives_1080"
 
 models:
   yolo_world:
@@ -20,7 +24,7 @@ models:
     imgsz: [544, 960]
     conf_threshold: 0.35
     mob_hp_bar_conf: 0.30
-    player_conf: 0.38
+    player_conf: 0.62
     npc_conf: 0.45
     zoom_crop_size: [540, 960]
   yolo_ui:
@@ -85,10 +89,10 @@ navigation:
 
 farming:
   player_center: [960, 540]
-  self_ignore_radius_px: 70.0
+  self_ignore_radius_px: 120.0
   anti_ks_player_radius_px: 220.0
   other_player_memory_sec: 4.0
-  min_other_player_height_px: 44.0
+  min_other_player_height_px: 58.0
   full_hp_bar_width_px: 64.0     # HUD HP bar stays 1:1 64px wide on 1920x1080
   min_mob_click_y: 235.0
   min_horizon_mob_height: 48.0
@@ -107,19 +111,20 @@ drill:
   point_blank_gap_px: 38.0
   engaged_keep_gap_px: 90.0
   max_acquire_gap_px: 480.0
+  other_player_min_conf: 0.62
   rear_turn_yaw_px: 360
   point_blank_dist_px: 125.0
   aim_tolerance_px: 85.0
   max_aim_yaw_px: 260
   close_in_step_ms: 320
   close_in_timeout_sec: 7.0
-  whiff_reposition_sec: 1.40
+  whiff_reposition_sec: 1.15
   whiff_step_w_ms: 240
   max_whiff_retries: 6
   max_drill_lock_sec: 32.0
-  post_kill_wait_sec: 1.50
+  post_kill_wait_sec: 0.65
   yaw_sweep_dx: 340
-  yaw_sweep_interval_sec: 0.90
+  yaw_sweep_interval_sec: 0.48
   max_idle_sweeps_before_recenter: 5
   heartbeat_timeout_ms: 3000
 

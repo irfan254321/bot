@@ -235,10 +235,10 @@ class PerceptionPipeline:
         if fh < 700 or fw < 1400:
             return raw_world
         px, py = self.cfg.farming.get("player_center", [fw // 2, fh // 2])
-        rx1 = max(190, int(px) - 420)
-        rx2 = min(fw - 180, int(px) + 420)
-        ry1 = max(170, int(py) - 310)
-        ry2 = min(fh - 160, int(py) + 160)
+        rx1 = max(190, int(px) - 460)
+        rx2 = min(fw - 180, int(px) + 460)
+        ry1 = max(150, int(py) - 340)
+        ry2 = min(fh - 160, int(py) + 170)
         if rx2 <= rx1 or ry2 <= ry1:
             return raw_world
         roi = bgr[ry1:ry2, rx1:rx2]
