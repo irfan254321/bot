@@ -115,6 +115,7 @@ class PerceptionPipeline:
             iou_threshold=float(yw["iou_threshold"]),
             threads=int(yw["threads"]),
             class_thresholds={
+                WorldClass.MOB_TARGET.value: float(yw.get("mob_target_conf", yw["conf_threshold"])),
                 WorldClass.GOLD_BAG.value: float(yw.get("gold_bag_conf", 0.25)),
                 WorldClass.MOB_HP_BAR.value: float(yw.get("mob_hp_bar_conf", 0.30)),
                 WorldClass.PLAYER.value: float(yw.get("player_conf", 0.50)),

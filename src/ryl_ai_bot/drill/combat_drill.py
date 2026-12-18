@@ -34,6 +34,9 @@ class DrillCombatController:
         self.bystander_mob_ids: set[int] = set()
         self.missing_since_ts: float | None = None
         self.last_hit_confirm_ts: float = -999.0
+        self.last_damage_progress_ts: float = -999.0
+        self.last_seen_hp_ratio: float | None = None
+        self.last_live_reaim_ts: float = -999.0
         self.whiff_streak: int = 0
         self.last_yaw_sweep_ts: float = -999.0
         self.last_pitch_fix_ts: float = -999.0
@@ -56,6 +59,9 @@ class DrillCombatController:
         self.bystander_mob_ids.clear()
         self.missing_since_ts = None
         self.last_hit_confirm_ts = -999.0
+        self.last_damage_progress_ts = -999.0
+        self.last_seen_hp_ratio = None
+        self.last_live_reaim_ts = -999.0
         self.whiff_streak = 0
         self.idle_sweeps = 0
         self.owned_mob_until.clear()
@@ -102,11 +108,15 @@ class DrillCombatController:
         return math.hypot(gap_x, gap_y)
 
     def _is_mob_behind_character(self, mob: Detection) -> bool:
-        """True when a non-overlapping monster sits in the lower half of the screen (behind character's back)."""
+        """True when a monster sits behind character's back (lower screen), not a tall front mob swinging down."""
         p = self._player_center()
         is_hd = self.cfg.screen_width >= 1400
         y1_lim = p.y + (10.0 if is_hd else 6.0)
         cy_lim = p.y + (52.0 if is_hd else 32.0)
+        # If the mob's top/head sits well above player center (e.g. tall Minotaur y1=480 swinging axe down to y2=745), it is in front!
+        front_head_margin = 25.0 if is_hd else 16.0
+        if mob.bbox.y1 <= (p.y - front_head_margin) and self._mob_body_gap_px(mob) <= (28.0 if is_hd else 18.0):
+            return False
         return mob.bbox.y1 > y1_lim or mob.bbox.cy > cy_lim
 
     def _shift_on_camera_yaw(self, yaw_dx: int) -> None:
@@ -263,24 +273,31 @@ class DrillCombatController:
         now = frame.timestamp
         d_cfg = self.cfg.drill
         is_hd = self.cfg.screen_width >= 1400
-        point_blank_gap = float(d_cfg.get("point_blank_gap_px", 38.0 if is_hd else 22.0))
-        keep_gap = float(d_cfg.get("engaged_keep_gap_px", 90.0 if is_hd else 58.0))
-        whiff_check_sec = float(d_cfg.get("whiff_reposition_sec", 1.4))
+        point_blank_gap = float(d_cfg.get("point_blank_gap_px", 26.0 if is_hd else 22.0))
+        keep_gap = float(d_cfg.get("engaged_keep_gap_px", 80.0 if is_hd else 58.0))
+        whiff_check_sec = float(d_cfg.get("whiff_reposition_sec", 1.05))
+        stall_reposition_sec = float(d_cfg.get("damage_stall_reposition_sec", 1.25))
         close_in_timeout = float(d_cfg.get("close_in_timeout_sec", 7.0))
         max_lock_sec = float(d_cfg.get("max_drill_lock_sec", 32.0))
-        post_kill_wait = float(d_cfg.get("post_kill_wait_sec", 1.5))
+        post_kill_wait = float(d_cfg.get("post_kill_wait_sec", 0.55 if is_hd else 1.5))
         max_whiffs = int(d_cfg.get("max_whiff_retries", 6))
+        cx_mid = self.cfg.screen_width * 0.5
+        engage_aim_err = float(d_cfg.get("engage_max_aim_err_px", 105.0 if is_hd else 72.0))
 
-        # Phase A: 360° Point-blank gap closer (smooth continuous HoldKey W until body contact!)
+        # Phase A: 360° Point-blank gap closer (smooth continuous HoldKey W until aligned body contact!)
         if self.phase == DrillPhase.AIM_AND_CLOSE_IN:
             active_hp_bar = self._has_active_combat_hp_bar(frame)
             others = self._other_players(frame, now)
             mob = self._resolve_locked_mob(frame, active_hp_bar)
             if mob is None:
-                prefix = self.release_move("stop_w_target_missing") + self.set_drill(False, "stop_drill_while_closing_in")
                 if self.missing_since_ts is None:
                     self.missing_since_ts = now
-                if (now - self.missing_since_ts) >= 0.55:
+                missing_dt = now - self.missing_since_ts
+                prefix = self.set_drill(False, "stop_drill_while_closing_in")
+                # Tolerate 1-2 frame YOLO flicker without slamming brakes on W; stop W only after >=0.35s missing
+                if missing_dt >= 0.35:
+                    prefix = self.release_move("stop_w_target_missing") + prefix
+                if missing_dt >= 0.55:
                     self.phase = DrillPhase.SCAN_360
                     self.locked_mob_id = None
                 return prefix
@@ -318,11 +335,26 @@ class DrillCombatController:
                     self.locked_mob_id = None
                     return self.release_move("stop_w_ks_abort") + self.set_drill(False, "abort_drill_ks_stolen")
 
-            # Drill hits 360° around character body: as soon as mob touches/overlaps body from ANY side, DRILL IMMEDIATELY!
+            # Drill hits when in front & aligned at point-blank body contact (turn first if rear/side!)
             if gap_pb <= point_blank_gap:
+                if self._is_mob_behind_character(mob):
+                    turn_mag = int(d_cfg.get("rear_turn_yaw_px", round(155.0 * self.cfg.scale_x)))
+                    turn_dx = turn_mag if mob.bbox.cx >= self._player_center().x else -turn_mag
+                    self._shift_on_camera_yaw(turn_dx)
+                    return self.release_move("stop_w_turn_rear_pb") + self.set_drill(False, "stop_drill_while_closing_in") + [
+                        MouseLookIntent(dx=turn_dx, dy=0, steps=4, reason=f"drill_turn_rear_mob#{mob.track_id}")
+                    ]
+                if abs(mob.bbox.cx - cx_mid) > engage_aim_err:
+                    dx_pb = self._aim_dx(mob)
+                    self._shift_on_camera_yaw(dx_pb)
+                    return self.release_move("stop_w_align_pb") + self.set_drill(False, "stop_drill_while_closing_in") + [
+                        MouseLookIntent(dx=dx_pb, dy=0, steps=4, reason=f"drill_aim_mob#{mob.track_id}")
+                    ]
                 self.phase = DrillPhase.DRILL_ENGAGE
                 self.engage_started_ts = now
                 self.last_hit_confirm_ts = now
+                self.last_damage_progress_ts = now
+                self.last_seen_hp_ratio = mob.hp_ratio_est
                 self.whiff_streak = 0
                 if active_hp_bar:
                     self.combat_engaged = True
@@ -359,7 +391,7 @@ class DrillCombatController:
                 acts.extend(self.release_move("stop_w_wide_aim"))
             return acts
 
-        # Phase B: Drilling at 360° point-blank -> HARD-LOCK continuously until monster dies!
+        # Phase B: Drilling at point-blank -> re-aim live if mob drifts, break whiff locks quickly!
         if self.phase == DrillPhase.DRILL_ENGAGE:
             move_stop = self.release_move("stop_w_in_drill")
             elapsed = now - self.engage_started_ts
@@ -367,9 +399,13 @@ class DrillCombatController:
             mob = self._resolve_locked_mob(frame, active_hp_bar)
 
             if active_hp_bar:
-                self.combat_engaged = True
-                self.last_hit_confirm_ts = now
-                self.whiff_streak = 0
+                if mob is None or mob.hp_ratio_est is None or mob.hp_ratio_est < 0.96:
+                    self.combat_engaged = True
+                    self.last_hit_confirm_ts = now
+                    self.whiff_streak = 0
+                if mob is None:
+                    # Red-flash / huge damage numbers occluding body while HP bar visible -> keep damage timer alive briefly
+                    self.last_damage_progress_ts = max(self.last_damage_progress_ts, now - (stall_reposition_sec * 0.4))
 
             if mob is not None:
                 gap_pb = self._mob_body_gap_px(mob)
@@ -379,7 +415,17 @@ class DrillCombatController:
                 if mob.hp_ratio_est is not None:
                     if self.lock_initial_hp_ratio is None:
                         self.lock_initial_hp_ratio = mob.hp_ratio_est
-                    elif (self.lock_initial_hp_ratio - mob.hp_ratio_est) >= 0.04 or mob.hp_ratio_est < 0.97:
+                    if self.last_seen_hp_ratio is None:
+                        self.last_seen_hp_ratio = mob.hp_ratio_est
+                    elif (self.last_seen_hp_ratio - mob.hp_ratio_est) >= 0.03:
+                        self.last_damage_progress_ts = now
+                        self.last_seen_hp_ratio = mob.hp_ratio_est
+                        self.combat_engaged = True
+                        self.last_hit_confirm_ts = now
+                        self.whiff_streak = 0
+                    elif mob.hp_ratio_est > (self.last_seen_hp_ratio + 0.08):
+                        self.last_seen_hp_ratio = mob.hp_ratio_est
+                    if (self.lock_initial_hp_ratio - mob.hp_ratio_est) >= 0.04 or mob.hp_ratio_est < 0.94:
                         self.combat_engaged = True
                         self.last_hit_confirm_ts = now
                         self.whiff_streak = 0
@@ -392,7 +438,55 @@ class DrillCombatController:
                 self.combat_engaged = False
                 return self.set_drill(False, "drill_max_lock_timeout")
 
-            # HARD-LOCK: Once first hit is confirmed (combat_engaged), NEVER pause drill and NEVER press W until monster is dead!
+            # Live stall/drift check even when combat_engaged=True: NEVER swing at empty air for 20s if mob moved behind/out!
+            if mob is not None:
+                gap_pb = self._mob_body_gap_px(mob)
+                off_center = abs(mob.bbox.cx - cx_mid)
+                behind_self = self._is_mob_behind_character(mob)
+                no_dmg_stalled = (now - self.last_damage_progress_ts) >= stall_reposition_sec and elapsed >= stall_reposition_sec
+                out_of_melee = gap_pb > (point_blank_gap + (28.0 if is_hd else 18.0))
+                full_hp_untouched = mob.hp_ratio_est is not None and mob.hp_ratio_est >= 0.95
+                if behind_self or (no_dmg_stalled and (out_of_melee or off_center > 95.0 or full_hp_untouched or not active_hp_bar)):
+                    self.whiff_streak += 1
+                    self.last_hit_confirm_ts = now
+                    self.last_damage_progress_ts = now
+                    if self.whiff_streak >= max_whiffs:
+                        if self.locked_mob_id is not None:
+                            self.stall_ignored_until[self.locked_mob_id] = now + 8.0
+                        self.phase = DrillPhase.SCAN_360
+                        self.locked_mob_id = None
+                        self.combat_engaged = False
+                        return move_stop + self.set_drill(False, "abort_drill_whiff_limit")
+                    self.combat_engaged = False
+                    acts = move_stop + self.set_drill(False, f"pause_drill_reposition#{self.whiff_streak}")
+                    if behind_self:
+                        turn_mag = int(d_cfg.get("rear_turn_yaw_px", round(155.0 * self.cfg.scale_x)))
+                        turn_dx = turn_mag if mob.bbox.cx >= self._player_center().x else -turn_mag
+                        self._shift_on_camera_yaw(turn_dx)
+                        acts.append(MouseLookIntent(dx=turn_dx, dy=0, steps=4, reason=f"drill_whiff_turn_rear#{self.whiff_streak}"))
+                    else:
+                        dx = self._aim_dx(mob)
+                        if self.whiff_streak == 3:
+                            acts.append(TapKeyIntent(key="s", hold_ms=150, reason="drill_whiff_step_back_s"))
+                        if abs(dx) >= 6:
+                            self._shift_on_camera_yaw(dx)
+                            acts.append(MouseLookIntent(dx=dx, dy=0, steps=4, reason=f"drill_reaim#{self.whiff_streak}"))
+                        step_ms = int(d_cfg.get("whiff_step_w_ms", 240))
+                        acts.append(TapKeyIntent(key="w", hold_ms=step_ms, reason=f"drill_whiff_step_w#{self.whiff_streak}"))
+                    self.phase = DrillPhase.AIM_AND_CLOSE_IN
+                    return acts
+
+                # Live micro re-aim without stopping Drill when mob shifts slightly left/right while still close!
+                if off_center > max(95.0, engage_aim_err) and gap_pb <= keep_gap and (now - self.last_live_reaim_ts) >= 0.35:
+                    dx_live = self._aim_dx(mob)
+                    if abs(dx_live) >= 6:
+                        self.last_live_reaim_ts = now
+                        self._shift_on_camera_yaw(dx_live)
+                        return move_stop + self.set_drill(True, "keep_drill_hard_locked") + [
+                            MouseLookIntent(dx=dx_live, dy=0, steps=3, reason="drill_live_reaim")
+                        ]
+
+            # HARD-LOCK: While monster is in front & taking hits (or briefly occluded by damage numbers), keep drilling!
             if self.combat_engaged:
                 still_fighting = active_hp_bar or (mob is not None and self._mob_body_gap_px(mob) <= keep_gap)
                 if still_fighting:
@@ -406,7 +500,7 @@ class DrillCombatController:
                     self.locked_mob_id = None
                     self.combat_engaged = False
                     return move_stop + self.set_drill(False, "drill_mob_killed_no_loot")
-                # Keep drilling through brief damage-number occlusion (e.g. '1670' covering mob for < 1.5s)
+                # Keep drilling through brief damage-number occlusion (e.g. '1670' covering mob for < 0.55s)
                 return move_stop + self.set_drill(True, "keep_drill_confirming_kill")
 
             # Not yet combat_engaged (waiting for first hit to register)
@@ -489,11 +583,13 @@ class DrillCombatController:
                 for d in frame.find_world(WorldClass.MOB_TARGET)
                 if d.track_id is not None and d.track_id != target.track_id and self._mob_body_gap_px(d) > keep_gap
             }
-            # Immediate 360° engage if target is already touching our body!
-            if self._mob_body_gap_px(target) <= point_blank_gap:
+            # Immediate aligned engage if target is already touching our body in front!
+            if self._mob_body_gap_px(target) <= point_blank_gap and not self._is_mob_behind_character(target) and abs(target.bbox.cx - cx_mid) <= engage_aim_err:
                 self.phase = DrillPhase.DRILL_ENGAGE
                 self.engage_started_ts = now
                 self.last_hit_confirm_ts = now
+                self.last_damage_progress_ts = now
+                self.last_seen_hp_ratio = target.hp_ratio_est
                 if self._has_active_combat_hp_bar(frame):
                     self.combat_engaged = True
                 return self.set_drill(True, f"start_drill_mob#{self.locked_mob_id}")

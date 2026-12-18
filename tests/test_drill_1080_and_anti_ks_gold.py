@@ -478,3 +478,66 @@ def test_win32_direct_driver_boot_wasd_and_ocr_328_guard():
     assert r1 is not None and int(r1.y) == 3288
     r_typo = kal.update(CoordReading(1239.0, 328.0, 0.95), now=10.2)
     assert r_typo is not None and r_typo.is_predicted and r_typo.y > 3200.0
+
+
+def test_openvino_multithread_ui_skip_and_drill_stall_guard(tmp_path: Path):
+    import numpy as np
+    from ryl_ai_bot.perception.model_runner import CompiledModelRunner
+    from ryl_ai_bot.runtime.engine import BotRuntimeEngine
+
+    # 1. Host threads>=2 selects OpenVINO CPU backend automatically while VM threads=1 keeps onnxruntime
+    ov_runner = CompiledModelRunner(Path("models/onnx_1080/pov_pitch_1080.onnx"), threads=4)
+    assert ov_runner.backend == "openvino"
+    ort_runner = CompiledModelRunner(Path("models/onnx_1080/pov_pitch_1080.onnx"), threads=1)
+    assert ort_runner.backend == "onnxruntime"
+
+    # 2. Drill Combat: 0.2s YOLO flicker while closing-in keeps HoldKey W smoothly without slamming brakes
+    cfg = load_config("config/drill_1920x1080.yaml")
+    ctrl = DrillCombatController(cfg)
+    mob_front = Detection(WorldClass.MOB_TARGET.value, 0.88, BBox(895, 295, 1025, 425), track_id=41)
+    ctrl.step(PerceptionFrame(timestamp=1.0, pov=POVClass.IDEAL_POV, world_detections=[mob_front]))
+    assert ctrl.phase == DrillPhase.AIM_AND_CLOSE_IN
+    acts_chase = ctrl.step(PerceptionFrame(timestamp=1.1, pov=POVClass.IDEAL_POV, world_detections=[mob_front]))
+    assert any(isinstance(a, HoldKeyIntent) and a.key == "w" and a.hold for a in acts_chase)
+    acts_flicker = ctrl.step(PerceptionFrame(timestamp=1.25, pov=POVClass.IDEAL_POV, world_detections=[]))
+    assert ctrl.holding_close_w is True
+    assert not any(isinstance(a, HoldKeyIntent) and a.key == "w" and not a.hold for a in acts_flicker)
+
+    # 3. No-damage stall guard (video t=70..92s scenario): full-HP 1.0 mob + green bar must NOT lock Drill 22s!
+    ctrl.reset()
+    mob_engaged = Detection(WorldClass.MOB_TARGET.value, 0.90, BBox(885, 390, 1035, 560), track_id=1, hp_ratio_est=0.88)
+    bar_mid = Detection(WorldClass.MOB_HP_BAR.value, 0.80, BBox(925, 382, 995, 386))
+    ctrl.step(PerceptionFrame(timestamp=10.0, pov=POVClass.IDEAL_POV, world_detections=[mob_engaged, bar_mid]))
+    assert ctrl.phase == DrillPhase.DRILL_ENGAGE
+    assert ctrl.combat_engaged is True
+    # Monster shifts aside/behind with full 1.0 bar -> after >=1.3s with 0 damage progress, must pause & reposition!
+    mob_stalled = Detection(WorldClass.MOB_TARGET.value, 0.89, BBox(740, 455, 895, 625), track_id=1, hp_ratio_est=1.0)
+    bar_full = Detection(WorldClass.MOB_HP_BAR.value, 0.80, BBox(785, 445, 849, 449))
+    ctrl.step(PerceptionFrame(timestamp=10.5, pov=POVClass.IDEAL_POV, world_detections=[mob_stalled, bar_full]))
+    acts_reaim = ctrl.step(PerceptionFrame(timestamp=11.4, pov=POVClass.IDEAL_POV, world_detections=[mob_stalled, bar_full]))
+    assert ctrl.phase == DrillPhase.AIM_AND_CLOSE_IN
+    assert ctrl.drill_active is False
+    assert any(isinstance(a, DrillLoopIntent) and not a.enabled for a in acts_reaim)
+    assert any(isinstance(a, MouseLookIntent) for a in acts_reaim)
+
+    # 4. Drill Engine skips YOLO_UI during AIM_AND_CLOSE_IN & throttles outdoor UI polling in SCAN_360
+    db = BotDatabase(tmp_path / "drill_ui_skip.sqlite3")
+    eng = BotRuntimeEngine(cfg, db=db, live=False)
+    ui_calls = {"n": 0}
+    orig_ui = eng.perception.detect_ui_verified
+
+    def _spy_ui(bgr):
+        ui_calls["n"] += 1
+        return orig_ui(bgr)
+
+    eng.perception.detect_ui_verified = _spy_ui  # type: ignore[method-assign]
+    eng.hfsm.nav.known_interface_mode = "keyboard"
+    eng.hfsm.transition(BotState.FARM_MOUSE, 100.0, "test")
+    blank = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    eng.step_once(blank, 100.1)
+    eng.step_once(blank, 100.3)
+    assert ui_calls["n"] == 1  # throttled over 1.5s interval in SCAN_360
+    eng.hfsm.farm.phase = DrillPhase.AIM_AND_CLOSE_IN
+    eng.step_once(blank, 102.0)
+    assert ui_calls["n"] == 1  # strictly 0 UI calls during close-in & combat!
+    db.close()

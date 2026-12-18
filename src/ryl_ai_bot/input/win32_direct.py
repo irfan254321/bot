@@ -172,8 +172,9 @@ class Win32DirectInputDriver:
 
         self._drill_event = threading.Event()
         self._stop_event = threading.Event()
+        self._drill_key_hold_ms: float = float(max(10, int(cfg.drill.get("drill_key_hold_ms", 14))))
         self._drill_gap_ms: int = max(20, int(cfg.drill.get("drill_gap_ms", 50)))
-        self._drill_cycle_rest_ms: int = max(15, int(cfg.drill.get("drill_cycle_rest_ms", 55)))
+        self._drill_cycle_rest_ms: int = max(15, int(cfg.drill.get("drill_cycle_rest_ms", 28)))
         self._last_heartbeat_mono: float = time.monotonic()
         self._drill_thread: threading.Thread | None = None
         self._timer_period_set: bool = False
@@ -290,7 +291,7 @@ class Win32DirectInputDriver:
                 continue
 
             _send_scancode_event(SCANCODES["space"], key_up=False)
-            self._sleep_ms(22.0)
+            self._sleep_ms(self._drill_key_hold_ms)
             _send_scancode_event(SCANCODES["space"], key_up=True)
             if not self._drill_event.is_set() or not self._is_focused_fn():
                 continue
@@ -300,7 +301,7 @@ class Win32DirectInputDriver:
                 continue
 
             _send_mouse_event(MOUSEEVENTF_LEFTDOWN)
-            self._sleep_ms(22.0)
+            self._sleep_ms(self._drill_key_hold_ms)
             _send_mouse_event(MOUSEEVENTF_LEFTUP)
 
             self._sleep_ms(float(self._drill_cycle_rest_ms))

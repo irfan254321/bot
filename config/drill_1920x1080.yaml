@@ -16,6 +16,9 @@ vm_display:
     chat_and_skillbar: [1340, 765, 1920, 1080]
     bottom_right_counts: [1820, 340, 1920, 420]
     skillbar_left: [0, 620, 245, 1080]
+  adaptive_fps:
+    farming_hz: 20.0
+    travel_hz: 12.0
 
 database:
   path: "data/drill_state.sqlite3"
@@ -25,20 +28,24 @@ models:
   yolo_world:
     path: "models/onnx_1080/yolo_world_1080.onnx"
     imgsz: [544, 960]
-    conf_threshold: 0.35
+    conf_threshold: 0.32
+    mob_target_conf: 0.28
     mob_hp_bar_conf: 0.30
     player_conf: 0.62
     npc_conf: 0.45
+    threads: 6
     zoom_crop_size: [540, 960]
   yolo_ui:
     path: "models/onnx_1080/yolo_ui_1080.onnx"
     imgsz: [544, 960]
     conf_threshold: 0.35
     banner_conf: 0.25
+    threads: 4
   pov_pitch_cnn:
     path: "models/onnx_1080/pov_pitch_1080.onnx"
     imgsz: [120, 160]
     conf_threshold: 0.55
+    threads: 4
   hud_ocr_ai:
     path: "models/onnx_1080/hud_ocr_1080.onnx"
     coords_roi: [4, 120, 100, 138]
@@ -46,6 +53,7 @@ models:
     gold_extra_rois:
       - [1580, 580, 1730, 608]
       - [1580, 535, 1730, 560]
+    threads: 4
 
 navigation:
   # Direct North overland walk from Caernarvon (1074, 2632) -> Giant Minotaur (1238, 3286); no teleporter needed
@@ -111,26 +119,29 @@ farming:
 
 drill:
   enabled: true
+  drill_key_hold_ms: 14
   drill_gap_ms: 50
-  drill_cycle_rest_ms: 55
-  # 360° body-contact gap around [960, 540]: <=38px starts Drill immediately; hard-locked until mob dies
-  point_blank_gap_px: 38.0
-  engaged_keep_gap_px: 90.0
+  drill_cycle_rest_ms: 28
+  outdoor_ui_check_interval_sec: 1.5
+  # 360° body-contact gap around [960, 540]: <=26px + facing front starts Drill; no-damage stall watchdog prevents whiff lock
+  point_blank_gap_px: 26.0
+  engaged_keep_gap_px: 80.0
   max_acquire_gap_px: 480.0
   other_player_min_conf: 0.62
   rear_turn_yaw_px: 360
   point_blank_dist_px: 125.0
-  aim_tolerance_px: 85.0
-  max_aim_yaw_px: 260
+  aim_tolerance_px: 68.0
+  max_aim_yaw_px: 280
   close_in_step_ms: 320
   close_in_timeout_sec: 7.0
-  whiff_reposition_sec: 1.15
+  whiff_reposition_sec: 1.05
+  damage_stall_reposition_sec: 1.25
   whiff_step_w_ms: 240
   max_whiff_retries: 6
   max_drill_lock_sec: 32.0
-  post_kill_wait_sec: 0.65
+  post_kill_wait_sec: 0.55
   yaw_sweep_dx: 340
-  yaw_sweep_interval_sec: 0.48
+  yaw_sweep_interval_sec: 0.42
   max_idle_sweeps_before_recenter: 5
   heartbeat_timeout_ms: 3000
 

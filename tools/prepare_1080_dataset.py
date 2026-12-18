@@ -863,9 +863,170 @@ def add_loot_pile_hard_negatives(video_path: str = r"C:\Users\Desto\.gemini\anti
     print(f"[Loot HN 1080p] Added solo loot-pile negative frames -> {added}")
 
 
+def add_close_combat_mob_frames(video_path: str = r"C:\Users\Desto\.gemini\antigravity\brain\701747cd-fd56-4709-b187-f8b062dabfbd\.user_uploaded\media_1797604408988_b0d981e6.mp4") -> None:
+    """Add solo close-combat Minotaur frames (red-flash, mid-swing, dmg-number occluded) into dataset/world_1080."""
+    det1080 = OpenVinoYoloDetector("models/onnx_1080/yolo_world_1080.onnx", WORLD_CLASSES, (544, 960), 0.25)
+    old_det = OpenVinoYoloDetector("models/onnx/yolo_world.onnx", WORLD_CLASSES, (608, 800), 0.28)
+    assert det1080.try_load(), "models/onnx_1080/yolo_world_1080.onnx missing"
+    assert old_det.try_load(), "models/onnx/yolo_world.onnx missing"
+
+    out_root = Path("dataset/world_1080")
+    for split in ("train", "val"):
+        for p in (out_root / "images" / split).glob("vid_combat_*.png"):
+            p.unlink(missing_ok=True)
+        for p in (out_root / "labels" / split).glob("vid_combat_*.txt"):
+            p.unlink(missing_ok=True)
+
+    vp = Path(video_path)
+    assert vp.exists(), f"Missing video: {vp}"
+    cap = cv2.VideoCapture(str(vp))
+    fps = max(1.0, cap.get(cv2.CAP_PROP_FPS))
+    secs = sorted(set(list(range(2, 29, 2)) + list(range(70, 105, 1)) + list(range(200, 217, 2)) + list(range(232, 241, 2))))
+    previews: list[np.ndarray] = []
+    added = {"train": 0, "val": 0}
+
+    for idx, sec in enumerate(secs):
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(sec * fps))
+        ok, fr = cap.read()
+        if not ok or fr is None:
+            continue
+        im = cv2.resize(fr, (1920, 1080), interpolation=cv2.INTER_LINEAR)
+
+        # Multi-teacher + HP-bar corroborated mob labeling (eliminates dropped-weapon FP while recovering rearing close-ups!)
+        hp_bars_raw = [
+            (hx1, hy1, hx2, hy2)
+            for _, hx1, hy1, hx2, hy2 in _detect_mob_hp_bars_1080(im, [])
+            if hy2 <= 545.0 and (hx2 - hx1) >= 16.0 and (hy2 - hy1) <= 9.0 and ((hx2 - hx1) / max(1.0, hy2 - hy1)) >= 2.8
+        ]
+
+        def _near_hp_bar(bx1: float, by1: float, bx2: float, by2: float) -> bool:
+            bcx = (bx1 + bx2) * 0.5
+            for hx1, hy1, hx2, hy2 in hp_bars_raw:
+                hcx, hcy = (hx1 + hx2) * 0.5, (hy1 + hy2) * 0.5
+                if abs(hcx - bcx) <= max(110.0, (bx2 - bx1) * 0.55) and (by1 - 55.0) <= hcy <= (by1 + 95.0):
+                    return True
+            return False
+
+        d1080_low = OpenVinoYoloDetector("models/onnx_1080/yolo_world_1080.onnx", WORLD_CLASSES, (544, 960), 0.18)
+        d1080_low._compiled = det1080._compiled
+        raw_1080 = [
+            d
+            for d in d1080_low.detect(im)
+            if d.label == "mob_target"
+            and 215.0 <= d.bbox.y1
+            and d.bbox.y2 <= 960.0
+            and d.bbox.width >= 52.0
+            and d.bbox.height >= 72.0
+            and not _overlaps_hud(d.bbox.x1, d.bbox.y1, d.bbox.x2, d.bbox.y2)
+            and not (d.bbox.x1 < 440.0 and d.bbox.y1 < 280.0 and d.confidence < 0.72)
+        ]
+
+        old_det_low = OpenVinoYoloDetector("models/onnx/yolo_world.onnx", WORLD_CLASSES, (608, 800), 0.18)
+        old_det_low._compiled = old_det._compiled
+        cx_tile = im[220:860, 520:1320]
+        raw_old: list[tuple[float, float, float, float, float]] = []
+        for d in old_det_low.detect(cx_tile):
+            if d.label != "mob_target":
+                continue
+            bx1 = d.bbox.x1 + 520.0
+            by1 = d.bbox.y1 + 220.0
+            bx2 = d.bbox.x2 + 520.0
+            by2 = d.bbox.y2 + 220.0
+            bw, bh = bx2 - bx1, by2 - by1
+            if bw < 50.0 or bh < 75.0 or _overlaps_hud(bx1, by1, bx2, by2):
+                continue
+            if abs((bx1 + bx2) * 0.5 - 960.0) <= 42.0 and abs((by1 + by2) * 0.5 - 540.0) <= 50.0 and bh < 135.0:
+                continue
+            raw_old.append((bx1, by1, bx2, by2, float(d.confidence)))
+
+        def _iou_box(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+            ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+            ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+            if ix2 <= ix1 or iy2 <= iy1:
+                return 0.0
+            inter = (ix2 - ix1) * (iy2 - iy1)
+            ua = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+            return inter / max(1.0, ua)
+
+        mob_cands: list[tuple[float, float, float, float, float]] = []
+        for d in raw_1080:
+            ab = (d.bbox.x1, d.bbox.y1, d.bbox.x2, d.bbox.y2)
+            has_old = any(_iou_box(ab, ob[:4]) >= 0.16 for ob in raw_old)
+            if d.confidence >= 0.66 or (d.confidence >= 0.34 and (has_old or _near_hp_bar(*ab))):
+                mob_cands.append((*ab, float(d.confidence)))
+
+        for ob in raw_old:
+            ab = ob[:4]
+            has_1080 = any(_iou_box(ab, (d.bbox.x1, d.bbox.y1, d.bbox.x2, d.bbox.y2)) >= 0.16 for d in raw_1080)
+            if ob[4] >= 0.55 or (ob[4] >= 0.18 and (has_1080 or _near_hp_bar(*ab))):
+                mob_cands.append((*ab, ob[4]))
+
+        # Merge fragmented overlapping sub-boxes of the same close-up Minotaur into 1 clean full-body box
+        merged_mobs: list[list[float]] = []
+        for x1, y1, x2, y2, conf in sorted(mob_cands, key=lambda c: (c[2] - c[0]) * (c[3] - c[1]), reverse=True):
+            merged_into = False
+            for mb in merged_mobs:
+                ix1, iy1 = max(x1, mb[0]), max(y1, mb[1])
+                ix2, iy2 = min(x2, mb[2]), min(y2, mb[3])
+                if ix2 > ix1 and iy2 > iy1:
+                    inter = (ix2 - ix1) * (iy2 - iy1)
+                    area_a = max(1.0, (x2 - x1) * (y2 - y1))
+                    area_b = max(1.0, (mb[2] - mb[0]) * (mb[3] - mb[1]))
+                    if inter / min(area_a, area_b) >= 0.28:
+                        mb[0] = min(mb[0], x1)
+                        mb[1] = min(mb[1], y1)
+                        mb[2] = max(mb[2], x2)
+                        mb[3] = max(mb[3], y2)
+                        mb[4] = max(mb[4], conf)
+                        merged_into = True
+                        break
+            if not merged_into:
+                merged_mobs.append([x1, y1, x2, y2, conf])
+
+        boxes: list[tuple[int, float, float, float, float]] = [
+            (WORLD_CLS["mob_target"], mb[0], mb[1], mb[2], mb[3])
+            for mb in merged_mobs
+            if (mb[2] - mb[0]) <= 460.0 and (mb[3] - mb[1]) <= 520.0
+        ]
+        for cid, hx1, hy1, hx2, hy2 in _detect_mob_hp_bars_1080(im, []):
+            hw, hh = hx2 - hx1, hy2 - hy1
+            if hy2 <= 545.0 and hw >= 16.0 and hh <= 9.0 and (hw / max(1.0, hh)) >= 2.8:
+                boxes.append((cid, hx1, hy1, hx2, hy2))
+
+        # Only keep frames that actually contain >=1 Minotaur box (no empty labels on missed frames)
+        if not any(b[0] == WORLD_CLS["mob_target"] for b in boxes):
+            continue
+
+        split = "val" if (idx % 6 == 0) else "train"
+        stem = f"vid_combat_{sec:03d}s"
+        lines = []
+        vis = im.copy()
+        for cid, x1, y1, x2, y2 in boxes:
+            ncx = ((x1 + x2) * 0.5) / 1920.0
+            ncy = ((y1 + y2) * 0.5) / 1080.0
+            nw = max(0.002, (x2 - x1) / 1920.0)
+            nh = max(0.002, (y2 - y1) / 1080.0)
+            lines.append(f"{cid} {ncx:.6f} {ncy:.6f} {nw:.6f} {nh:.6f}")
+            col = (0, 255, 0) if cid == 1 else (0, 0, 255)
+            cv2.rectangle(vis, (int(x1), int(y1)), (int(x2), int(y2)), col, 2)
+
+        cv2.imwrite(str(out_root / "images" / split / f"{stem}.png"), im)
+        (out_root / "labels" / split / f"{stem}.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        added[split] += 1
+        if len(previews) < 4 and sec in (4, 72, 84, 96, 208):
+            previews.append(cv2.resize(vis, (640, 360)))
+
+    cap.release()
+    if len(previews) >= 2:
+        SCRATCH_DIR.mkdir(parents=True, exist_ok=True)
+        n = len(previews) - len(previews) % 2
+        cv2.imwrite(str(SCRATCH_DIR / "preview_combat_mobs_1080.png"), np.vstack([np.hstack(previews[i : i + 2]) for i in range(0, n, 2)]))
+    print(f"[Combat Mobs 1080p] Added solo close-combat frames -> {added}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--stage", choices=["ocr", "ui", "world", "loot_neg", "all"], default="ocr")
+    parser.add_argument("--stage", choices=["ocr", "ui", "world", "loot_neg", "combat_mobs", "all"], default="ocr")
     args = parser.parse_args()
     if args.stage in ("ocr", "all"):
         build_ocr_1080_dataset()
@@ -875,6 +1036,8 @@ def main() -> int:
         build_world_1080_dataset()
     if args.stage == "loot_neg":
         add_loot_pile_hard_negatives()
+    if args.stage == "combat_mobs":
+        add_close_combat_mob_frames()
     return 0
 
 

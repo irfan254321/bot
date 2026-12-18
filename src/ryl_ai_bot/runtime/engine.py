@@ -61,6 +61,7 @@ class BotRuntimeEngine:
         self._kill_requested = False
         self._black_frames = 0
         self._last_hard_neg_ts = -999.0
+        self._last_drill_ui_check_ts = -999.0
         self._last_heartbeat_ts = -999.0
         self._last_focus_log_ts = -999.0
         self._had_focus = False
@@ -258,8 +259,20 @@ class BotRuntimeEngine:
         )
         skip_mid_combat_ui = (
             self.hfsm.state == BotState.FARM_MOUSE
-            and self.hfsm.farm.phase in (FarmPhase.LOCKED_ATTACK, FarmPhase.LOOT_E, DrillPhase.DRILL_ENGAGE)
+            and self.hfsm.farm.phase in (FarmPhase.LOCKED_ATTACK, FarmPhase.LOOT_E, DrillPhase.DRILL_ENGAGE, DrillPhase.AIM_AND_CLOSE_IN)
         )
+        if (
+            not skip_mid_combat_ui
+            and self.cfg.bot_mode == "drill"
+            and not self.hfsm.nav.is_awaiting_mode_banner
+            and bool(self.cfg.navigation.get("lock_keyboard_mode", False))
+            and self.hfsm.state in (BotState.FARM_MOUSE, BotState.TRAVEL_WASD_TO_SPOT, BotState.LEASH_RETURN_WASD)
+        ):
+            ui_interval = float(self.cfg.drill.get("outdoor_ui_check_interval_sec", 1.5))
+            if (now - self._last_drill_ui_check_ts) < ui_interval:
+                skip_mid_combat_ui = True
+            else:
+                self._last_drill_ui_check_ts = now
         zoom_focus_fn = getattr(self.hfsm.farm, "preferred_zoom_focus_xy", None)
         zoom_focus = zoom_focus_fn() if (callable(zoom_focus_fn) and self.hfsm.state == BotState.FARM_MOUSE) else None
         frame = self.perception.process(
