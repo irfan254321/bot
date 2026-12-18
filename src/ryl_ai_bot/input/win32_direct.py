@@ -176,14 +176,14 @@ class Win32DirectInputDriver:
         self._drill_key_hold_ms: float = float(max(12, int(cfg.drill.get("drill_key_hold_ms", 18))))
         self._drill_gap_ms: int = max(20, int(cfg.drill.get("drill_gap_ms", 50)))
         self._drill_cycle_rest_ms: int = max(12, int(cfg.drill.get("drill_cycle_rest_ms", 16)))
+        self._last_heartbeat_mono: float = time.monotonic()
+        self._drill_thread: threading.Thread | None = None
+        self._timer_period_set: bool = False
 
     def set_focus_state(self, focused: bool) -> None:
         self._focused_cached = bool(focused)
         if not self._focused_cached:
             self._drill_event.clear()
-        self._last_heartbeat_mono: float = time.monotonic()
-        self._drill_thread: threading.Thread | None = None
-        self._timer_period_set: bool = False
 
     def consume_restarted(self) -> bool:
         return False

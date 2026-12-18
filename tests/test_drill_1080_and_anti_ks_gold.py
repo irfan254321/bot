@@ -450,7 +450,16 @@ def test_win32_direct_driver_boot_wasd_and_ocr_328_guard():
     assert cfg.raw.get("input", {}).get("backend") == "win32_direct"
     assert SCANCODES["w"] == 0x11 and SCANCODES["space"] == 0x39
 
-    # 1. Zero-AHK Win32DirectInputDriver holds/releases scancodes & manages Drill thread event cleanly
+    # 1. Zero-AHK Win32DirectInputDriver holds/releases scancodes & manages Drill thread cleanly (including live start/close!)
+    drv_live = Win32DirectInputDriver(cfg, is_focused_fn=lambda: False, dry_run=False)
+    drv_live.start()
+    try:
+        assert drv_live._drill_thread is not None and drv_live._drill_thread.is_alive()
+        drv_live.set_focus_state(False)
+        assert drv_live._focused_cached is False
+    finally:
+        drv_live.close()
+
     drv = Win32DirectInputDriver(cfg, dry_run=True)
     assert drv.execute(HoldKeyIntent(key="w", hold=True, reason="test_hold"))
     assert "w" in drv._held_keys
