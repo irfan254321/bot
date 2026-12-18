@@ -85,6 +85,16 @@ while true {
         WriteReply("OK|QUIT")
         break
     }
+    uFast := StrUpper(line)
+    if (uFast = "HEARTBEAT") {
+        gLastHeartbeatTick := A_TickCount
+        WriteReply("OK|HEARTBEAT")
+        continue
+    }
+    if (uFast = "PING") {
+        WriteReply("PONG")
+        continue
+    }
     try {
         gInCommand := true
         resp := HandleCommand(line)

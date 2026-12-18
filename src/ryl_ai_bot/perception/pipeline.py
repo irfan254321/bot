@@ -223,6 +223,67 @@ class PerceptionPipeline:
                 merged[dup_idx] = zb
         return merged
 
+    def _supplement_native_hp_bars(
+        self,
+        bgr: np.ndarray,
+        raw_world: list[Detection],
+    ) -> list[Detection]:
+        """Supplement 4px-tall green monster HP bars on 1920x1080 that shrink to 2px during YOLO resize."""
+        if self.cfg.screen_width < 1400 or bgr.ndim != 3:
+            return raw_world
+        fh, fw = bgr.shape[:2]
+        if fh < 700 or fw < 1400:
+            return raw_world
+        px, py = self.cfg.farming.get("player_center", [fw // 2, fh // 2])
+        rx1 = max(190, int(px) - 420)
+        rx2 = min(fw - 180, int(px) + 420)
+        ry1 = max(170, int(py) - 310)
+        ry2 = min(fh - 160, int(py) + 160)
+        if rx2 <= rx1 or ry2 <= ry1:
+            return raw_world
+        roi = bgr[ry1:ry2, rx1:rx2]
+        if roi.size == 0 or int(roi.max()) == 0:
+            return raw_world
+
+        b = roi[:, :, 0].astype(np.int16)
+        g = roi[:, :, 1].astype(np.int16)
+        r = roi[:, :, 2].astype(np.int16)
+        gm = ((g >= 115) & (r <= 110) & (b <= 110) & ((g - r) >= 45) & ((g - b) >= 45)).astype(np.uint8) * 255
+        if int(gm.max()) == 0:
+            return raw_world
+
+        import cv2
+
+        num, _, stats, _ = cv2.connectedComponentsWithStats(gm)
+        if num <= 1:
+            return raw_world
+
+        merged = list(raw_world)
+        hud_boxes = self.cfg.hud_exclusion_boxes
+        for i in range(1, num):
+            x, y, w, h, _ = [int(v) for v in stats[i]]
+            if not (12 <= w <= 72 and 2 <= h <= 10) or (w / max(1, h)) < 2.2:
+                continue
+            fx1 = float(rx1 + x)
+            fy1 = float(ry1 + y)
+            fx2 = float(rx1 + x + w)
+            fy2 = float(ry1 + y + h)
+            fcx = (fx1 + fx2) * 0.5
+            fcy = (fy1 + fy2) * 0.5
+            if abs(fcx - float(px)) <= 30.0 and abs(fcy - float(py)) <= 40.0:
+                continue
+            if any(m.contains(fcx, fcy) for m in hud_boxes):
+                continue
+            cand_box = BBox(fx1, fy1, fx2, fy2)
+            is_dup = any(
+                ex.label == WorldClass.MOB_HP_BAR.value
+                and (ex.bbox.iou(cand_box) >= 0.15 or (abs(ex.bbox.cx - fcx) <= 26.0 and abs(ex.bbox.cy - fcy) <= 14.0))
+                for ex in merged
+            )
+            if not is_dup:
+                merged.append(Detection(label=WorldClass.MOB_HP_BAR.value, confidence=0.82, bbox=cand_box))
+        return merged
+
     def process(
         self,
         bgr: np.ndarray,
@@ -241,6 +302,7 @@ class PerceptionPipeline:
         world_dets: list[Detection] = []
         if not fast_mode_probe and state in WORLD_ACTIVE_STATES:
             raw_world = self.yolo_world.detect(bgr)
+            raw_world = self._supplement_native_hp_bars(bgr, raw_world)
             if want_zoom_loot:
                 yw_cfg = self.cfg.models["yolo_world"]
                 p_center = tuple(

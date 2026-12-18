@@ -213,10 +213,10 @@ def test_drill_1080p_point_blank_anti_whiff_zero_loot_and_phase3_repair(tmp_path
         assert any(isinstance(a, DrillLoopIntent) and a.enabled and a.gap_ms == 50 for a in acts_drill)
         assert any(isinstance(a, HeartbeatIntent) for a in acts_drill)
 
-        # 4. Anti-whiff reposition: if 1.05s drilling registers no HP bar / hit, pauses drill & steps W closer!
+        # 4. Anti-whiff reposition: if 1.40s drilling registers no HP bar / hit, pauses drill & steps W closer!
         acts_whiff = hfsm.step(
             PerceptionFrame(
-                timestamp=104.0,
+                timestamp=104.3,
                 coords=CoordReading(1238, 3286, 0.99),
                 pov=POVClass.IDEAL_POV,
                 mean_luma=75.0,
@@ -226,16 +226,16 @@ def test_drill_1080p_point_blank_anti_whiff_zero_loot_and_phase3_repair(tmp_path
         assert any(isinstance(a, DrillLoopIntent) and not a.enabled for a in acts_whiff)
         assert any(isinstance(a, TapKeyIntent) and a.key == "w" and "drill_whiff_step_w" in a.reason for a in acts_whiff)
 
-        # Re-engage point-blank & mob dies -> after 1.3s post_kill_wait, total_kills == 1 with 0 loot attempts!
-        hfsm.step(PerceptionFrame(timestamp=104.4, coords=CoordReading(1238, 3286, 0.99), mean_luma=75.0, world_detections=[mob_pb]))
-        hfsm.step(PerceptionFrame(timestamp=105.9, coords=CoordReading(1238, 3286, 0.99), mean_luma=75.0, world_detections=[bag_only]))
-        hfsm.step(PerceptionFrame(timestamp=107.4, coords=CoordReading(1238, 3286, 0.99), mean_luma=75.0, world_detections=[bag_only]))
+        # Re-engage point-blank & mob dies -> after 1.5s post_kill_wait, total_kills == 1 with 0 loot attempts!
+        hfsm.step(PerceptionFrame(timestamp=104.7, coords=CoordReading(1238, 3286, 0.99), mean_luma=75.0, world_detections=[mob_pb]))
+        hfsm.step(PerceptionFrame(timestamp=106.3, coords=CoordReading(1238, 3286, 0.99), mean_luma=75.0, world_detections=[bag_only]))
+        hfsm.step(PerceptionFrame(timestamp=108.0, coords=CoordReading(1238, 3286, 0.99), mean_luma=75.0, world_detections=[bag_only]))
         assert hfsm.combat.total_kills == 1
         assert hfsm.combat.phase == DrillPhase.SCAN_360
 
         # 5. Phase 3: 3-hour repair triggers RECALL_SUICIDE_KILL cleanly and stops drill!
         db.update_maintenance_checkpoint(now=-12000.0, gold_balance=0)
-        acts_kill = hfsm.step(PerceptionFrame(timestamp=108.0, coords=CoordReading(1238, 3286, 0.99), mean_luma=75.0))
+        acts_kill = hfsm.step(PerceptionFrame(timestamp=108.6, coords=CoordReading(1238, 3286, 0.99), mean_luma=75.0))
         assert hfsm.state == BotState.RECALL_SUICIDE_KILL
         assert hfsm.combat.drill_active is False
         assert not any(isinstance(a, AutoLootEIntent) for a in acts_kill)
@@ -338,3 +338,74 @@ def test_models_onnx_1080_real_captures_pipeline(tmp_path: Path):
 
     sky_pov, _ = pipe.pov_classifier.classify(im_sky)
     assert sky_pov == POVClass.SKY_TOO_LOW
+
+
+def test_drill_360_rear_contact_hard_lock_until_kill_and_native_4px_hp_bar(tmp_path: Path):
+    import cv2
+    from ryl_ai_bot.perception.pipeline import PerceptionPipeline
+
+    cfg = load_config("config/drill_1920x1080.yaml")
+    ctrl = DrillCombatController(cfg)
+
+    # 1. Distant rear monster (behind character's back cy=720, gap > 38px) MUST turn camera 180°, NEVER walk W away!
+    rear_far = Detection(WorldClass.MOB_TARGET.value, 0.92, BBox(915, 650, 1005, 790), track_id=55)
+    ctrl.step(PerceptionFrame(timestamp=10.0, pov=POVClass.IDEAL_POV, world_detections=[rear_far]))
+    assert ctrl.phase == DrillPhase.AIM_AND_CLOSE_IN
+    acts_rear = ctrl.step(PerceptionFrame(timestamp=10.3, pov=POVClass.IDEAL_POV, world_detections=[rear_far]))
+    assert any(isinstance(a, MouseLookIntent) and "drill_turn_rear_mob" in a.reason for a in acts_rear)
+    assert not any(isinstance(a, TapKeyIntent) and a.key == "w" for a in acts_rear)
+
+    # 2. Distant 800px horizon mob is ignored by max_acquire_gap_px so bot never chases across hills
+    ctrl.reset()
+    far_hill_mob = Detection(WorldClass.MOB_TARGET.value, 0.90, BBox(1710, 240, 1790, 340), track_id=75)
+    acts_far = ctrl.step(PerceptionFrame(timestamp=20.0, pov=POVClass.IDEAL_POV, world_detections=[far_hill_mob]))
+    assert ctrl.phase == DrillPhase.SCAN_360
+    assert any(isinstance(a, MouseLookIntent) for a in acts_far)
+
+    # 3. 360° Rear/Side Overlapping Giant Minotaur with downward axe swing (y2=745, like W2_combat_drop_430411):
+    #    gap_px == 0 -> engages DRILL|ON|50 immediately, and once HP bar appears, HARD-LOCKS with 0 pauses until dead!
+    ctrl.reset()
+    minotaur_axe_down = Detection(WorldClass.MOB_TARGET.value, 0.93, BBox(820, 480, 1030, 745), track_id=63)
+    hp_bar = Detection(WorldClass.MOB_HP_BAR.value, 0.85, BBox(905, 544, 949, 548))
+    assert ctrl._mob_body_gap_px(minotaur_axe_down) == 0.0
+
+    acts_start = ctrl.step(
+        PerceptionFrame(timestamp=30.0, pov=POVClass.IDEAL_POV, world_detections=[minotaur_axe_down, hp_bar])
+    )
+    assert ctrl.phase == DrillPhase.DRILL_ENGAGE
+    assert ctrl.combat_engaged is True
+    assert ctrl.drill_active is True
+    assert any(isinstance(a, DrillLoopIntent) and a.enabled for a in acts_start)
+
+    # Monster swings wider (y2=770, cx shifts + track_id resets #63 -> #73 after '1670' damage splat)
+    minotaur_shifted = Detection(WorldClass.MOB_TARGET.value, 0.91, BBox(880, 490, 1120, 770), track_id=73)
+    for dt in (0.4, 0.9, 1.5, 2.2):
+        acts_mid = ctrl.step(
+            PerceptionFrame(timestamp=30.0 + dt, pov=POVClass.IDEAL_POV, world_detections=[minotaur_shifted, hp_bar])
+        )
+        assert ctrl.drill_active is True
+        assert ctrl.phase == DrillPhase.DRILL_ENGAGE
+        assert not any(isinstance(a, DrillLoopIntent) and not a.enabled for a in acts_mid)
+        assert not any(isinstance(a, TapKeyIntent) and a.key == "w" for a in acts_mid)
+
+    # Brief 1.0s full occlusion by '1670' numbers (< 1.5s post_kill_wait) STILL keeps drilling uninterrupted!
+    acts_occ = ctrl.step(PerceptionFrame(timestamp=33.1, pov=POVClass.IDEAL_POV, world_detections=[]))
+    assert ctrl.drill_active is True
+    assert not any(isinstance(a, DrillLoopIntent) and not a.enabled for a in acts_occ)
+
+    # Monster & HP bar truly gone for >= 1.5s -> cleanly stops drill & increments total_kills!
+    acts_done = ctrl.step(PerceptionFrame(timestamp=34.7, pov=POVClass.IDEAL_POV, world_detections=[]))
+    assert ctrl.total_kills == 1
+    assert ctrl.phase == DrillPhase.SCAN_360
+    assert ctrl.drill_active is False
+    assert any(isinstance(a, DrillLoopIntent) and not a.enabled for a in acts_done)
+
+    # 4. Native 1:1 4px green mob_hp_bar supplement catches real W2_combat_drop HP bars on 1920x1080!
+    pipe = PerceptionPipeline(cfg)
+    w2_files = sorted(Path("dataset/raw_1920x1080/W2_combat_drop").glob("*.png"))
+    im_w2_a = cv2.imread(str(w2_files[1]))  # 428700.png (1670 damage + 55x4 green bar)
+    im_w2_b = cv2.imread(str(w2_files[3]))  # 430411.png (69 damage + 44x4 green bar)
+    f_a = pipe.process(im_w2_a, now=50.0, state=BotState.FARM_MOUSE, skip_ui=True)
+    f_b = pipe.process(im_w2_b, now=50.5, state=BotState.FARM_MOUSE, skip_ui=True)
+    assert len(f_a.find_world(WorldClass.MOB_HP_BAR)) >= 1
+    assert len(f_b.find_world(WorldClass.MOB_HP_BAR)) >= 1

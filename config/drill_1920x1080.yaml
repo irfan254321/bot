@@ -103,17 +103,21 @@ farming:
 drill:
   enabled: true
   drill_gap_ms: 50
-  # Giant Minotaur is 140-220px tall -> feet chest-to-chest distance ~95-125px around [960, 540]
+  # 360° body-contact gap around [960, 540]: <=38px starts Drill immediately; hard-locked until mob dies
+  point_blank_gap_px: 38.0
+  engaged_keep_gap_px: 90.0
+  max_acquire_gap_px: 480.0
+  rear_turn_yaw_px: 360
   point_blank_dist_px: 125.0
   aim_tolerance_px: 85.0
   max_aim_yaw_px: 260
   close_in_step_ms: 320
   close_in_timeout_sec: 7.0
-  whiff_reposition_sec: 1.05
-  whiff_step_w_ms: 280
+  whiff_reposition_sec: 1.40
+  whiff_step_w_ms: 240
   max_whiff_retries: 6
   max_drill_lock_sec: 32.0
-  post_kill_wait_sec: 1.15
+  post_kill_wait_sec: 1.50
   yaw_sweep_dx: 340
   yaw_sweep_interval_sec: 0.90
   max_idle_sweeps_before_recenter: 5
