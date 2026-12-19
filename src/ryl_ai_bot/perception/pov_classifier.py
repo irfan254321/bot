@@ -87,8 +87,9 @@ class OpenVinoPovClassifier:
             return (POVClass.UNKNOWN, conf)
         pred = POV_LABELS[idx]
         # Daytime horizon veto: never classify as SKY_TOO_LOW unless sky actually reaches >=18%..35% depth!
+        # Night skies push HSV V up via blue channel (mean_v up to ~62) while daytime frames stay >= 63.0.
         if pred == POVClass.SKY_TOO_LOW and (th, tw) == (120, 160):
             _, sky_mid, mean_v = measure_daytime_sky_bands(resized)
-            if mean_v >= 55.0 and sky_mid < 0.18:
+            if mean_v >= 63.0 and sky_mid < 0.18:
                 return (POVClass.IDEAL_POV, max(0.85, conf))
         return (pred, conf)

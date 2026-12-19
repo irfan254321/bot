@@ -230,3 +230,59 @@ def test_ui_archer_profile_teal_accent_and_capture_dir(tmp_path: Path):
         assert app.count_category_files("W2_combat_drop") == 1
     finally:
         app.on_close()
+
+
+def test_archer_onnx_models_real_captures_and_night_pov():
+    import cv2
+    from ryl_ai_bot.perception.pipeline import PerceptionPipeline
+
+    cfg = load_config("config/archer_800x600.yaml")
+    pipe = PerceptionPipeline(cfg)
+    assert pipe.yolo_world.try_load()
+    assert pipe.pov_classifier.try_load()
+    assert pipe.hud_ocr.try_load()
+
+    # 1. All Archer W6 night POV captures classify accurately (no daytime veto false-flip!)
+    for cat, expected in (
+        ("W6_sky_too_low", POVClass.SKY_TOO_LOW),
+        ("W6_ideal_pov", POVClass.IDEAL_POV),
+        ("W6_ground_too_high", POVClass.GROUND_TOO_HIGH),
+    ):
+        files = sorted((Path("dataset/raw_archer_800x600") / cat).glob("*.png"))
+        assert files
+        for f in files:
+            pred, conf = pipe.pov_classifier.classify(cv2.imread(str(f)))
+            assert pred == expected, f"{cat}/{f.name}: got {pred} ({conf:.2f})"
+
+    # 2. Original VM 800x600 night W6_sky_too_low also stays SKY_TOO_LOW!
+    vm_sky_files = sorted(Path("dataset/raw_800x600/W6_sky_too_low").glob("*.png"))
+    if vm_sky_files:
+        ok_vm = sum(
+            1 for f in vm_sky_files if pipe.pov_classifier.classify(cv2.imread(str(f)))[0] == POVClass.SKY_TOO_LOW
+        )
+        assert ok_vm >= len(vm_sky_files) - 1
+
+    # 3. Archer W1_mobs & W2_combat_drop: 100% frames detect mobs + OCR reads (18xx, 34xx) + W2 catches 4px HP bars!
+    w1_files = sorted(Path("dataset/raw_archer_800x600/W1_mobs").glob("*.png"))
+    w2_files = sorted(Path("dataset/raw_archer_800x600/W2_combat_drop").glob("*.png"))
+    w1_hits = 0
+    for idx, f in enumerate(w1_files):
+        im = cv2.imread(str(f))
+        pipe.hud_ocr.kalman.arm_teleport_jump()
+        fr = pipe.process(im, now=10.0 + idx, state=BotState.FARM_MOUSE, skip_ui=True)
+        assert fr.coords is not None and 1700 <= fr.coords.x <= 1950 and 3300 <= fr.coords.y <= 3550
+        if fr.find_world(WorldClass.MOB_TARGET):
+            w1_hits += 1
+        assert not fr.find_world(WorldClass.MOB_HP_BAR)
+    assert w1_hits == len(w1_files)
+
+    w2_mob_hits, w2_hp_hits = 0, 0
+    for idx, f in enumerate(w2_files):
+        im = cv2.imread(str(f))
+        fr = pipe.process(im, now=100.0 + idx, state=BotState.FARM_MOUSE, skip_ui=True)
+        if fr.find_world(WorldClass.MOB_TARGET):
+            w2_mob_hits += 1
+        if fr.find_world(WorldClass.MOB_HP_BAR):
+            w2_hp_hits += 1
+    assert w2_mob_hits == len(w2_files)
+    assert w2_hp_hits >= 20

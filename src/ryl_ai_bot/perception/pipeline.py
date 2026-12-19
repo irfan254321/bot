@@ -229,17 +229,27 @@ class PerceptionPipeline:
         bgr: np.ndarray,
         raw_world: list[Detection],
     ) -> list[Detection]:
-        """Supplement 4px-tall green monster HP bars on 1920x1080 that shrink to 2px during YOLO resize."""
-        if self.cfg.screen_width < 1400 or bgr.ndim != 3:
+        """Supplement 4px-tall green monster HP bars on 1920x1080 or Archer 800x600 night combat."""
+        if bgr.ndim != 3:
+            return raw_world
+        is_archer = self.cfg.is_archer_mode
+        if not is_archer and self.cfg.screen_width < 1400:
             return raw_world
         fh, fw = bgr.shape[:2]
-        if fh < 700 or fw < 1400:
-            return raw_world
-        px, py = self.cfg.farming.get("player_center", [fw // 2, fh // 2])
-        rx1 = max(190, int(px) - 460)
-        rx2 = min(fw - 180, int(px) + 460)
-        ry1 = max(150, int(py) - 340)
-        ry2 = min(fh - 160, int(py) + 25)
+        if is_archer:
+            if fh < 400 or fw < 600:
+                return raw_world
+            px, py = self.cfg.farming.get("player_center", [fw // 2, fh // 2])
+            rx1, rx2 = 120, min(fw - 40, 760)
+            ry1, ry2 = 80, min(fh - 140, 460)
+        else:
+            if fh < 700 or fw < 1400:
+                return raw_world
+            px, py = self.cfg.farming.get("player_center", [fw // 2, fh // 2])
+            rx1 = max(190, int(px) - 460)
+            rx2 = min(fw - 180, int(px) + 460)
+            ry1 = max(150, int(py) - 340)
+            ry2 = min(fh - 160, int(py) + 25)
         if rx2 <= rx1 or ry2 <= ry1:
             return raw_world
         roi = bgr[ry1:ry2, rx1:rx2]

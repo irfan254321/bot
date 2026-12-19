@@ -29,6 +29,11 @@ models:
     npc_conf: 0.45
     iou_threshold: 0.45
     threads: 1
+  pov_pitch_cnn:
+    path: "models/onnx_archer/pov_pitch_archer.onnx"
+    imgsz: [120, 160]
+    conf_threshold: 0.60
+    threads: 1
 
 maintenance:
   # Stage A focuses purely on solo kill loop; town repair route will be added in Stage 2
