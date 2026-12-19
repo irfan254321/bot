@@ -78,8 +78,9 @@ def test_archer_ranged_combat_no_antiks_no_loot_skill_combo_and_missed_click_bra
     assert not any(isinstance(a, AutoLootEIntent) for a in acts_lock)
     assert any(isinstance(a, ClickIntent) and a.button == "left" and "archer_lock_left_click_mob#11" in a.reason for a in acts_lock)
 
-    # 2. Pure auto-arrow mode (auto-skill disabled in config): emits ZERO skill taps or right-clicks!
+    # 2. Pure auto-arrow mode (auto-skill disabled in config): emits ZERO skill taps or right-clicks while HP shrinks!
     hp_bar = Detection(WorldClass.MOB_HP_BAR.value, 0.88, BBox(495, 225, 535, 230))
+    hp_bar_mid = Detection(WorldClass.MOB_HP_BAR.value, 0.88, BBox(495, 225, 521, 230))
     assert (
         ctrl.step(
             PerceptionFrame(
@@ -94,25 +95,52 @@ def test_archer_ranged_combat_no_antiks_no_loot_skill_combo_and_missed_click_bra
     assert (
         ctrl.step(
             PerceptionFrame(
-                timestamp=20.35,
+                timestamp=13.30,
                 coords=CoordReading(1839, 3432, 0.99),
                 pov=POVClass.IDEAL_POV,
-                world_detections=[wounded_mob, hp_bar],
+                world_detections=[wounded_mob, hp_bar_mid],
             )
         )
         == []
     )
 
-    # 5. Damage splat hides mob body for 0.3s while HP bar stays visible -> must NOT count kill yet
-    ctrl.step(PerceptionFrame(timestamp=20.7, coords=CoordReading(1839, 3432, 0.99), world_detections=[hp_bar]))
+    # 3. Damage splat hides mob body for 0.3s while locked HP bar stays visible -> must NOT count kill yet
+    ctrl.step(PerceptionFrame(timestamp=13.7, coords=CoordReading(1839, 3432, 0.99), world_detections=[hp_bar_mid]))
     assert ctrl.phase == ArcherPhase.LOCKED_RANGED and ctrl.total_kills == 0
 
-    # 6. Once BOTH mob and HP bar vanish >= 0.55s while neighbor mob #22 stands far away -> confirms kill #1 without relock!
+    # 4. Once BOTH mob and HP bar vanish >= 0.45s while neighbor mob #22 stands far away -> confirms kill #1 without relock!
     neighbor = _mob(270, 290, tid=22, hp=1.0)
-    ctrl.step(PerceptionFrame(timestamp=21.0, coords=CoordReading(1839, 3432, 0.99), world_detections=[neighbor]))
+    ctrl.step(PerceptionFrame(timestamp=14.0, coords=CoordReading(1839, 3432, 0.99), world_detections=[neighbor]))
     assert ctrl.total_kills == 0
-    ctrl.step(PerceptionFrame(timestamp=21.65, coords=CoordReading(1839, 3432, 0.99), world_detections=[neighbor]))
+    ctrl.step(PerceptionFrame(timestamp=14.55, coords=CoordReading(1839, 3432, 0.99), world_detections=[neighbor]))
     assert ctrl.total_kills == 1 and ctrl.phase == ArcherPhase.SCAN
+
+    # 5. Corpse/neighbor lingering with NO locked HP bar (even with an unrelated bar far away!) confirms kill in 1.2s
+    corpse_mob = _mob(520, 260, tid=16, hp=None)
+    far_bar = Detection(WorldClass.MOB_HP_BAR.value, 0.88, BBox(145, 130, 185, 136))
+    ctrl.step(PerceptionFrame(timestamp=15.0, coords=CoordReading(1839, 3432, 0.99), world_detections=[corpse_mob, far_bar]))
+    assert ctrl.locked_mob_id == 16 and ctrl.combat_engaged is False
+    ctrl.step(PerceptionFrame(timestamp=15.2, coords=CoordReading(1839, 3432, 0.99), world_detections=[corpse_mob, hp_bar]))
+    assert ctrl.combat_engaged is True and ctrl.saw_active_hp_bar is True
+    # Locked HP bar vanishes while corpse_mob AND far_bar remain visible -> must confirm kill #2 after 1.20s!
+    ctrl.step(PerceptionFrame(timestamp=15.5, coords=CoordReading(1839, 3432, 0.99), world_detections=[corpse_mob, far_bar]))
+    assert ctrl.phase == ArcherPhase.LOCKED_RANGED and ctrl.total_kills == 1
+    ctrl.step(PerceptionFrame(timestamp=16.8, coords=CoordReading(1839, 3432, 0.99), world_detections=[corpse_mob, far_bar]))
+    assert ctrl.phase == ArcherPhase.SCAN and ctrl.total_kills == 2
+    assert 16 in ctrl.ignored_mob_until
+    # Next tick immediately picks live neighbor #22 instead of re-clicking corpse #16
+    acts_next = ctrl.step(PerceptionFrame(timestamp=16.9, coords=CoordReading(1839, 3432, 0.99), world_detections=[corpse_mob, neighbor]))
+    assert any(isinstance(a, ClickIntent) and "mob#22" in a.reason for a in acts_next)
+    ctrl.reset()
+
+    # 6. No-damage stall watchdog: static HP bar for >= 4.5s releases & ignores mob#44 instead of freezing 18-28s
+    stuck_mob = _mob(520, 260, tid=44, hp=1.0)
+    ctrl.step(PerceptionFrame(timestamp=18.0, coords=CoordReading(1839, 3432, 0.99), world_detections=[stuck_mob]))
+    ctrl.step(PerceptionFrame(timestamp=18.2, coords=CoordReading(1839, 3432, 0.99), world_detections=[stuck_mob, hp_bar]))
+    assert ctrl.phase == ArcherPhase.LOCKED_RANGED
+    ctrl.step(PerceptionFrame(timestamp=22.8, coords=CoordReading(1839, 3432, 0.99), world_detections=[stuck_mob, hp_bar]))
+    assert ctrl.phase == ArcherPhase.SCAN and 44 in ctrl.ignored_mob_until
+    ctrl.reset()
 
     # 7. Empty screen triggers gentle MMB yaw sweep
     acts_yaw = ctrl.step(PerceptionFrame(timestamp=23.0, coords=CoordReading(1839, 3432, 0.99), world_detections=[]))
@@ -126,6 +154,15 @@ def test_archer_ranged_combat_no_antiks_no_loot_skill_combo_and_missed_click_bra
     assert ctrl.phase == ArcherPhase.SCAN
     assert any(isinstance(a, ClickIntent) and a.reason == "archer_brake_missed_ground_walk" for a in acts_brake)
 
+    # 9. max_lock_sec (18.0s) expiry ignores stuck mob#55 instead of immediately re-clicking mob#55
+    slow_mob = _mob(520, 260, tid=55, hp=1.0)
+    ctrl.step(PerceptionFrame(timestamp=30.0, coords=CoordReading(1839, 3432, 0.99), world_detections=[slow_mob]))
+    for i in range(1, 7):
+        bw = 40.0 - i * 3.0
+        bar_i = Detection(WorldClass.MOB_HP_BAR.value, 0.88, BBox(495, 225, 495 + bw, 230))
+        ctrl.step(PerceptionFrame(timestamp=30.0 + i * 3.1, coords=CoordReading(1839, 3432, 0.99), world_detections=[slow_mob, bar_i]))
+    assert ctrl.phase == ArcherPhase.SCAN and 55 in ctrl.ignored_mob_until
+
 
 def test_archer_hfsm_weather_3m_buff_heal_and_axis_drift_guard(tmp_path: Path):
     cfg = load_config("config/archer_800x600.yaml")
@@ -136,23 +173,24 @@ def test_archer_hfsm_weather_3m_buff_heal_and_axis_drift_guard(tmp_path: Path):
         hfsm = engine.hfsm
         assert hfsm._maintenance_due(PerceptionFrame(timestamp=100.0)) == (False, "")
 
-        # 1. Boot at (1839, 3432) -> FARM_MOUSE; daytime frame triggers /setweather 50 first
+        # 1. Boot at (1839, 3432) -> FARM_MOUSE; EVEN ON A DARK FRAME (luma=30), /setweather 50 runs FIRST!
         hfsm.nav.known_interface_mode = "mouse"
-        hfsm.step(PerceptionFrame(timestamp=100.0, coords=CoordReading(1839, 3432, 0.99), mean_luma=75.0))
+        hfsm.step(PerceptionFrame(timestamp=100.0, coords=CoordReading(1839, 3432, 0.99), mean_luma=30.0))
         assert hfsm.state == BotState.FARM_MOUSE
 
-        acts_w = hfsm.step(PerceptionFrame(timestamp=100.2, coords=CoordReading(1839, 3432, 0.99), mean_luma=75.0))
+        acts_w = hfsm.step(PerceptionFrame(timestamp=100.2, coords=CoordReading(1839, 3432, 0.99), mean_luma=30.0))
         assert any(isinstance(a, ChatCommandIntent) and a.command == "/setweather 50" for a in acts_w)
+        assert not any(isinstance(a, KeySequenceIntent) for a in acts_w)
         assert not any(isinstance(a, AutoLootEIntent) and a.enabled for a in acts_w)
 
-        # 2. Within 0.75s after chat weather cmd, waits cleanly before firing X -> 3 -> Z (heal-only every 5m!)
+        # 2. Within 0.75s after chat weather cmd, waits cleanly before firing X -> 6,7,8 -> 3 -> Z!
         assert hfsm.step(PerceptionFrame(timestamp=100.5, coords=CoordReading(1839, 3432, 0.99), mean_luma=32.0)) == []
 
-        acts_heal = hfsm.step(PerceptionFrame(timestamp=101.0, coords=CoordReading(1839, 3432, 0.99), mean_luma=32.0))
-        seqs = [a for a in acts_heal if isinstance(a, KeySequenceIntent)]
+        acts_bh = hfsm.step(PerceptionFrame(timestamp=101.0, coords=CoordReading(1839, 3432, 0.99), mean_luma=32.0))
+        seqs = [a for a in acts_bh if isinstance(a, KeySequenceIntent)]
         assert len(seqs) == 1
-        assert seqs[0].steps == (("x", 250), ("3", 50), ("z", 40))
-        assert hfsm.total_buffs == 0 and hfsm.total_heals == 1
+        assert seqs[0].steps == (("x", 250), ("6", 50), ("7", 50), ("8", 50), ("3", 50), ("z", 40))
+        assert hfsm.total_buffs == 1 and hfsm.total_heals == 1
 
         # 3. Within +-20 on BOTH axes (e.g., 1859, 3452) stays freely in FARM_MOUSE (does NOT trigger return!)
         hfsm.step(PerceptionFrame(timestamp=105.0, coords=CoordReading(1859, 3452, 0.99), mean_luma=32.0))
@@ -175,12 +213,14 @@ def test_archer_hfsm_weather_3m_buff_heal_and_axis_drift_guard(tmp_path: Path):
         assert hfsm.state == BotState.FARM_MOUSE
         hfsm.nav.known_interface_mode = "mouse"
 
-        # 6. Before 300s (t=281.5), does NOT heal yet; after 300s (t=401.5), heals a second time cleanly!
+        # 6. Before 300s (t=281.5), does NOT buff/heal yet; after 300s (t=401.5), fires 6,7,8 + 3 again!
         acts_pre = hfsm.step(PerceptionFrame(timestamp=281.5, coords=CoordReading(1839, 3432, 0.99), mean_luma=32.0))
         assert not any(isinstance(a, KeySequenceIntent) for a in acts_pre)
-        acts_heal2 = hfsm.step(PerceptionFrame(timestamp=401.5, coords=CoordReading(1839, 3432, 0.99), mean_luma=32.0))
-        seqs2 = [a for a in acts_heal2 if isinstance(a, KeySequenceIntent)]
-        assert len(seqs2) == 1 and hfsm.total_buffs == 0 and hfsm.total_heals == 2
+        acts_bh2 = hfsm.step(PerceptionFrame(timestamp=401.5, coords=CoordReading(1839, 3432, 0.99), mean_luma=32.0))
+        seqs2 = [a for a in acts_bh2 if isinstance(a, KeySequenceIntent)]
+        assert len(seqs2) == 1
+        assert seqs2[0].steps == (("x", 250), ("6", 50), ("7", 50), ("8", 50), ("3", 50), ("z", 40))
+        assert hfsm.total_buffs == 2 and hfsm.total_heals == 2
     finally:
         db.close()
 

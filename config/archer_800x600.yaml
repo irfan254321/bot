@@ -76,8 +76,8 @@ archer:
   skill_after_lock_delay_sec: 0.25
   skill_key_hold_ms: 40
   skill_right_click_hold_ms: 65
-  # Auto-buff disabled (heal-only mode every 5 min)
-  buff_enabled: false
+  # Auto-buff on X bar after /setweather 50 and every 5 min (300s): x -> 250ms -> 6,7,8 -> 3 -> z
+  buff_enabled: true
   buff_interval_sec: 300.0
   buff_switch_key: "x"
   buff_switch_delay_ms: 250
@@ -96,8 +96,11 @@ archer:
   # Combat lock & drift recovery
   missed_click_brake_units: 6.0
   combat_engage_confirm_sec: 2.8
-  combat_max_lock_sec: 28.0
-  post_kill_wait_sec: 0.55
+  combat_max_lock_sec: 18.0
+  hp_bar_gone_confirm_sec: 1.20
+  no_damage_stall_sec: 4.5
+  post_kill_wait_sec: 0.45
+  post_kill_ignore_sec: 2.2
   yaw_sweep_dx: 135
   yaw_sweep_interval_sec: 0.95
   max_unengaged_retries_per_mob: 2

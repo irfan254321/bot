@@ -17,6 +17,8 @@ class ArcherHFSM(BotHFSM):
         super().__init__(cfg, db, session_id=session_id)
         self.combat = ArcherCombatController(cfg)
         self.farm = self.combat  # type: ignore[assignment]
+        # Always enforce /setweather 50 on boot before firing initial 6,7,8 + 3 buff/heal sequence
+        self._weather_pending_after_travel = True
         self.last_buff_ts: float = -999.0
         self.last_heal_ts: float = -999.0
         self.total_buffs: int = 0
@@ -145,6 +147,7 @@ class ArcherHFSM(BotHFSM):
                 return stop_e
             seq = self._build_buff_heal_intent(now)
             if seq is not None:
+                self.combat.last_hp_drop_ts = max(self.combat.last_hp_drop_ts, now)
                 return stop_e + [seq]
 
             return stop_e + self.combat.step(frame)

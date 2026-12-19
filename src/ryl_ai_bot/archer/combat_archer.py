@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from enum import Enum
+import logging
 import math
 
 from ryl_ai_bot.config import BotConfig
 from ryl_ai_bot.input.intents import ActionIntent, ClickIntent, MmbPitchIntent, MmbYawIntent, TapKeyIntent
 from ryl_ai_bot.models import Detection, PerceptionFrame, Point2D, POVClass, WorldClass
+
+logger = logging.getLogger(__name__)
 
 
 class ArcherPhase(str, Enum):
@@ -29,6 +32,9 @@ class ArcherCombatController:
         self.combat_engaged: bool = False
         self.saw_active_hp_bar: bool = False
         self.missing_since_ts: float | None = None
+        self.hp_bar_missing_since_ts: float | None = None
+        self.best_hp_width_px: float | None = None
+        self.last_hp_drop_ts: float = -999.0
         self.last_hit_confirm_ts: float = -999.0
         self.last_skill_combo_ts: float = -999.0
         self.last_yaw_sweep_ts: float = -999.0
@@ -39,7 +45,9 @@ class ArcherCombatController:
         self.total_kills: int = 0
         self.total_loot_presses: int = 0
 
-    def reset(self) -> None:
+    def _release_lock(self, now: float, ignore_sec: float = 0.0) -> None:
+        if ignore_sec > 0.0 and self.locked_mob_id is not None:
+            self.ignored_mob_until[self.locked_mob_id] = now + ignore_sec
         self.phase = ArcherPhase.SCAN
         self.locked_mob_id = None
         self.locked_last_pos = None
@@ -48,6 +56,12 @@ class ArcherCombatController:
         self.combat_engaged = False
         self.saw_active_hp_bar = False
         self.missing_since_ts = None
+        self.hp_bar_missing_since_ts = None
+        self.best_hp_width_px = None
+
+    def reset(self) -> None:
+        self._release_lock(0.0)
+        self.last_hp_drop_ts = -999.0
         self.last_hit_confirm_ts = -999.0
         self.idle_sweeps = 0
         self.failed_mob_attempts.clear()
@@ -101,21 +115,29 @@ class ArcherCombatController:
     def has_engageable_target(self, frame: PerceptionFrame) -> bool:
         return bool(self._valid_mobs(frame))
 
-    def _has_active_hp_bar(self, frame: PerceptionFrame) -> bool:
-        """True if a monster HP bar sits near our locked target or inside the ranged forward combat zone."""
-        p_center = self._player_center()
-        lock_r = 125.0 * self.cfg.scale_x
-        zone_dx = 260.0 * self.cfg.scale_x
-        min_y = 110.0 * self.cfg.scale_y
-        max_y = 460.0 * self.cfg.scale_y
+    def _find_locked_hp_bar(self, frame: PerceptionFrame, mob: Detection | None) -> Detection | None:
+        """Match ONLY the HP bar associated with the locked mob (ignores unrelated bars across the screen)."""
+        sx, sy = self.cfg.scale_x, self.cfg.scale_y
+        best_bar: Detection | None = None
+        best_dist = 9999.0
         for bar in frame.find_world(WorldClass.MOB_HP_BAR):
-            if self.locked_last_pos is not None and (
-                math.hypot(bar.bbox.cx - self.locked_last_pos.x, bar.bbox.cy - self.locked_last_pos.y) <= lock_r
-            ):
-                return True
-            if abs(bar.bbox.cx - p_center.x) <= zone_dx and (min_y <= bar.bbox.cy <= max_y):
-                return True
-        return False
+            if mob is not None:
+                horz_lim = max(62.0 * sx, mob.bbox.width * 1.15)
+                if abs(bar.bbox.cx - mob.bbox.cx) > horz_lim:
+                    continue
+                if not ((mob.bbox.y1 - 70.0 * sy) <= bar.bbox.cy <= (mob.bbox.y2 + 52.0 * sy)):
+                    continue
+                dist = math.hypot(bar.bbox.cx - mob.bbox.cx, bar.bbox.cy - mob.bbox.y1)
+            elif self.locked_last_pos is not None:
+                dist = math.hypot(bar.bbox.cx - self.locked_last_pos.x, bar.bbox.cy - self.locked_last_pos.y)
+                if dist > 100.0 * sx:
+                    continue
+            else:
+                continue
+            if dist < best_dist:
+                best_dist = dist
+                best_bar = bar
+        return best_bar
 
     def _resolve_locked_mob(self, frame: PerceptionFrame) -> Detection | None:
         all_mobs = frame.find_world(WorldClass.MOB_TARGET)
@@ -176,27 +198,45 @@ class ArcherCombatController:
         skill_delay = float(a_cfg.get("skill_after_lock_delay_sec", 0.25))
         missed_brake_u = float(a_cfg.get("missed_click_brake_units", 6.0))
         engage_confirm_sec = float(a_cfg.get("combat_engage_confirm_sec", 2.8))
-        max_lock_sec = float(a_cfg.get("combat_max_lock_sec", 28.0))
-        post_kill_wait = float(a_cfg.get("post_kill_wait_sec", 0.55))
+        max_lock_sec = float(a_cfg.get("combat_max_lock_sec", 18.0))
+        hp_gone_confirm_sec = float(a_cfg.get("hp_bar_gone_confirm_sec", 1.20))
+        no_dmg_stall_sec = float(a_cfg.get("no_damage_stall_sec", 4.5))
+        post_kill_wait = float(a_cfg.get("post_kill_wait_sec", 0.45))
+        post_kill_ignore_sec = float(a_cfg.get("post_kill_ignore_sec", 2.2))
         max_retries = int(a_cfg.get("max_unengaged_retries_per_mob", 2))
         retry_ignore_sec = float(a_cfg.get("mob_retry_ignore_sec", 4.0))
 
-        # Phase 1: LOCKED_RANGED (keep auto-arrows firing; cast skill 1+RC & 2+RC every 10s, NO re-left-click!)
+        # Phase 1: LOCKED_RANGED (keep auto-arrows firing; confirm kills fast when locked HP bar vanishes)
         if self.phase == ArcherPhase.LOCKED_RANGED:
             elapsed = now - self.lock_started_ts
-            active_hp_bar = self._has_active_hp_bar(frame)
             mob = self._resolve_locked_mob(frame)
+            locked_bar = self._find_locked_hp_bar(frame, mob)
+            active_hp_bar = locked_bar is not None
 
-            if active_hp_bar:
+            if locked_bar is not None:
                 self.combat_engaged = True
                 self.saw_active_hp_bar = True
                 self.last_hit_confirm_ts = now
+                self.hp_bar_missing_since_ts = None
+                bw = locked_bar.bbox.width
+                if self.best_hp_width_px is None:
+                    self.best_hp_width_px = bw
+                    self.last_hp_drop_ts = now
+                elif bw <= (self.best_hp_width_px - 2.0 * self.cfg.scale_x):
+                    self.best_hp_width_px = bw
+                    self.last_hp_drop_ts = now
+            elif self.saw_active_hp_bar:
+                if self.hp_bar_missing_since_ts is None:
+                    self.hp_bar_missing_since_ts = now
+
             if mob is not None and mob.hp_ratio_est is not None:
                 if self.lock_initial_hp_ratio is None:
                     self.lock_initial_hp_ratio = mob.hp_ratio_est
-                if mob.hp_ratio_est < 0.96 or (self.lock_initial_hp_ratio - mob.hp_ratio_est) >= 0.03:
+                elif (self.lock_initial_hp_ratio - mob.hp_ratio_est) >= 0.03:
                     self.combat_engaged = True
                     self.last_hit_confirm_ts = now
+                    self.lock_initial_hp_ratio = mob.hp_ratio_est
+                    self.last_hp_drop_ts = now
 
             # Missed left-click onto ground -> character starts walking -> brake immediately & re-scan!
             if (
@@ -207,41 +247,60 @@ class ArcherCombatController:
                 and self.lock_start_coords.distance_to(coords) >= missed_brake_u
             ):
                 mid = self.locked_mob_id
+                ignore = 0.0
                 if mid is not None:
                     self.failed_mob_attempts[mid] = self.failed_mob_attempts.get(mid, 0) + 1
                     if self.failed_mob_attempts[mid] >= max_retries:
-                        self.ignored_mob_until[mid] = now + retry_ignore_sec
+                        ignore = retry_ignore_sec
                         self.failed_mob_attempts.pop(mid, None)
-                self.phase = ArcherPhase.SCAN
-                self.locked_mob_id = None
-                self.locked_last_pos = None
+                logger.info("Archer brake missed ground walk mob#%s -> SCAN", mid)
+                self._release_lock(now, ignore_sec=ignore)
                 return self.brake_ground_walk("archer_brake_missed_ground_walk")
 
             if elapsed >= max_lock_sec:
-                self.phase = ArcherPhase.SCAN
-                self.locked_mob_id = None
-                self.locked_last_pos = None
-                self.combat_engaged = False
-                self.saw_active_hp_bar = False
+                logger.info("Archer max_lock_timeout (%.1fs) mob#%s -> ignore %.1fs & SCAN", elapsed, self.locked_mob_id, retry_ignore_sec)
+                self._release_lock(now, ignore_sec=retry_ignore_sec)
+                return []
+
+            # No-damage stall watchdog: release stuck/unreachable/false-bar lock instead of freezing 18-28s
+            if self.combat_engaged and active_hp_bar and (now - self.last_hp_drop_ts) >= no_dmg_stall_sec:
+                logger.info(
+                    "Archer stall_no_damage (%.1fs, bw=%.1f) mob#%s -> ignore %.1fs & SCAN",
+                    now - self.last_hp_drop_ts,
+                    self.best_hp_width_px or 0.0,
+                    self.locked_mob_id,
+                    retry_ignore_sec,
+                )
+                self._release_lock(now, ignore_sec=retry_ignore_sec)
+                return []
+
+            # Fast kill confirm when locked mob's HP bar disappeared even if corpse or neighbor mob stays on screen
+            if (
+                self.saw_active_hp_bar
+                and not active_hp_bar
+                and self.hp_bar_missing_since_ts is not None
+                and (now - self.hp_bar_missing_since_ts) >= hp_gone_confirm_sec
+            ):
+                self.total_kills += 1
+                logger.info("Archer kill_confirmed_bar_gone mob#%s kills=%d -> SCAN", self.locked_mob_id, self.total_kills)
+                self._release_lock(now, ignore_sec=post_kill_ignore_sec)
                 return []
 
             if mob is not None:
                 self.missing_since_ts = None
                 self.locked_last_pos = Point2D(mob.bbox.cx, mob.bbox.cy)
                 if not self.combat_engaged and elapsed >= engage_confirm_sec:
-                    mid = mob.track_id or self.locked_mob_id
-                    if mid is not None:
-                        self.ignored_mob_until[mid] = now + retry_ignore_sec
-                    self.phase = ArcherPhase.SCAN
-                    self.locked_mob_id = None
-                    self.locked_last_pos = None
+                    logger.info("Archer unengaged_timeout (%.1fs) mob#%s -> ignore %.1fs & SCAN", elapsed, mob.track_id or self.locked_mob_id, retry_ignore_sec)
+                    if mob.track_id is not None:
+                        self.locked_mob_id = mob.track_id
+                    self._release_lock(now, ignore_sec=retry_ignore_sec)
                     return []
                 # Optional skill combo (skipped when skill_keys is empty -> pure 1x left-click auto-arrow)
                 if a_cfg.get("skill_keys") and elapsed >= skill_delay and (now - self.last_skill_combo_ts) >= skill_cd:
                     return self._emit_skill_combo(mob, now)
                 return []
 
-            # Damage splat occlusion guard: if HP bar is still active, keep waiting without counting kill
+            # Damage splat occlusion guard: if locked HP bar is still active, keep waiting without counting kill
             if active_hp_bar:
                 self.missing_since_ts = None
                 return []
@@ -251,12 +310,8 @@ class ArcherCombatController:
             if (now - self.missing_since_ts) >= post_kill_wait:
                 if self.combat_engaged or self.saw_active_hp_bar:
                     self.total_kills += 1
-                self.phase = ArcherPhase.SCAN
-                self.locked_mob_id = None
-                self.locked_last_pos = None
-                self.combat_engaged = False
-                self.saw_active_hp_bar = False
-                self.missing_since_ts = None
+                    logger.info("Archer kill_confirmed_mob_gone mob#%s kills=%d -> SCAN", self.locked_mob_id, self.total_kills)
+                self._release_lock(now, ignore_sec=post_kill_ignore_sec if (self.combat_engaged or self.saw_active_hp_bar) else 0.0)
             return []
 
         # Phase 2: SCAN (keep camera level, 1x left-click nearest visible mob, else gentle MMB yaw sweep)
@@ -285,6 +340,9 @@ class ArcherCombatController:
             self.combat_engaged = False
             self.saw_active_hp_bar = False
             self.missing_since_ts = None
+            self.hp_bar_missing_since_ts = None
+            self.best_hp_width_px = None
+            self.last_hp_drop_ts = now
             hold_ms = int(self.cfg.ahk.get("mob_click_hold_ms", 80))
             return [
                 ClickIntent(
