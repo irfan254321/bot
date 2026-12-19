@@ -70,22 +70,22 @@ farming:
 archer:
   enabled: true
   outdoor_ui_check_interval_sec: 1.5
-  # Skill combo on Z bar (no hold, 10s cooldown, auto-arrows keep shooting without re-left-click)
-  skill_keys: ["1", "2"]
+  # Auto-skill disabled (pure 1x left-click auto-arrow; prevents stalling after casting skill)
+  skill_keys: []
   skill_cooldown_sec: 10.0
   skill_after_lock_delay_sec: 0.25
   skill_key_hold_ms: 40
   skill_right_click_hold_ms: 65
-  # Auto-buff (Def/Atk) on X bar every 3 min: x -> 250ms -> 6 -> 50ms -> 7 -> 50ms -> 8 -> 50ms -> z
-  buff_enabled: true
-  buff_interval_sec: 180.0
+  # Auto-buff disabled (heal-only mode every 5 min)
+  buff_enabled: false
+  buff_interval_sec: 300.0
   buff_switch_key: "x"
   buff_switch_delay_ms: 250
   buff_keys: ["6", "7", "8"]
   buff_key_gap_ms: 50
-  # Auto-heal on X bar every 3 min: x -> 250ms -> 3 -> 50ms -> z (combined into 1 switch when both due)
+  # Auto-heal on X bar every 5 min (300s): x -> 250ms -> 3 -> 50ms -> z
   heal_enabled: true
-  heal_interval_sec: 180.0
+  heal_interval_sec: 300.0
   heal_switch_key: "x"
   heal_switch_delay_ms: 250
   heal_keys: ["3"]

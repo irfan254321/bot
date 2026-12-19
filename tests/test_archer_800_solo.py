@@ -78,32 +78,12 @@ def test_archer_ranged_combat_no_antiks_no_loot_skill_combo_and_missed_click_bra
     assert not any(isinstance(a, AutoLootEIntent) for a in acts_lock)
     assert any(isinstance(a, ClickIntent) and a.button == "left" and "archer_lock_left_click_mob#11" in a.reason for a in acts_lock)
 
-    # 2. After 0.25s, fires skill 1 + RightClick -> 2 + RightClick (no hold, NO re-left-click!)
+    # 2. Pure auto-arrow mode (auto-skill disabled in config): emits ZERO skill taps or right-clicks!
     hp_bar = Detection(WorldClass.MOB_HP_BAR.value, 0.88, BBox(495, 225, 535, 230))
-    acts_skill1 = ctrl.step(
-        PerceptionFrame(
-            timestamp=10.30,
-            coords=CoordReading(1839, 3432, 0.99),
-            pov=POVClass.IDEAL_POV,
-            world_detections=[wounded_mob, hp_bar],
-        )
-    )
-    assert [
-        (type(a).__name__, getattr(a, "key", None), getattr(a, "button", None))
-        for a in acts_skill1
-    ] == [
-        ("TapKeyIntent", "1", None),
-        ("ClickIntent", None, "right"),
-        ("TapKeyIntent", "2", None),
-        ("ClickIntent", None, "right"),
-    ]
-    assert not any(isinstance(a, ClickIntent) and a.button == "left" for a in acts_skill1)
-
-    # 3. Within 10s cooldown, emits NO extra clicks/skills (keeps auto-arrows shooting)
     assert (
         ctrl.step(
             PerceptionFrame(
-                timestamp=15.0,
+                timestamp=10.30,
                 coords=CoordReading(1839, 3432, 0.99),
                 pov=POVClass.IDEAL_POV,
                 world_detections=[wounded_mob, hp_bar],
@@ -111,19 +91,17 @@ def test_archer_ranged_combat_no_antiks_no_loot_skill_combo_and_missed_click_bra
         )
         == []
     )
-
-    # 4. At >= 10s cooldown on tough mob, repeats skill 1 + RC -> 2 + RC
-    acts_skill2 = ctrl.step(
-        PerceptionFrame(
-            timestamp=20.35,
-            coords=CoordReading(1839, 3432, 0.99),
-            pov=POVClass.IDEAL_POV,
-            world_detections=[wounded_mob, hp_bar],
+    assert (
+        ctrl.step(
+            PerceptionFrame(
+                timestamp=20.35,
+                coords=CoordReading(1839, 3432, 0.99),
+                pov=POVClass.IDEAL_POV,
+                world_detections=[wounded_mob, hp_bar],
+            )
         )
+        == []
     )
-    assert any(isinstance(a, TapKeyIntent) and a.key == "1" for a in acts_skill2)
-    assert any(isinstance(a, TapKeyIntent) and a.key == "2" for a in acts_skill2)
-    assert not any(isinstance(a, ClickIntent) and a.button == "left" for a in acts_skill2)
 
     # 5. Damage splat hides mob body for 0.3s while HP bar stays visible -> must NOT count kill yet
     ctrl.step(PerceptionFrame(timestamp=20.7, coords=CoordReading(1839, 3432, 0.99), world_detections=[hp_bar]))
@@ -167,14 +145,14 @@ def test_archer_hfsm_weather_3m_buff_heal_and_axis_drift_guard(tmp_path: Path):
         assert any(isinstance(a, ChatCommandIntent) and a.command == "/setweather 50" for a in acts_w)
         assert not any(isinstance(a, AutoLootEIntent) and a.enabled for a in acts_w)
 
-        # 2. Within 0.75s after chat weather cmd, waits cleanly before firing X -> 6,7,8,3 -> Z
+        # 2. Within 0.75s after chat weather cmd, waits cleanly before firing X -> 3 -> Z (heal-only every 5m!)
         assert hfsm.step(PerceptionFrame(timestamp=100.5, coords=CoordReading(1839, 3432, 0.99), mean_luma=32.0)) == []
 
-        acts_buff = hfsm.step(PerceptionFrame(timestamp=101.0, coords=CoordReading(1839, 3432, 0.99), mean_luma=32.0))
-        seqs = [a for a in acts_buff if isinstance(a, KeySequenceIntent)]
+        acts_heal = hfsm.step(PerceptionFrame(timestamp=101.0, coords=CoordReading(1839, 3432, 0.99), mean_luma=32.0))
+        seqs = [a for a in acts_heal if isinstance(a, KeySequenceIntent)]
         assert len(seqs) == 1
-        assert seqs[0].steps == (("x", 250), ("6", 50), ("7", 50), ("8", 50), ("3", 50), ("z", 40))
-        assert hfsm.total_buffs == 1 and hfsm.total_heals == 1
+        assert seqs[0].steps == (("x", 250), ("3", 50), ("z", 40))
+        assert hfsm.total_buffs == 0 and hfsm.total_heals == 1
 
         # 3. Within +-20 on BOTH axes (e.g., 1859, 3452) stays freely in FARM_MOUSE (does NOT trigger return!)
         hfsm.step(PerceptionFrame(timestamp=105.0, coords=CoordReading(1859, 3452, 0.99), mean_luma=32.0))
@@ -197,10 +175,12 @@ def test_archer_hfsm_weather_3m_buff_heal_and_axis_drift_guard(tmp_path: Path):
         assert hfsm.state == BotState.FARM_MOUSE
         hfsm.nav.known_interface_mode = "mouse"
 
-        # 6. After 180s (t=281.5), buff+heal fires a second time cleanly
-        acts_buff2 = hfsm.step(PerceptionFrame(timestamp=281.5, coords=CoordReading(1839, 3432, 0.99), mean_luma=32.0))
-        seqs2 = [a for a in acts_buff2 if isinstance(a, KeySequenceIntent)]
-        assert len(seqs2) == 1 and hfsm.total_buffs == 2 and hfsm.total_heals == 2
+        # 6. Before 300s (t=281.5), does NOT heal yet; after 300s (t=401.5), heals a second time cleanly!
+        acts_pre = hfsm.step(PerceptionFrame(timestamp=281.5, coords=CoordReading(1839, 3432, 0.99), mean_luma=32.0))
+        assert not any(isinstance(a, KeySequenceIntent) for a in acts_pre)
+        acts_heal2 = hfsm.step(PerceptionFrame(timestamp=401.5, coords=CoordReading(1839, 3432, 0.99), mean_luma=32.0))
+        seqs2 = [a for a in acts_heal2 if isinstance(a, KeySequenceIntent)]
+        assert len(seqs2) == 1 and hfsm.total_buffs == 0 and hfsm.total_heals == 2
     finally:
         db.close()
 
@@ -211,7 +191,6 @@ def test_ui_archer_profile_teal_accent_and_capture_dir(tmp_path: Path):
 
     cfg = load_config("config/archer_800x600.yaml")
     cfg.raw["database"]["path"] = str(tmp_path / "archer_ui.sqlite3")
-    cfg.raw["database"]["dataset_capture_dir"] = str(tmp_path / "raw_archer_800")
     try:
         app = studio.StudioApp(cfg, live=False)
     except tk.TclError:
@@ -221,13 +200,8 @@ def test_ui_archer_profile_teal_accent_and_capture_dir(tmp_path: Path):
         assert app.is_drill is False
         assert app.accent == studio.TEAL
         assert "ARCHER" in app.root.title()
-        assert app.current_category[0] == "W1_mobs"
-        app.cycle_category(1)
-        assert app.current_category[0] == "W2_combat_drop"
-        out_png = app.capture_dataset_frame(bgr=np.zeros((600, 800, 3), dtype=np.uint8))
-        assert out_png.exists()
-        assert out_png.parent.name == "W2_combat_drop"
-        assert app.count_category_files("W2_combat_drop") == 1
+        assert list(app.tab_labels.keys()) == ["deck", "history"]
+        assert list(app.profile_btns.keys()) == ["gold", "archer", "drill"]
     finally:
         app.on_close()
 

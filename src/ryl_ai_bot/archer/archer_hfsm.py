@@ -77,7 +77,7 @@ class ArcherHFSM(BotHFSM):
         return KeySequenceIntent(
             steps=tuple(steps),
             hold_ms=hold_ms,
-            reason=f"archer_{'_'.join(parts)}_3m",
+            reason=f"archer_{'_'.join(parts)}",
         )
 
     def step(self, frame: PerceptionFrame) -> list[ActionIntent]:

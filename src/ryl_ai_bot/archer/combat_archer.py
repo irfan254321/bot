@@ -236,8 +236,8 @@ class ArcherCombatController:
                     self.locked_mob_id = None
                     self.locked_last_pos = None
                     return []
-                # Fire skill 1 + RightClick -> 2 + RightClick on 10s cooldown without ever re-left-clicking
-                if elapsed >= skill_delay and (now - self.last_skill_combo_ts) >= skill_cd:
+                # Optional skill combo (skipped when skill_keys is empty -> pure 1x left-click auto-arrow)
+                if a_cfg.get("skill_keys") and elapsed >= skill_delay and (now - self.last_skill_combo_ts) >= skill_cd:
                     return self._emit_skill_combo(mob, now)
                 return []
 

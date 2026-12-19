@@ -273,24 +273,23 @@ def test_ui_capture_tab_saves_1080p_and_drill_profile_accent(tmp_path: Path):
     tk = pytest.importorskip("tkinter")
     from ryl_ai_bot.ui import studio
 
-    cfg = load_config("config/drill_1920x1080.yaml")
-    cfg.raw["database"]["path"] = str(tmp_path / "drill_ui.sqlite3")
-    cfg.raw["database"]["dataset_capture_dir"] = str(tmp_path / "raw_1080")
+    cfg = load_config("config/bot_800x600.yaml")
+    cfg.raw["database"]["path"] = str(tmp_path / "gold_ui.sqlite3")
     try:
         app = studio.StudioApp(cfg, live=False)
     except tk.TclError:
         pytest.skip("no display available for Tk")
     try:
-        assert app.is_drill is True
-        assert app.accent == studio.COPPER
+        assert list(app.tab_labels.keys()) == ["deck", "history"]
+        assert app.profile_key == "gold" and app.accent == studio.GOLD
+        assert app.switch_profile("drill") is True
+        assert app.is_drill is True and app.accent == studio.COPPER
         assert "1080p" in app.root.title()
-        assert app.current_category[0] == "W1_mobs"
-        app.cycle_category(1)
-        assert app.current_category[0] == "W3_anti_ks_players"
-        out_png = app.capture_dataset_frame(bgr=np.zeros((1080, 1920, 3), dtype=np.uint8))
-        assert out_png.exists()
-        assert out_png.parent.name == "W3_anti_ks_players"
-        assert app.count_category_files("W3_anti_ks_players") == 1
+        assert app.switch_profile("archer") is True
+        assert app.is_archer is True and app.accent == studio.TEAL
+        assert "ARCHER" in app.root.title()
+        assert app.switch_profile("gold") is True
+        assert app.profile_key == "gold" and app.accent == studio.GOLD
     finally:
         app.on_close()
 
