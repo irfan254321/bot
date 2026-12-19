@@ -152,6 +152,7 @@ class OpenVinoYoloDetector:
         conf_threshold: float = 0.40,
         iou_threshold: float = 0.45,
         threads: int = 1,
+        backend: str = "auto",
         class_thresholds: dict[str, float] | None = None,
     ) -> None:
         self.model_path = Path(model_path)
@@ -160,6 +161,7 @@ class OpenVinoYoloDetector:
         self.conf_threshold = float(conf_threshold)
         self.iou_threshold = float(iou_threshold)
         self.threads = max(1, int(threads))
+        self.backend = str(backend).strip().lower()
         self.class_thresholds = class_thresholds or {}
         self._compiled = None
         self._input_name: str | None = None
@@ -175,7 +177,7 @@ class OpenVinoYoloDetector:
             return False
         from ryl_ai_bot.perception.model_runner import CompiledModelRunner
 
-        self._compiled = CompiledModelRunner(self.model_path, threads=self.threads)
+        self._compiled = CompiledModelRunner(self.model_path, threads=self.threads, backend=self.backend)
         return True
 
     def detect(self, bgr: np.ndarray) -> list[Detection]:

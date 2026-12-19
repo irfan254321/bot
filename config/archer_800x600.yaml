@@ -28,7 +28,8 @@ models:
     player_conf: 0.55
     npc_conf: 0.45
     iou_threshold: 0.45
-    threads: 2  # OpenVINO LATENCY on 3-vCPU / 4GB VM (leaves 1 full core for Minia.exe + AHK)
+    threads: 2
+    backend: "onnxruntime"  # Avoid OpenVINO compile_model access violation inside VM CPUs
   pov_pitch_cnn:
     path: "models/onnx_archer/pov_pitch_archer.onnx"
     imgsz: [120, 160]

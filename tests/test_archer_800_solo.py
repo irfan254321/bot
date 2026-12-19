@@ -324,6 +324,7 @@ def test_archer_onnx_models_real_captures_and_night_pov():
     cfg = load_config("config/archer_800x600.yaml")
     pipe = PerceptionPipeline(cfg)
     assert pipe.yolo_world.try_load()
+    assert pipe.yolo_world._compiled.backend == "onnxruntime"
     assert pipe.pov_classifier.try_load()
     assert pipe.hud_ocr.try_load()
 

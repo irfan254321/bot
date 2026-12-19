@@ -114,6 +114,7 @@ class PerceptionPipeline:
             conf_threshold=float(yw["conf_threshold"]),
             iou_threshold=float(yw["iou_threshold"]),
             threads=int(yw["threads"]),
+            backend=str(yw.get("backend", "auto")),
             class_thresholds={
                 WorldClass.MOB_TARGET.value: float(yw.get("mob_target_conf", yw["conf_threshold"])),
                 WorldClass.GOLD_BAG.value: float(yw.get("gold_bag_conf", 0.25)),
@@ -132,6 +133,7 @@ class PerceptionPipeline:
             conf_threshold=float(yui["conf_threshold"]),
             iou_threshold=float(yui["iou_threshold"]),
             threads=int(yui["threads"]),
+            backend=str(yui.get("backend", "auto")),
             class_thresholds={
                 UIClass.BANNER_MODE_KEYBOARD.value: banner_low_conf,
                 UIClass.BANNER_MODE_MOUSE.value: banner_low_conf,
