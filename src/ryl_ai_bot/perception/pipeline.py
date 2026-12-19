@@ -168,6 +168,8 @@ class PerceptionPipeline:
         self._stable_pov: tuple[POVClass, float] = (POVClass.UNKNOWN, 0.0)
         self._prev_exp_green_px: int | None = None
         self._prev_exp_bottom: np.ndarray | None = None
+        self._prev_self_hp_ratio: float | None = None
+        self._last_self_hp_drop_ts: float = -999.0
 
     def reset_pov_cache(self) -> None:
         """Clear cached POV classification across teleport / respawn transitions."""
@@ -178,6 +180,8 @@ class PerceptionPipeline:
         self._stable_pov = (POVClass.UNKNOWN, 0.0)
         self._prev_exp_green_px = None
         self._prev_exp_bottom = None
+        self._prev_self_hp_ratio = None
+        self._last_self_hp_drop_ts = -999.0
 
     def detect_ui_verified(self, bgr: np.ndarray) -> list[Detection]:
         """Run yolo_ui and deterministically reclassify Mouse vs Keyboard banners via Sobel glyph width."""
@@ -287,7 +291,9 @@ class PerceptionPipeline:
             fy2 = float(ry1 + y + h)
             fcx = (fx1 + fx2) * 0.5
             fcy = (fy1 + fy2) * 0.5
-            if abs(fcx - float(px)) <= 30.0 and abs(fcy - float(py)) <= 40.0:
+            # Archer self bar is cyan (already rejected by green mask); keep narrow exclusion so point-blank mob HP bars survive
+            self_dy_excl = 6.0 if is_archer else 40.0
+            if abs(fcx - float(px)) <= 30.0 and abs(fcy - float(py)) <= self_dy_excl:
                 continue
             if any(m.contains(fcx, fcy) for m in hud_boxes):
                 continue
@@ -305,8 +311,9 @@ class PerceptionPipeline:
         self,
         bgr: np.ndarray,
         world_dets: list[Detection],
+        now: float | None = None,
     ) -> tuple[float | None, bool, set[int]]:
-        """Lightweight 1:1 pixel probes for Archer Solo: self cyan HP ratio, red damage hit, & red-black target ring."""
+        """Lightweight 1:1 pixel probes for Archer Solo: self cyan HP ratio, red damage/HP drop, & red-black target ring."""
         if bgr.ndim != 3 or int(bgr.max()) == 0:
             return (None, False, set())
         import cv2
@@ -319,7 +326,7 @@ class PerceptionPipeline:
         px_f, py_f = float(px), float(py)
         a_cfg = self.cfg.archer
         full_self_w = max(24.0, float(a_cfg.get("self_full_hp_width_px", 68.0 * self.cfg.scale_x)))
-        min_red_dmg = int(a_cfg.get("under_attack_red_px_min", 120))
+        min_red_dmg = int(a_cfg.get("under_attack_red_px_min", 100))
 
         # 1. Floating self cyan HP bar right under Archer name (x=355..445, y=308..328 on 800x600)
         self_hp_ratio: float | None = None
@@ -342,17 +349,25 @@ class PerceptionPipeline:
                 if best_w > 0:
                     self_hp_ratio = max(0.0, min(1.0, best_w / full_self_w))
 
-        # 2. Incoming red damage text around Archer (e.g. '115' -> ~560 red px vs <=7 normal)
-        under_attack = False
-        dx1, dx2 = max(0, int(px_f - 70)), min(fw, int(px_f + 70))
-        dy1, dy2 = max(0, int(py_f - 67)), min(fh, int(py_f + 33))
+        self_hp_dropping = False
+        if now is not None and self_hp_ratio is not None:
+            if self._prev_self_hp_ratio is not None and (self._prev_self_hp_ratio - self_hp_ratio) >= 0.02:
+                self._last_self_hp_drop_ts = now
+            self._prev_self_hp_ratio = self_hp_ratio
+            self_hp_dropping = self._last_self_hp_drop_ts >= 0.0 and (now - self._last_self_hp_drop_ts) <= 2.0
+
+        # 2. Incoming red damage text above Archer (captures faded '130' BGR~[17,25,149] & '115' above cyan bar!)
+        red_dmg_hit = False
+        dx1, dx2 = max(0, int(px_f - 50)), min(fw, int(px_f + 50))
+        dy1, dy2 = max(0, int(py_f - 52)), min(fh, int(py_f - 4))
         if dx2 > dx1 and dy2 > dy1:
             droi = bgr[dy1:dy2, dx1:dx2]
             db = droi[:, :, 0].astype(np.int16)
             dg = droi[:, :, 1].astype(np.int16)
             dr = droi[:, :, 2].astype(np.int16)
-            red_dmg = (dr > 180) & (dg < 65) & (db < 65)
-            under_attack = int(red_dmg.sum()) >= min_red_dmg
+            red_dmg = (dr >= 120) & (dg <= 65) & (db <= 65) & ((dr - dg) >= 75)
+            red_dmg_hit = int(red_dmg.sum()) >= min_red_dmg
+        under_attack = self_hp_dropping or red_dmg_hit
 
         # 3. Rotating dotted red-and-black selection ring under locked mob's feet
         red_marked: set[int] = set()
@@ -512,7 +527,7 @@ class PerceptionPipeline:
         red_marked_mob_ids: set[int] = set()
         exp_kill_event = False
         if not fast_mode_probe and state in WORLD_ACTIVE_STATES and self.cfg.is_archer_mode:
-            self_hp_ratio, under_attack, red_marked_mob_ids = self.analyze_archer_signals(bgr, world_dets)
+            self_hp_ratio, under_attack, red_marked_mob_ids = self.analyze_archer_signals(bgr, world_dets, now=now)
             exp_kill_event = self.detect_exp_gain_chat(bgr)
 
         return PerceptionFrame(

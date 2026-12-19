@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections import deque
 from enum import Enum
 import logging
 import math
+import statistics
 
 from ryl_ai_bot.config import BotConfig
 from ryl_ai_bot.input.intents import ActionIntent, ClickIntent, MmbPitchIntent, MmbYawIntent, TapKeyIntent
@@ -30,12 +32,16 @@ class ArcherCombatController:
         self.lock_start_coords: Point2D | None = None
         self.lock_initial_hp_ratio: float | None = None
         self.combat_engaged: bool = False
+        self.damage_engaged: bool = False
         self.saw_active_hp_bar: bool = False
         self.saw_lock_ring: bool = False
         self.reclick_sent: bool = False
+        self.unprogressed_reclick_sent: bool = False
         self.missing_since_ts: float | None = None
         self.hp_bar_missing_since_ts: float | None = None
         self.best_hp_width_px: float | None = None
+        self.recent_bar_widths: deque[float] = deque(maxlen=3)
+        self.lowest_median_hp_w: float | None = None
         self.last_hp_drop_ts: float = -999.0
         self.last_hit_confirm_ts: float = -999.0
         self.last_skill_combo_ts: float = -999.0
@@ -60,12 +66,16 @@ class ArcherCombatController:
         self.lock_start_coords = None
         self.lock_initial_hp_ratio = None
         self.combat_engaged = False
+        self.damage_engaged = False
         self.saw_active_hp_bar = False
         self.saw_lock_ring = False
         self.reclick_sent = False
+        self.unprogressed_reclick_sent = False
         self.missing_since_ts = None
         self.hp_bar_missing_since_ts = None
         self.best_hp_width_px = None
+        self.recent_bar_widths.clear()
+        self.lowest_median_hp_w = None
 
     def reset(self) -> None:
         self._release_lock(0.0)
@@ -323,12 +333,16 @@ class ArcherCombatController:
             self.lock_start_coords = coords if is_real_coord else None
             self.lock_initial_hp_ratio = target.hp_ratio_est
             self.combat_engaged = False
+            self.damage_engaged = False
             self.saw_active_hp_bar = False
             self.saw_lock_ring = False
             self.reclick_sent = False
+            self.unprogressed_reclick_sent = False
             self.missing_since_ts = None
             self.hp_bar_missing_since_ts = None
             self.best_hp_width_px = None
+            self.recent_bar_widths.clear()
+            self.lowest_median_hp_w = None
             self.last_hp_drop_ts = now
             reason = (
                 f"archer_point_blank_click_body_mob#{target.track_id}"
@@ -365,17 +379,18 @@ class ArcherCombatController:
         skill_cd = float(a_cfg.get("skill_cooldown_sec", 10.0))
         skill_delay = float(a_cfg.get("skill_after_lock_delay_sec", 0.25))
         reclick_sec = float(a_cfg.get("reclick_same_mob_sec", 1.1))
+        unprogressed_reclick_sec = float(a_cfg.get("unprogressed_reclick_sec", 2.5))
         evade_cd = float(a_cfg.get("evade_cooldown_sec", 1.4))
         evade_max = int(a_cfg.get("evade_max_consecutive", 2))
         missed_brake_u = float(a_cfg.get("missed_click_brake_units", 6.0))
         engage_confirm_sec = float(a_cfg.get("combat_engage_confirm_sec", 2.8))
-        max_lock_sec = float(a_cfg.get("combat_max_lock_sec", 32.0))
+        max_lock_sec = float(a_cfg.get("combat_max_lock_sec", 18.0))
         hp_gone_confirm_sec = float(a_cfg.get("hp_bar_gone_confirm_sec", 1.8))
-        no_dmg_stall_sec = float(a_cfg.get("no_damage_stall_sec", 7.5))
+        no_dmg_stall_sec = float(a_cfg.get("no_damage_stall_sec", 5.0))
         post_kill_wait = float(a_cfg.get("post_kill_wait_sec", 0.90))
         post_kill_ignore_sec = float(a_cfg.get("post_kill_ignore_sec", 2.0))
         max_retries = int(a_cfg.get("max_unengaged_retries_per_mob", 2))
-        retry_ignore_sec = float(a_cfg.get("mob_retry_ignore_sec", 4.0))
+        retry_ignore_sec = float(a_cfg.get("mob_retry_ignore_sec", 3.0))
         hold_ms = int(self.cfg.ahk.get("mob_click_hold_ms", 80))
 
         # Never leave evade permanently disabled after 2 unsuccessful kites
@@ -398,25 +413,34 @@ class ArcherCombatController:
 
             if has_ring:
                 self.combat_engaged = True
+                self.damage_engaged = True
                 self.saw_lock_ring = True
                 self.evade_streak = 0
+                self.unprogressed_reclick_sent = False
                 self.last_hit_confirm_ts = now
                 self.hp_bar_missing_since_ts = None
 
             if locked_bar is not None:
                 self.combat_engaged = True
                 self.saw_active_hp_bar = True
-                self.evade_streak = 0
                 self.last_hit_confirm_ts = now
                 self.hp_bar_missing_since_ts = None
-                bw = locked_bar.bbox.width
-                # Reset baseline if bar widens back after damage text (e.g. '1882') hid half of it!
-                if self.best_hp_width_px is None or bw > (self.best_hp_width_px + 8.0 * self.cfg.scale_x):
-                    self.best_hp_width_px = bw
+                self.recent_bar_widths.append(locked_bar.bbox.width)
+                med_w = float(statistics.median(self.recent_bar_widths))
+                self.best_hp_width_px = med_w
+                # Wait for 3 samples so a 1-frame split bar (68->48->68) keeps median=68 and NEVER resets stall timer!
+                if self.lowest_median_hp_w is None:
+                    self.lowest_median_hp_w = med_w
                     self.last_hp_drop_ts = now
-                elif bw <= (self.best_hp_width_px - 2.0 * self.cfg.scale_x):
-                    self.best_hp_width_px = bw
+                elif (
+                    len(self.recent_bar_widths) >= 3
+                    and med_w <= (self.lowest_median_hp_w - 3.0 * self.cfg.scale_x)
+                ):
+                    self.lowest_median_hp_w = med_w
                     self.last_hp_drop_ts = now
+                    self.damage_engaged = True
+                    self.evade_streak = 0
+                    self.unprogressed_reclick_sent = False
             elif self.saw_active_hp_bar and not has_ring:
                 if self.hp_bar_missing_since_ts is None:
                     self.hp_bar_missing_since_ts = now
@@ -424,9 +448,11 @@ class ArcherCombatController:
             if mob is not None and mob.hp_ratio_est is not None:
                 if self.lock_initial_hp_ratio is None:
                     self.lock_initial_hp_ratio = mob.hp_ratio_est
-                elif (self.lock_initial_hp_ratio - mob.hp_ratio_est) >= 0.03:
+                elif (self.lock_initial_hp_ratio - mob.hp_ratio_est) >= 0.04:
                     self.combat_engaged = True
+                    self.damage_engaged = True
                     self.evade_streak = 0
+                    self.unprogressed_reclick_sent = False
                     self.last_hit_confirm_ts = now
                     self.lock_initial_hp_ratio = mob.hp_ratio_est
                     self.last_hp_drop_ts = now
@@ -466,9 +492,9 @@ class ArcherCombatController:
                         self._release_lock(now, ignore_sec=0.0)
                         return [kite]
 
-            # Missed left-click onto ground -> character starts walking -> brake immediately & re-scan!
+            # Missed left-click onto ground -> character starts walking -> brake! (Full 100% bar MUST NOT block brake!)
             if (
-                not self.combat_engaged
+                not self.damage_engaged
                 and not has_ring
                 and is_real_coord
                 and coords is not None
@@ -496,22 +522,61 @@ class ArcherCombatController:
                 self._release_lock(now, ignore_sec=retry_ignore_sec)
                 return self._run_scan(frame)
 
-            # No-damage stall watchdog (disabled while red-black selection ring confirms target is actively locked!)
+            # Tiered anti-freeze (5.0s bailout): if median HP never dropped and no red ring, kite melee or release!
             if (
-                self.combat_engaged
-                and active_hp_bar
+                active_hp_bar
                 and not has_ring
                 and (now - self.last_hp_drop_ts) >= no_dmg_stall_sec
             ):
+                if (
+                    mob is not None
+                    and self._is_mob_point_blank(mob)
+                    and frame.under_attack
+                    and self.evade_streak < evade_max
+                    and (now - self.last_evade_ts) >= evade_cd
+                ):
+                    kite = self._evade_kite_click(mob, now)
+                    if kite is not None:
+                        self._release_lock(now, ignore_sec=0.0)
+                        return [kite]
                 logger.info(
-                    "Archer stall_no_damage (%.1fs, bw=%.1f) mob#%s -> ignore %.1fs & SCAN",
+                    "Archer stall_no_damage (%.1fs, med_w=%.1f) mob#%s -> ignore %.1fs & SCAN",
                     now - self.last_hp_drop_ts,
-                    self.best_hp_width_px or 0.0,
+                    self.lowest_median_hp_w or 0.0,
                     self.locked_mob_id,
                     retry_ignore_sec,
                 )
                 self._release_lock(now, ignore_sec=retry_ignore_sec)
                 return self._run_scan(frame)
+
+            # Tiered anti-freeze (2.5s auto re-click): if bar sits unprogressed (e.g. 100% full Lion Mage), re-click body once!
+            if (
+                mob is not None
+                and active_hp_bar
+                and not self.damage_engaged
+                and not has_ring
+                and not self.unprogressed_reclick_sent
+                and (now - self.last_hp_drop_ts) >= unprogressed_reclick_sec
+            ):
+                tx, ty = self._click_point(mob)
+                if self.cfg.is_point_clickable(float(tx), float(ty)):
+                    self.unprogressed_reclick_sent = True
+                    logger.info(
+                        "Archer unprogressed_reclick mob#%s (%.1fs, med_w=%.1f)",
+                        mob.track_id,
+                        now - self.last_hp_drop_ts,
+                        self.lowest_median_hp_w or 0.0,
+                    )
+                    return [
+                        ClickIntent(
+                            x=tx,
+                            y=ty,
+                            button="left",
+                            hold_ms=hold_ms,
+                            hover_wobble=True,
+                            reason=f"archer_unprogressed_reclick_mob#{mob.track_id}",
+                        )
+                    ]
 
             # Backup kill confirm when HP bar & red ring stay gone -> SAME-TICK fall-through into SCAN!
             if (
