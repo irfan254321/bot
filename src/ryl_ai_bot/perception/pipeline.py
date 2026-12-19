@@ -164,6 +164,8 @@ class PerceptionPipeline:
         self._raw_pov_streak_cls: POVClass = POVClass.UNKNOWN
         self._raw_pov_streak_cnt: int = 0
         self._stable_pov: tuple[POVClass, float] = (POVClass.UNKNOWN, 0.0)
+        self._prev_exp_green_px: int | None = None
+        self._prev_exp_bottom: np.ndarray | None = None
 
     def reset_pov_cache(self) -> None:
         """Clear cached POV classification across teleport / respawn transitions."""
@@ -172,6 +174,8 @@ class PerceptionPipeline:
         self._raw_pov_streak_cls = POVClass.UNKNOWN
         self._raw_pov_streak_cnt = 0
         self._stable_pov = (POVClass.UNKNOWN, 0.0)
+        self._prev_exp_green_px = None
+        self._prev_exp_bottom = None
 
     def detect_ui_verified(self, bgr: np.ndarray) -> list[Detection]:
         """Run yolo_ui and deterministically reclassify Mouse vs Keyboard banners via Sobel glyph width."""
@@ -386,6 +390,31 @@ class PerceptionPipeline:
 
         return (self_hp_ratio, under_attack, red_marked)
 
+    def detect_exp_gain_chat(self, bgr: np.ndarray) -> bool:
+        """Detect a newly printed green 'Obtained XXXX experience' line in bottom-left 800x600 chat (0 ms cost)."""
+        if bgr.ndim != 3 or bgr.shape[0] < 585 or bgr.shape[1] < 460 or int(bgr.max()) == 0:
+            return False
+        roi = bgr[510:585, 240:460]
+        b = roi[:, :, 0].astype(np.int16)
+        g = roi[:, :, 1].astype(np.int16)
+        r = roi[:, :, 2].astype(np.int16)
+        gm = ((g >= 145) & (r <= 115) & (b <= 115) & ((g - r) >= 55)).astype(np.uint8)
+        green_px = int(gm.sum())
+        bottom = gm[58:72, :]  # y=568..582 (latest chat line)
+        bottom_px = int(bottom.sum())
+
+        prev_px = self._prev_exp_green_px
+        prev_bottom = self._prev_exp_bottom
+        self._prev_exp_green_px = green_px
+        self._prev_exp_bottom = bottom
+        if prev_px is None or prev_bottom is None:
+            return False
+        # Require bright green text on the newest line (white guild messages push green up & leave bottom_px near 0)
+        if bottom_px < 90:
+            return False
+        # Hamming pixel diff >= 25 ignores 1-2px shimmer/compression jitter while catching new EXP text on full chat
+        return (green_px - prev_px) >= 100 or int(np.count_nonzero(bottom != prev_bottom)) >= 25
+
     def process(
         self,
         bgr: np.ndarray,
@@ -479,8 +508,10 @@ class PerceptionPipeline:
         self_hp_ratio: float | None = None
         under_attack = False
         red_marked_mob_ids: set[int] = set()
+        exp_kill_event = False
         if not fast_mode_probe and state in WORLD_ACTIVE_STATES and self.cfg.is_archer_mode:
             self_hp_ratio, under_attack, red_marked_mob_ids = self.analyze_archer_signals(bgr, world_dets)
+            exp_kill_event = self.detect_exp_gain_chat(bgr)
 
         return PerceptionFrame(
             timestamp=now,
@@ -497,4 +528,5 @@ class PerceptionPipeline:
             self_hp_ratio=self_hp_ratio,
             under_attack=under_attack,
             red_marked_mob_ids=red_marked_mob_ids,
+            exp_kill_event=exp_kill_event,
         )

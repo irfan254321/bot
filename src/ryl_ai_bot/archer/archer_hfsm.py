@@ -23,6 +23,7 @@ class ArcherHFSM(BotHFSM):
         self.last_heal_ts: float = -999.0
         self.last_emergency_heal_ts: float = -999.0
         self._low_hp_streak: int = 0
+        self._drift_streak: int = 0
         self.total_buffs: int = 0
         self.total_heals: int = 0
 
@@ -124,14 +125,19 @@ class ArcherHFSM(BotHFSM):
         if self.state == BotState.FARM_MOUSE:
             stop_e = self._set_auto_loot_e(False, "archer_disable_loot_e")
             if is_real_coord and coords is not None and self._is_drifted(coords):
-                self.leash_recoveries += 1
-                brake = (
-                    self.combat.brake_ground_walk("archer_brake_before_return")
-                    if self.nav.known_interface_mode == "mouse"
-                    else []
-                )
-                self.transition(BotState.LEASH_RETURN_WASD, now, "archer_axis_drift_exceeded_20")
-                return stop_e + brake
+                self._drift_streak += 1
+                if self._drift_streak >= 2:
+                    self._drift_streak = 0
+                    self.leash_recoveries += 1
+                    brake = (
+                        self.combat.brake_ground_walk("archer_brake_before_return")
+                        if self.nav.known_interface_mode == "mouse"
+                        else []
+                    )
+                    self.transition(BotState.LEASH_RETURN_WASD, now, "archer_axis_drift_exceeded_20")
+                    return stop_e + brake
+            else:
+                self._drift_streak = 0
 
             mode_intents = self.nav.ensure_mode("mouse", now, frame)
             if mode_intents or not self.nav.is_mode_ready("mouse", now, frame):

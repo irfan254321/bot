@@ -28,7 +28,7 @@ models:
     player_conf: 0.55
     npc_conf: 0.45
     iou_threshold: 0.45
-    threads: 1
+    threads: 2  # OpenVINO LATENCY on 3-vCPU / 4GB VM (leaves 1 full core for Minia.exe + AHK)
   pov_pitch_cnn:
     path: "models/onnx_archer/pov_pitch_archer.onnx"
     imgsz: [120, 160]
@@ -69,7 +69,7 @@ farming:
 
 archer:
   enabled: true
-  outdoor_ui_check_interval_sec: 1.5
+  outdoor_ui_check_interval_sec: 5.0
   # Auto-skill disabled (pure 1x left-click auto-arrow; prevents stalling after casting skill)
   skill_keys: []
   skill_cooldown_sec: 10.0
@@ -103,16 +103,16 @@ archer:
   max_acquire_dist_px: 280.0
   melee_evade_radius_px: 135.0
   evade_step_px: 110.0
-  evade_cooldown_sec: 1.8
-  evade_pause_sec: 0.70
+  evade_cooldown_sec: 1.4
+  evade_pause_sec: 0.45
   evade_max_consecutive: 2
   reclick_same_mob_sec: 1.1
   missed_click_brake_units: 6.0
   combat_engage_confirm_sec: 2.8
   combat_max_lock_sec: 32.0
-  hp_bar_gone_confirm_sec: 3.2
+  hp_bar_gone_confirm_sec: 1.8
   no_damage_stall_sec: 7.5
-  post_kill_wait_sec: 1.05
+  post_kill_wait_sec: 0.90
   post_kill_ignore_sec: 2.0
   yaw_sweep_dx: 135
   yaw_sweep_interval_sec: 0.95

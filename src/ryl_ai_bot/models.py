@@ -153,6 +153,7 @@ class PerceptionFrame:
     self_hp_ratio: float | None = None
     under_attack: bool = False
     red_marked_mob_ids: set[int] = field(default_factory=set)
+    exp_kill_event: bool = False
 
     def find_world(self, label: str | WorldClass) -> list[Detection]:
         key = label.value if isinstance(label, Enum) else label
