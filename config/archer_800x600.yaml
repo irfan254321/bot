@@ -83,24 +83,37 @@ archer:
   buff_switch_delay_ms: 250
   buff_keys: ["6", "7", "8"]
   buff_key_gap_ms: 50
-  # Auto-heal on X bar every 5 min (300s): x -> 250ms -> 3 -> 50ms -> z
+  # Auto-heal on X bar every 5 min (300s) + emergency heal when self HP < 60%
   heal_enabled: true
   heal_interval_sec: 300.0
   heal_switch_key: "x"
   heal_switch_delay_ms: 250
   heal_keys: ["3"]
   heal_key_gap_ms: 50
+  emergency_heal_enabled: true
+  emergency_heal_hp_threshold: 0.60
+  emergency_heal_cooldown_sec: 18.0
+  self_full_hp_width_px: 68.0
+  under_attack_red_px_min: 120
   return_skillbar_key: "z"
   return_skillbar_delay_ms: 40
   seq_key_hold_ms: 35
-  # Combat lock & drift recovery
+  # Combat lock, anti-switch (half-HP safe), point-blank kite, & drift recovery
+  click_y_ratio: 0.44
+  max_acquire_dist_px: 280.0
+  melee_evade_radius_px: 135.0
+  evade_step_px: 110.0
+  evade_cooldown_sec: 1.8
+  evade_pause_sec: 0.70
+  evade_max_consecutive: 2
+  reclick_same_mob_sec: 1.1
   missed_click_brake_units: 6.0
   combat_engage_confirm_sec: 2.8
-  combat_max_lock_sec: 18.0
-  hp_bar_gone_confirm_sec: 1.20
-  no_damage_stall_sec: 4.5
-  post_kill_wait_sec: 0.45
-  post_kill_ignore_sec: 2.2
+  combat_max_lock_sec: 32.0
+  hp_bar_gone_confirm_sec: 3.2
+  no_damage_stall_sec: 7.5
+  post_kill_wait_sec: 1.05
+  post_kill_ignore_sec: 2.0
   yaw_sweep_dx: 135
   yaw_sweep_interval_sec: 0.95
   max_unengaged_retries_per_mob: 2

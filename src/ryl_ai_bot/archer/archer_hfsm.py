@@ -21,6 +21,8 @@ class ArcherHFSM(BotHFSM):
         self._weather_pending_after_travel = True
         self.last_buff_ts: float = -999.0
         self.last_heal_ts: float = -999.0
+        self.last_emergency_heal_ts: float = -999.0
+        self._low_hp_streak: int = 0
         self.total_buffs: int = 0
         self.total_heals: int = 0
 
@@ -145,9 +147,44 @@ class ArcherHFSM(BotHFSM):
             # Wait briefly after closing chat weather command before firing X -> 6,7,8 / 3 -> Z or clicking mobs
             if self.last_weather_cmd_ts >= 0.0 and (now - self.last_weather_cmd_ts) < 0.75:
                 return stop_e
+
+            # Emergency heal 3 when self cyan HP bar drops below threshold (e.g. < 60%) for 2 consecutive frames
+            a_cfg = self.cfg.archer
+            if bool(a_cfg.get("emergency_heal_enabled", True)) and frame.self_hp_ratio is not None:
+                thr = float(a_cfg.get("emergency_heal_hp_threshold", 0.60))
+                if frame.self_hp_ratio < thr:
+                    self._low_hp_streak += 1
+                else:
+                    self._low_hp_streak = 0
+                em_cd = float(a_cfg.get("emergency_heal_cooldown_sec", 18.0))
+                if self._low_hp_streak >= 2 and (now - self.last_emergency_heal_ts) >= em_cd:
+                    self._low_hp_streak = 0
+                    self.last_emergency_heal_ts = now
+                    self.last_heal_ts = now
+                    self.total_heals += 1
+                    switch_key = str(a_cfg.get("heal_switch_key", "x")).strip().lower()
+                    switch_delay = int(a_cfg.get("heal_switch_delay_ms", 250))
+                    h_gap = int(a_cfg.get("heal_key_gap_ms", 50))
+                    ret_key = str(a_cfg.get("return_skillbar_key", "z")).strip().lower()
+                    ret_delay = int(a_cfg.get("return_skillbar_delay_ms", 40))
+                    hold_ms = int(a_cfg.get("seq_key_hold_ms", 35))
+                    steps: list[tuple[str, int]] = [(switch_key, switch_delay)]
+                    for k in a_cfg.get("heal_keys", ["3"]):
+                        ks = str(k).strip().lower()
+                        if ks:
+                            steps.append((ks, h_gap))
+                    if ret_key:
+                        steps.append((ret_key, ret_delay))
+                    # Force re-lock next tick in case x -> 3 -> z interrupted auto-attack
+                    self.combat._release_lock(now, ignore_sec=0.0)
+                    return stop_e + [KeySequenceIntent(steps=tuple(steps), hold_ms=hold_ms, reason="archer_emergency_heal")]
+            else:
+                self._low_hp_streak = 0
+
             seq = self._build_buff_heal_intent(now)
             if seq is not None:
-                self.combat.last_hp_drop_ts = max(self.combat.last_hp_drop_ts, now)
+                # Release lock so next tick re-clicks active monster if x -> 6,7,8 -> 3 -> z paused bow auto-attack
+                self.combat._release_lock(now, ignore_sec=0.0)
                 return stop_e + [seq]
 
             return stop_e + self.combat.step(frame)

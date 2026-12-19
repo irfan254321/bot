@@ -1,4 +1,4 @@
-"""Ranged Mouse-Mode Archer Combat Controller (0% Anti-KS, 0% Loot, Skill 1/2 Right-Click Combo)."""
+"""Ranged Mouse-Mode Archer Combat Controller (0% Anti-KS, 0% Loot, Anti-Switch, Point-Blank Kite, Red Ring Lock)."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ class ArcherPhase(str, Enum):
 
 
 class ArcherCombatController:
-    """Locks any visible monster via 1x left-click, fires skills 1 & 2 (right-click, 10s CD), zero walking."""
+    """Locks monsters with hover-wobble left-click, holds lock via green HP bar + red-black feet ring, kites unengaged melee."""
 
     def __init__(self, cfg: BotConfig) -> None:
         self.cfg = cfg
@@ -31,6 +31,8 @@ class ArcherCombatController:
         self.lock_initial_hp_ratio: float | None = None
         self.combat_engaged: bool = False
         self.saw_active_hp_bar: bool = False
+        self.saw_lock_ring: bool = False
+        self.reclick_sent: bool = False
         self.missing_since_ts: float | None = None
         self.hp_bar_missing_since_ts: float | None = None
         self.best_hp_width_px: float | None = None
@@ -39,10 +41,14 @@ class ArcherCombatController:
         self.last_skill_combo_ts: float = -999.0
         self.last_yaw_sweep_ts: float = -999.0
         self.last_pitch_fix_ts: float = -999.0
+        self.last_evade_ts: float = -999.0
+        self.evade_pause_until: float = 0.0
+        self.evade_streak: int = 0
         self.idle_sweeps: int = 0
         self.failed_mob_attempts: dict[int, int] = {}
         self.ignored_mob_until: dict[int, float] = {}
         self.total_kills: int = 0
+        self.total_evades: int = 0
         self.total_loot_presses: int = 0
 
     def _release_lock(self, now: float, ignore_sec: float = 0.0) -> None:
@@ -55,6 +61,8 @@ class ArcherCombatController:
         self.lock_initial_hp_ratio = None
         self.combat_engaged = False
         self.saw_active_hp_bar = False
+        self.saw_lock_ring = False
+        self.reclick_sent = False
         self.missing_since_ts = None
         self.hp_bar_missing_since_ts = None
         self.best_hp_width_px = None
@@ -63,6 +71,8 @@ class ArcherCombatController:
         self._release_lock(0.0)
         self.last_hp_drop_ts = -999.0
         self.last_hit_confirm_ts = -999.0
+        self.evade_pause_until = 0.0
+        self.evade_streak = 0
         self.idle_sweeps = 0
         self.failed_mob_attempts.clear()
         self.ignored_mob_until.clear()
@@ -75,17 +85,70 @@ class ArcherCombatController:
         return Point2D(float(px), float(py))
 
     def brake_ground_walk(self, reason: str = "archer_brake_missed_ground_walk") -> list[ActionIntent]:
-        """Click directly under the character's feet to cancel accidental Mouse-Mode ground walking."""
+        """Click directly under the character's own feet to cancel accidental Mouse-Mode ground walking."""
         p = self._player_center()
         fx = int(round(p.x))
         fy = int(round(p.y + 16.0 * self.cfg.scale_y))
         return [ClickIntent(x=fx, y=fy, button="left", hold_ms=55, reason=reason)]
 
     def _click_point(self, mob: Detection) -> tuple[int, int]:
-        return (int(round(mob.bbox.cx)), int(round(mob.bbox.y1 + mob.bbox.height * 0.56)))
+        y_ratio = float(self.cfg.archer.get("click_y_ratio", 0.44))
+        return (int(round(mob.bbox.cx)), int(round(mob.bbox.y1 + mob.bbox.height * y_ratio)))
+
+    def _is_mob_point_blank(self, mob: Detection) -> bool:
+        p_center = self._player_center()
+        melee_r = float(self.cfg.archer.get("melee_evade_radius_px", 135.0)) * self.cfg.scale_x
+        if mob.bbox.contains(p_center.x, p_center.y):
+            return True
+        return math.hypot(mob.bbox.cx - p_center.x, mob.bbox.cy - p_center.y) <= melee_r
+
+    def _evade_kite_click(self, mob: Detection, now: float) -> ClickIntent | None:
+        """Click safe ground opposite a point-blank unengaged monster to open shooting range."""
+        p_center = self._player_center()
+        step_px = float(self.cfg.archer.get("evade_step_px", 110.0)) * self.cfg.scale_x
+        pause_sec = float(self.cfg.archer.get("evade_pause_sec", 0.70))
+        dx = p_center.x - mob.bbox.cx
+        dy = p_center.y - mob.bbox.cy
+        mag = math.hypot(dx, dy)
+        if mag < 12.0:
+            side = 1.0 if (self.evade_streak % 2 == 0) else -1.0
+            dx, dy, mag = side, 0.35, math.hypot(side, 0.35)
+        ux, uy = dx / mag, dy / mag
+        candidates = [(ux, uy), (-uy, ux), (uy, -ux), (-ux, -uy)]
+        chosen: tuple[int, int] | None = None
+        for cx_dir, cy_dir in candidates:
+            tx = int(round(max(80.0 * self.cfg.scale_x, min(720.0 * self.cfg.scale_x, p_center.x + cx_dir * step_px))))
+            ty = int(round(max(175.0 * self.cfg.scale_y, min(445.0 * self.cfg.scale_y, p_center.y + cy_dir * step_px))))
+            if math.hypot(tx - p_center.x, ty - p_center.y) < 35.0 * self.cfg.scale_x:
+                continue
+            if self.cfg.is_point_clickable(float(tx), float(ty)):
+                chosen = (tx, ty)
+                break
+        if chosen is None:
+            return None
+        self.last_evade_ts = now
+        self.evade_pause_until = now + pause_sec
+        self.evade_streak += 1
+        self.total_evades += 1
+        logger.info("Archer evade_kite mob#%s -> (%d,%d) streak=%d", mob.track_id, chosen[0], chosen[1], self.evade_streak)
+        return ClickIntent(
+            x=chosen[0],
+            y=chosen[1],
+            button="left",
+            hold_ms=65,
+            hover_wobble=False,
+            reason=f"archer_evade_kite_mob#{mob.track_id}",
+        )
+
+    def _mob_has_green_or_ring(self, frame: PerceptionFrame, mob: Detection) -> bool:
+        if mob.hp_ratio_est is not None:
+            return True
+        if mob.track_id is not None and mob.track_id in frame.red_marked_mob_ids:
+            return True
+        return self._find_locked_hp_bar(frame, mob) is not None
 
     def _valid_mobs(self, frame: PerceptionFrame) -> list[Detection]:
-        """Return ALL clickable monsters (0% Anti-KS, hits every mob including wounded / near others)."""
+        """Prioritize wounded/red-ring mobs closest first -> near (<=280px) -> far fallback (0% Anti-KS)."""
         now = frame.timestamp
         for mid in [k for k, until in self.ignored_mob_until.items() if now >= until]:
             del self.ignored_mob_until[mid]
@@ -94,8 +157,9 @@ class ArcherCombatController:
         p_center = self._player_center()
         min_click_y = float(f_cfg.get("min_mob_click_y", 165.0 * self.cfg.scale_y))
         min_horizon_h = float(f_cfg.get("min_horizon_mob_height", 24.0 * self.cfg.scale_y))
+        max_acq_dist = float(self.cfg.archer.get("max_acquire_dist_px", 280.0)) * self.cfg.scale_x
 
-        scored: list[tuple[float, Detection]] = []
+        scored: list[tuple[int, float, Detection]] = []
         for mob in frame.find_world(WorldClass.MOB_TARGET):
             if mob.track_id is not None and mob.track_id in self.ignored_mob_until:
                 continue
@@ -107,10 +171,17 @@ class ArcherCombatController:
             if not self.cfg.is_point_clickable(float(cx), float(cy)):
                 continue
             dist = math.hypot(cx - p_center.x, cy - p_center.y)
+            has_mark = self._mob_has_green_or_ring(frame, mob)
+            if has_mark:
+                group = 0
+            elif dist <= max_acq_dist:
+                group = 1
+            else:
+                group = 2
             score = dist - (mob.confidence * 18.0)
-            scored.append((score, mob))
-        scored.sort(key=lambda item: item[0])
-        return [m for _, m in scored]
+            scored.append((group, score, mob))
+        scored.sort(key=lambda item: (item[0], item[1]))
+        return [m for _, _, m in scored]
 
     def has_engageable_target(self, frame: PerceptionFrame) -> bool:
         return bool(self._valid_mobs(frame))
@@ -146,7 +217,7 @@ class ArcherCombatController:
             if direct is not None:
                 return direct
 
-        # Tight lock-position recovery handles brief damage-splat occlusions (e.g. '2872') without adopting neighbors
+        # Tight lock-position recovery handles brief damage-splat occlusions (e.g. '2687'/'1882') without adopting neighbors
         if self.locked_last_pos is None:
             return None
         reacq_r = 85.0 * self.cfg.scale_x
@@ -196,36 +267,56 @@ class ArcherCombatController:
 
         skill_cd = float(a_cfg.get("skill_cooldown_sec", 10.0))
         skill_delay = float(a_cfg.get("skill_after_lock_delay_sec", 0.25))
+        reclick_sec = float(a_cfg.get("reclick_same_mob_sec", 1.1))
+        evade_cd = float(a_cfg.get("evade_cooldown_sec", 1.8))
+        evade_max = int(a_cfg.get("evade_max_consecutive", 2))
         missed_brake_u = float(a_cfg.get("missed_click_brake_units", 6.0))
         engage_confirm_sec = float(a_cfg.get("combat_engage_confirm_sec", 2.8))
-        max_lock_sec = float(a_cfg.get("combat_max_lock_sec", 18.0))
-        hp_gone_confirm_sec = float(a_cfg.get("hp_bar_gone_confirm_sec", 1.20))
-        no_dmg_stall_sec = float(a_cfg.get("no_damage_stall_sec", 4.5))
-        post_kill_wait = float(a_cfg.get("post_kill_wait_sec", 0.45))
-        post_kill_ignore_sec = float(a_cfg.get("post_kill_ignore_sec", 2.2))
+        max_lock_sec = float(a_cfg.get("combat_max_lock_sec", 32.0))
+        hp_gone_confirm_sec = float(a_cfg.get("hp_bar_gone_confirm_sec", 3.2))
+        no_dmg_stall_sec = float(a_cfg.get("no_damage_stall_sec", 7.5))
+        post_kill_wait = float(a_cfg.get("post_kill_wait_sec", 1.05))
+        post_kill_ignore_sec = float(a_cfg.get("post_kill_ignore_sec", 2.0))
         max_retries = int(a_cfg.get("max_unengaged_retries_per_mob", 2))
         retry_ignore_sec = float(a_cfg.get("mob_retry_ignore_sec", 4.0))
+        hold_ms = int(self.cfg.ahk.get("mob_click_hold_ms", 80))
 
-        # Phase 1: LOCKED_RANGED (keep auto-arrows firing; confirm kills fast when locked HP bar vanishes)
+        # Wait briefly while an intentional kite click opens distance
+        if now < self.evade_pause_until:
+            return []
+
+        # Phase 1: LOCKED_RANGED (hold lock tightly until dead; never drop mid-HP on 1882/2687 occlusion!)
         if self.phase == ArcherPhase.LOCKED_RANGED:
             elapsed = now - self.lock_started_ts
             mob = self._resolve_locked_mob(frame)
             locked_bar = self._find_locked_hp_bar(frame, mob)
             active_hp_bar = locked_bar is not None
+            has_ring = bool(
+                mob is not None and mob.track_id is not None and mob.track_id in frame.red_marked_mob_ids
+            ) or bool(self.locked_mob_id is not None and self.locked_mob_id in frame.red_marked_mob_ids)
+
+            if has_ring:
+                self.combat_engaged = True
+                self.saw_lock_ring = True
+                self.evade_streak = 0
+                self.last_hit_confirm_ts = now
+                self.hp_bar_missing_since_ts = None
 
             if locked_bar is not None:
                 self.combat_engaged = True
                 self.saw_active_hp_bar = True
+                self.evade_streak = 0
                 self.last_hit_confirm_ts = now
                 self.hp_bar_missing_since_ts = None
                 bw = locked_bar.bbox.width
-                if self.best_hp_width_px is None:
+                # Reset baseline if bar widens back after damage text (e.g. '1882') hid half of it!
+                if self.best_hp_width_px is None or bw > (self.best_hp_width_px + 8.0 * self.cfg.scale_x):
                     self.best_hp_width_px = bw
                     self.last_hp_drop_ts = now
                 elif bw <= (self.best_hp_width_px - 2.0 * self.cfg.scale_x):
                     self.best_hp_width_px = bw
                     self.last_hp_drop_ts = now
-            elif self.saw_active_hp_bar:
+            elif self.saw_active_hp_bar and not has_ring:
                 if self.hp_bar_missing_since_ts is None:
                     self.hp_bar_missing_since_ts = now
 
@@ -234,13 +325,30 @@ class ArcherCombatController:
                     self.lock_initial_hp_ratio = mob.hp_ratio_est
                 elif (self.lock_initial_hp_ratio - mob.hp_ratio_est) >= 0.03:
                     self.combat_engaged = True
+                    self.evade_streak = 0
                     self.last_hit_confirm_ts = now
                     self.lock_initial_hp_ratio = mob.hp_ratio_est
                     self.last_hp_drop_ts = now
 
+            # Point-blank defense during unengaged lock: if mob closed onto us with NO green HP bar & NO ring, kite away!
+            if (
+                mob is not None
+                and not active_hp_bar
+                and not has_ring
+                and self._is_mob_point_blank(mob)
+                and frame.under_attack
+                and self.evade_streak < evade_max
+                and (now - self.last_evade_ts) >= evade_cd
+            ):
+                kite = self._evade_kite_click(mob, now)
+                if kite is not None:
+                    self._release_lock(now, ignore_sec=0.0)
+                    return [kite]
+
             # Missed left-click onto ground -> character starts walking -> brake immediately & re-scan!
             if (
                 not self.combat_engaged
+                and not has_ring
                 and is_real_coord
                 and coords is not None
                 and self.lock_start_coords is not None
@@ -258,12 +366,22 @@ class ArcherCombatController:
                 return self.brake_ground_walk("archer_brake_missed_ground_walk")
 
             if elapsed >= max_lock_sec:
-                logger.info("Archer max_lock_timeout (%.1fs) mob#%s -> ignore %.1fs & SCAN", elapsed, self.locked_mob_id, retry_ignore_sec)
+                logger.info(
+                    "Archer max_lock_timeout (%.1fs) mob#%s -> ignore %.1fs & SCAN",
+                    elapsed,
+                    self.locked_mob_id,
+                    retry_ignore_sec,
+                )
                 self._release_lock(now, ignore_sec=retry_ignore_sec)
                 return []
 
-            # No-damage stall watchdog: release stuck/unreachable/false-bar lock instead of freezing 18-28s
-            if self.combat_engaged and active_hp_bar and (now - self.last_hp_drop_ts) >= no_dmg_stall_sec:
+            # No-damage stall watchdog (disabled while red-black selection ring confirms target is actively locked!)
+            if (
+                self.combat_engaged
+                and active_hp_bar
+                and not has_ring
+                and (now - self.last_hp_drop_ts) >= no_dmg_stall_sec
+            ):
                 logger.info(
                     "Archer stall_no_damage (%.1fs, bw=%.1f) mob#%s -> ignore %.1fs & SCAN",
                     now - self.last_hp_drop_ts,
@@ -274,10 +392,11 @@ class ArcherCombatController:
                 self._release_lock(now, ignore_sec=retry_ignore_sec)
                 return []
 
-            # Fast kill confirm when locked mob's HP bar disappeared even if corpse or neighbor mob stays on screen
+            # Confirm kill when locked mob's HP bar disappeared cleanly for hp_bar_gone_confirm_sec (AND no red ring!)
             if (
                 self.saw_active_hp_bar
                 and not active_hp_bar
+                and not has_ring
                 and self.hp_bar_missing_since_ts is not None
                 and (now - self.hp_bar_missing_since_ts) >= hp_gone_confirm_sec
             ):
@@ -289,32 +408,59 @@ class ArcherCombatController:
             if mob is not None:
                 self.missing_since_ts = None
                 self.locked_last_pos = Point2D(mob.bbox.cx, mob.bbox.cy)
-                if not self.combat_engaged and elapsed >= engage_confirm_sec:
-                    logger.info("Archer unengaged_timeout (%.1fs) mob#%s -> ignore %.1fs & SCAN", elapsed, mob.track_id or self.locked_mob_id, retry_ignore_sec)
+                # Confirm lock with 1x re-click on the SAME mob before ever giving up & switching targets!
+                if not self.combat_engaged and not has_ring and not self.reclick_sent and elapsed >= reclick_sec:
+                    tx, ty = self._click_point(mob)
+                    if self.cfg.is_point_clickable(float(tx), float(ty)):
+                        self.reclick_sent = True
+                        return [
+                            ClickIntent(
+                                x=tx,
+                                y=ty,
+                                button="left",
+                                hold_ms=hold_ms,
+                                hover_wobble=True,
+                                reason=f"archer_reclick_same_mob#{mob.track_id}",
+                            )
+                        ]
+                if not self.combat_engaged and not has_ring and elapsed >= engage_confirm_sec:
+                    mid = mob.track_id or self.locked_mob_id
+                    ignore = 0.0 if self._is_mob_point_blank(mob) else retry_ignore_sec
+                    logger.info(
+                        "Archer unengaged_timeout (%.1fs) mob#%s -> ignore %.1fs & SCAN",
+                        elapsed,
+                        mid,
+                        ignore,
+                    )
                     if mob.track_id is not None:
                         self.locked_mob_id = mob.track_id
-                    self._release_lock(now, ignore_sec=retry_ignore_sec)
+                    self._release_lock(now, ignore_sec=ignore)
                     return []
                 # Optional skill combo (skipped when skill_keys is empty -> pure 1x left-click auto-arrow)
                 if a_cfg.get("skill_keys") and elapsed >= skill_delay and (now - self.last_skill_combo_ts) >= skill_cd:
                     return self._emit_skill_combo(mob, now)
                 return []
 
-            # Damage splat occlusion guard: if locked HP bar is still active, keep waiting without counting kill
-            if active_hp_bar:
+            # Damage splat occlusion guard: while HP bar or red-black selection ring stays visible, hold lock!
+            if active_hp_bar or has_ring:
                 self.missing_since_ts = None
                 return []
 
             if self.missing_since_ts is None:
                 self.missing_since_ts = now
             if (now - self.missing_since_ts) >= post_kill_wait:
-                if self.combat_engaged or self.saw_active_hp_bar:
+                killed = self.combat_engaged or self.saw_active_hp_bar or self.saw_lock_ring
+                if killed:
                     self.total_kills += 1
-                    logger.info("Archer kill_confirmed_mob_gone mob#%s kills=%d -> SCAN", self.locked_mob_id, self.total_kills)
-                self._release_lock(now, ignore_sec=post_kill_ignore_sec if (self.combat_engaged or self.saw_active_hp_bar) else 0.0)
+                    logger.info(
+                        "Archer kill_confirmed_mob_gone mob#%s kills=%d -> SCAN",
+                        self.locked_mob_id,
+                        self.total_kills,
+                    )
+                self._release_lock(now, ignore_sec=post_kill_ignore_sec if killed else 0.0)
             return []
 
-        # Phase 2: SCAN (keep camera level, 1x left-click nearest visible mob, else gentle MMB yaw sweep)
+        # Phase 2: SCAN (keep camera level, prioritize wounded/ring near mobs, kite unengaged melee, else MMB yaw)
         if (now - self.last_pitch_fix_ts) >= 1.8:
             pitch_step = int(self.cfg.farming.get("pov_pitch_step_dy", 52))
             sx_mid = int(round(400.0 * self.cfg.scale_x))
@@ -329,6 +475,21 @@ class ArcherCombatController:
         mobs = self._valid_mobs(frame)
         if mobs:
             target = mobs[0]
+            has_mark = self._mob_has_green_or_ring(frame, target)
+            point_blank = self._is_mob_point_blank(target)
+
+            # User rule #1: point-blank mob WITHOUT green HP bar (or red ring) while under attack / missed click -> kite!
+            if (
+                point_blank
+                and not has_mark
+                and (frame.under_attack or self.failed_mob_attempts.get(target.track_id or -1, 0) >= 1)
+                and self.evade_streak < evade_max
+                and (now - self.last_evade_ts) >= evade_cd
+            ):
+                kite = self._evade_kite_click(target, now)
+                if kite is not None:
+                    return [kite]
+
             tx, ty = self._click_point(target)
             self.idle_sweeps = 0
             self.phase = ArcherPhase.LOCKED_RANGED
@@ -339,18 +500,25 @@ class ArcherCombatController:
             self.lock_initial_hp_ratio = target.hp_ratio_est
             self.combat_engaged = False
             self.saw_active_hp_bar = False
+            self.saw_lock_ring = False
+            self.reclick_sent = False
             self.missing_since_ts = None
             self.hp_bar_missing_since_ts = None
             self.best_hp_width_px = None
             self.last_hp_drop_ts = now
-            hold_ms = int(self.cfg.ahk.get("mob_click_hold_ms", 80))
+            reason = (
+                f"archer_point_blank_click_body_mob#{target.track_id}"
+                if (point_blank and has_mark)
+                else f"archer_lock_left_click_mob#{target.track_id}"
+            )
             return [
                 ClickIntent(
                     x=tx,
                     y=ty,
                     button="left",
                     hold_ms=hold_ms,
-                    reason=f"archer_lock_left_click_mob#{target.track_id}",
+                    hover_wobble=True,
+                    reason=reason,
                 )
             ]
 

@@ -335,9 +335,18 @@ HandleCommand(line) {
         y := Integer(parts[3])
         btn := MapButtonName(parts[4])
         holdMs := Max(15, Integer(parts[5]))
+        wobble := (parts.Length >= 6 && Integer(parts[6]) = 1)
 
         MouseMove(x, y, 0)
-        Sleep 45
+        if (wobble) {
+            Sleep 18
+            DllCall("mouse_event", "UInt", 0x0001, "Int", 3, "Int", 0, "UInt", 0, "UPtr", 0)
+            Sleep 18
+            DllCall("mouse_event", "UInt", 0x0001, "Int", -3, "Int", 0, "UInt", 0, "UPtr", 0)
+            Sleep 22
+        } else {
+            Sleep 45
+        }
         Click(btn . " Down")
         gHeldButtons[btn] := true
         Sleep holdMs

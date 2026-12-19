@@ -18,6 +18,7 @@ class ClickIntent(ActionIntent):
     button: Literal["left", "right", "middle"] = "left"
     hold_ms: int = 80
     allow_ui_zone: bool = False
+    hover_wobble: bool = False
 
 
 @dataclass(slots=True)

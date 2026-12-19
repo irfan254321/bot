@@ -150,6 +150,9 @@ class PerceptionFrame:
     cursor_showing: bool | None = None
     world_detections: list[Detection] = field(default_factory=list)
     ui_detections: list[Detection] = field(default_factory=list)
+    self_hp_ratio: float | None = None
+    under_attack: bool = False
+    red_marked_mob_ids: set[int] = field(default_factory=set)
 
     def find_world(self, label: str | WorldClass) -> list[Detection]:
         key = label.value if isinstance(label, Enum) else label

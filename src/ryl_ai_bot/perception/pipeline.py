@@ -295,6 +295,97 @@ class PerceptionPipeline:
                 merged.append(Detection(label=WorldClass.MOB_HP_BAR.value, confidence=0.82, bbox=cand_box))
         return merged
 
+    def analyze_archer_signals(
+        self,
+        bgr: np.ndarray,
+        world_dets: list[Detection],
+    ) -> tuple[float | None, bool, set[int]]:
+        """Lightweight 1:1 pixel probes for Archer Solo: self cyan HP ratio, red damage hit, & red-black target ring."""
+        if bgr.ndim != 3 or int(bgr.max()) == 0:
+            return (None, False, set())
+        import cv2
+
+        fh, fw = bgr.shape[:2]
+        px, py = self.cfg.farming.get(
+            "player_center",
+            [int(round(400 * self.cfg.scale_x)), int(round(312 * self.cfg.scale_y))],
+        )
+        px_f, py_f = float(px), float(py)
+        a_cfg = self.cfg.archer
+        full_self_w = max(24.0, float(a_cfg.get("self_full_hp_width_px", 68.0 * self.cfg.scale_x)))
+        min_red_dmg = int(a_cfg.get("under_attack_red_px_min", 120))
+
+        # 1. Floating self cyan HP bar right under Archer name (x=355..445, y=308..328 on 800x600)
+        self_hp_ratio: float | None = None
+        sx1, sx2 = max(0, int(px_f - 46)), min(fw, int(px_f + 46))
+        sy1, sy2 = max(0, int(py_f - 4)), min(fh, int(py_f + 16))
+        if sx2 > sx1 and sy2 > sy1:
+            sroi = bgr[sy1:sy2, sx1:sx2]
+            sb = sroi[:, :, 0].astype(np.int16)
+            sg = sroi[:, :, 1].astype(np.int16)
+            sr = sroi[:, :, 2].astype(np.int16)
+            cyan = ((sb > 170) & (sg > 180) & (sr > 130) & (sr < 225)).astype(np.uint8) * 255
+            if int(cyan.max()) > 0:
+                num_c, _, st_c, _ = cv2.connectedComponentsWithStats(cyan)
+                best_w = 0
+                for i in range(1, num_c):
+                    _, _, cw, ch, _ = [int(v) for v in st_c[i]]
+                    if 6 <= cw <= int(full_self_w + 10) and 2 <= ch <= 8 and (cw / max(1, ch)) >= 2.2:
+                        if cw > best_w:
+                            best_w = cw
+                if best_w > 0:
+                    self_hp_ratio = max(0.0, min(1.0, best_w / full_self_w))
+
+        # 2. Incoming red damage text around Archer (e.g. '115' -> ~560 red px vs <=7 normal)
+        under_attack = False
+        dx1, dx2 = max(0, int(px_f - 70)), min(fw, int(px_f + 70))
+        dy1, dy2 = max(0, int(py_f - 67)), min(fh, int(py_f + 33))
+        if dx2 > dx1 and dy2 > dy1:
+            droi = bgr[dy1:dy2, dx1:dx2]
+            db = droi[:, :, 0].astype(np.int16)
+            dg = droi[:, :, 1].astype(np.int16)
+            dr = droi[:, :, 2].astype(np.int16)
+            red_dmg = (dr > 180) & (dg < 65) & (db < 65)
+            under_attack = int(red_dmg.sum()) >= min_red_dmg
+
+        # 3. Rotating dotted red-and-black selection ring under locked mob's feet
+        red_marked: set[int] = set()
+        for mob in world_dets:
+            if mob.label != WorldClass.MOB_TARGET.value or mob.track_id is None:
+                continue
+            rx1 = max(0, int(mob.bbox.x1) - 16)
+            rx2 = min(fw, int(mob.bbox.x2) + 16)
+            ry1 = max(0, int(mob.bbox.y1 + mob.bbox.height * 0.56))
+            ry2 = min(fh, int(mob.bbox.y2) + 22)
+            if rx2 <= rx1 or ry2 <= ry1:
+                continue
+            rroi = bgr[ry1:ry2, rx1:rx2]
+            rb = rroi[:, :, 0].astype(np.int16)
+            rg = rroi[:, :, 1].astype(np.int16)
+            rr = rroi[:, :, 2].astype(np.int16)
+            red_sp = ((rr >= 130) & (rg <= 50) & (rb <= 50) & ((rr - rg) >= 90)).astype(np.uint8) * 255
+            dark_px = int(((rr <= 22) & (rg <= 22) & (rb <= 22)).sum())
+            if int(red_sp.max()) == 0 or dark_px < 40:
+                continue
+            num_r, _, st_r, ct_r = cv2.connectedComponentsWithStats(red_sp)
+            spike_xs: list[float] = []
+            for i in range(1, num_r):
+                _, _, sw, sh, sa = [int(v) for v in st_r[i]]
+                if not (3 <= sa <= 80 and sw <= 16 and sh <= 14):
+                    continue
+                fcx = rx1 + float(ct_r[i][0])
+                fcy = ry1 + float(ct_r[i][1])
+                # Exclude dropped red icons piled right under Archer's feet around (400, 312)
+                if ((fcx - px_f) ** 2 + (fcy - py_f) ** 2) ** 0.5 <= 42.0:
+                    continue
+                spike_xs.append(fcx)
+            n_sp = len(spike_xs)
+            span_x = (max(spike_xs) - min(spike_xs)) if n_sp >= 2 else 0.0
+            if n_sp >= 3 or (n_sp >= 2 and dark_px >= 120 and span_x >= 28.0):
+                red_marked.add(mob.track_id)
+
+        return (self_hp_ratio, under_attack, red_marked)
+
     def process(
         self,
         bgr: np.ndarray,
@@ -385,6 +476,12 @@ class PerceptionPipeline:
                     extra_rois=extra_rois,  # type: ignore[arg-type]
                 )
 
+        self_hp_ratio: float | None = None
+        under_attack = False
+        red_marked_mob_ids: set[int] = set()
+        if not fast_mode_probe and state in WORLD_ACTIVE_STATES and self.cfg.is_archer_mode:
+            self_hp_ratio, under_attack, red_marked_mob_ids = self.analyze_archer_signals(bgr, world_dets)
+
         return PerceptionFrame(
             timestamp=now,
             frame_width=fw,
@@ -397,4 +494,7 @@ class PerceptionPipeline:
             cursor_showing=None,
             world_detections=world_dets,
             ui_detections=ui_dets,
+            self_hp_ratio=self_hp_ratio,
+            under_attack=under_attack,
+            red_marked_mob_ids=red_marked_mob_ids,
         )

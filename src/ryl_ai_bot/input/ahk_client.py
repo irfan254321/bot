@@ -66,7 +66,8 @@ def format_ahk_command(
     if isinstance(intent, ClickIntent):
         if not intent.allow_ui_zone and not cfg.is_point_clickable(intent.x, intent.y):
             return None
-        return f"CLICK|{int(intent.x) + ox}|{int(intent.y) + oy}|{intent.button}|{int(intent.hold_ms)}"
+        base = f"CLICK|{int(intent.x) + ox}|{int(intent.y) + oy}|{intent.button}|{int(intent.hold_ms)}"
+        return f"{base}|1" if intent.hover_wobble else base
     if isinstance(intent, MmbYawIntent):
         return f"MMB_YAW|{int(intent.sx) + ox}|{int(intent.sy) + oy}|{int(intent.dx)}|{max(2, int(intent.steps))}"
     if isinstance(intent, MmbPitchIntent):
