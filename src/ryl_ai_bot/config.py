@@ -1,7 +1,8 @@
-"""Configuration loader and typed helpers for bot_800x600.yaml."""
+"""Configuration loader and typed helpers for bot_800x600.yaml and derived profiles (e.g. drill_1920x1080)."""
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -9,6 +10,19 @@ from typing import Any
 import yaml
 
 from ryl_ai_bot.models import BBox, Point2D
+
+
+def deep_merge_dict(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Recursively merge override onto a copy of base (lists and scalars overwrite cleanly)."""
+    merged: dict[str, Any] = deepcopy(base)
+    for key, val in override.items():
+        if key == "extends":
+            continue
+        if isinstance(val, dict) and isinstance(merged.get(key), dict):
+            merged[key] = deep_merge_dict(merged[key], val)
+        else:
+            merged[key] = deepcopy(val)
+    return merged
 
 
 @dataclass(slots=True)
@@ -50,12 +64,44 @@ class BotConfig:
         return self.raw["farming"]
 
     @property
+    def drill(self) -> dict[str, Any]:
+        return self.raw.get("drill", {})
+
+    @property
     def ahk(self) -> dict[str, Any]:
         return self.raw["ahk"]
 
     @property
     def safety(self) -> dict[str, Any]:
         return self.raw["safety"]
+
+    @property
+    def bot_mode(self) -> str:
+        return str(self.raw.get("bot_mode", "mouse_farm")).strip().lower()
+
+    @property
+    def is_drill_mode(self) -> bool:
+        return self.bot_mode == "drill"
+
+    @property
+    def screen_width(self) -> int:
+        return max(320, int(self.vm_display.get("width", 800)))
+
+    @property
+    def screen_height(self) -> int:
+        return max(240, int(self.vm_display.get("height", 600)))
+
+    @property
+    def scale_x(self) -> float:
+        return self.screen_width / 800.0
+
+    @property
+    def scale_y(self) -> float:
+        return self.screen_height / 600.0
+
+    def scale_px(self, px_800: float) -> float:
+        """Scale a baseline 800x600 pixel distance proportionally to current resolution."""
+        return float(px_800) * self.scale_x
 
     @property
     def hud_exclusion_boxes(self) -> list[BBox]:
@@ -89,10 +135,27 @@ class BotConfig:
         return True
 
 
-def load_config(path: str | Path = "config/bot_800x600.yaml") -> BotConfig:
-    cfg_path = Path(path)
-    with cfg_path.open("r", encoding="utf-8") as fh:
+def _load_yaml_with_extends(cfg_path: Path, seen: set[Path] | None = None) -> dict[str, Any]:
+    resolved = cfg_path.resolve()
+    visited = set(seen) if seen is not None else set()
+    if resolved in visited:
+        raise ValueError(f"Circular YAML extends detected at {resolved}")
+    visited.add(resolved)
+    with resolved.open("r", encoding="utf-8") as fh:
         data = yaml.safe_load(fh)
     if not isinstance(data, dict):
         raise ValueError(f"Invalid YAML root in {cfg_path}")
-    return BotConfig(raw=data)
+    parent_rel = data.get("extends")
+    if parent_rel:
+        parent_path = Path(str(parent_rel))
+        if not parent_path.is_absolute():
+            cand = resolved.parent / parent_path
+            parent_path = cand if cand.exists() else Path(str(parent_rel))
+        base = _load_yaml_with_extends(parent_path, visited)
+        return deep_merge_dict(base, data)
+    return data
+
+
+def load_config(path: str | Path = "config/bot_800x600.yaml") -> BotConfig:
+    cfg_path = Path(path)
+    return BotConfig(raw=_load_yaml_with_extends(cfg_path))

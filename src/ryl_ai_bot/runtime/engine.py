@@ -13,7 +13,10 @@ from ryl_ai_bot.brain.combat_mouse import FarmPhase
 from ryl_ai_bot.brain.hfsm import BotHFSM
 from ryl_ai_bot.config import BotConfig
 from ryl_ai_bot.db.database import BotDatabase
+from ryl_ai_bot.drill.combat_drill import DrillPhase
+from ryl_ai_bot.drill.drill_hfsm import DrillHFSM
 from ryl_ai_bot.input.ahk_client import AhkBridgeClient, InputDriver, MockInputDriver
+from ryl_ai_bot.input.win32_direct import Win32DirectInputDriver
 from ryl_ai_bot.models import BotState, PerceptionFrame, Point2D, WorldClass
 from ryl_ai_bot.perception.capture import FrameCapture, WindowGuard
 from ryl_ai_bot.perception.pipeline import PerceptionPipeline
@@ -36,7 +39,6 @@ class BotRuntimeEngine:
         self.cfg = cfg
         self.db = db or BotDatabase(cfg.database["path"])
         self.live = live
-        self.driver: InputDriver = driver or (AhkBridgeClient(cfg) if live else MockInputDriver(cfg))
         self.capture = FrameCapture(
             width=int(cfg.vm_display.get("width", 800)),
             height=int(cfg.vm_display.get("height", 600)),
@@ -45,12 +47,21 @@ class BotRuntimeEngine:
             process_aliases=list(cfg.vm_display.get("process_aliases", [])),
             title_aliases=list(cfg.vm_display.get("title_aliases", [])),
         )
+        if driver is not None:
+            self.driver: InputDriver = driver
+        elif not live:
+            self.driver = MockInputDriver(cfg)
+        elif str(cfg.raw.get("input", {}).get("backend", "ahk")).strip().lower() == "win32_direct":
+            self.driver = Win32DirectInputDriver(cfg, is_focused_fn=self.window_guard.is_game_focused)
+        else:
+            self.driver = AhkBridgeClient(cfg)
         self.perception = PerceptionPipeline(cfg)
-        self.hfsm = BotHFSM(cfg, self.db)
+        self.hfsm: BotHFSM = DrillHFSM(cfg, self.db) if cfg.bot_mode == "drill" else BotHFSM(cfg, self.db)
         self._running = False
         self._kill_requested = False
         self._black_frames = 0
         self._last_hard_neg_ts = -999.0
+        self._last_drill_ui_check_ts = -999.0
         self._last_heartbeat_ts = -999.0
         self._last_focus_log_ts = -999.0
         self._had_focus = False
@@ -212,6 +223,8 @@ class BotRuntimeEngine:
         if self.hfsm.state == BotState.FARM_MOUSE and self.hfsm.farm.phase in (
             FarmPhase.LOCKED_ATTACK,
             FarmPhase.LOOT_E,
+            DrillPhase.AIM_AND_CLOSE_IN,
+            DrillPhase.DRILL_ENGAGE,
         ):
             return
         if frame.coords is None and self.hfsm.state in (
@@ -240,19 +253,28 @@ class BotRuntimeEngine:
         client_origin: tuple[int, int] = (0, 0),
     ) -> list:
         want_zoom = (
-            self.hfsm.state == BotState.FARM_MOUSE
+            self.cfg.bot_mode != "drill"
+            and self.hfsm.state == BotState.FARM_MOUSE
             and self.hfsm.farm.phase in (FarmPhase.SCAN, FarmPhase.LOOT_E)
         )
         skip_mid_combat_ui = (
             self.hfsm.state == BotState.FARM_MOUSE
-            and self.hfsm.nav.known_interface_mode == "mouse"
-            and self.hfsm.farm.phase in (FarmPhase.LOCKED_ATTACK, FarmPhase.LOOT_E)
+            and self.hfsm.farm.phase in (FarmPhase.LOCKED_ATTACK, FarmPhase.LOOT_E, DrillPhase.DRILL_ENGAGE, DrillPhase.AIM_AND_CLOSE_IN)
         )
-        zoom_focus = (
-            self.hfsm.farm.preferred_zoom_focus_xy()
-            if self.hfsm.state == BotState.FARM_MOUSE
-            else None
-        )
+        if (
+            not skip_mid_combat_ui
+            and self.cfg.bot_mode == "drill"
+            and not self.hfsm.nav.is_awaiting_mode_banner
+            and bool(self.cfg.navigation.get("lock_keyboard_mode", False))
+            and self.hfsm.state in (BotState.FARM_MOUSE, BotState.TRAVEL_WASD_TO_SPOT, BotState.LEASH_RETURN_WASD)
+        ):
+            ui_interval = float(self.cfg.drill.get("outdoor_ui_check_interval_sec", 1.5))
+            if (now - self._last_drill_ui_check_ts) < ui_interval:
+                skip_mid_combat_ui = True
+            else:
+                self._last_drill_ui_check_ts = now
+        zoom_focus_fn = getattr(self.hfsm.farm, "preferred_zoom_focus_xy", None)
+        zoom_focus = zoom_focus_fn() if (callable(zoom_focus_fn) and self.hfsm.state == BotState.FARM_MOUSE) else None
         frame = self.perception.process(
             bgr=bgr,
             now=now,
@@ -279,6 +301,10 @@ class BotRuntimeEngine:
         consume_fn = getattr(self.driver, "consume_restarted", None)
         if callable(consume_fn) and consume_fn():
             self.hfsm.notify_inputs_released(now)
+        # Re-sync Python drill_active flag if Win32 dead-man switch / focus drop cleared _drill_event
+        drill_alive_fn = getattr(self.driver, "is_drill_running", None)
+        if callable(drill_alive_fn) and getattr(self.hfsm.farm, "drill_active", False) and not drill_alive_fn():
+            self.hfsm.farm.drill_active = False
         self._check_and_log_hard_negatives(bgr, frame)
         prev_state = self.hfsm.state
         intents = self.hfsm.step(frame)
@@ -288,10 +314,11 @@ class BotRuntimeEngine:
                 BotState.TOWN_DECIDER,
                 BotState.TRAVEL_WASD_TO_SPOT,
                 BotState.MAINTENANCE_WALK_MERCHANT,
-                BotState.FARM_MOUSE,
             ):
                 self.perception.hud_ocr.kalman.arm_teleport_jump()
                 self.perception.tracker.reset()
+                self.perception.reset_pov_cache()
+            elif self.hfsm.state == BotState.FARM_MOUSE:
                 self.perception.reset_pov_cache()
         for intent in intents:
             if self._is_killed() or self.hfsm.paused:
@@ -346,8 +373,8 @@ class BotRuntimeEngine:
         return intents
 
     def run(self, max_ticks: int | None = None) -> None:
-        if self.live and isinstance(self.driver, AhkBridgeClient):
-            self.driver.start()
+        if self.live and hasattr(self.driver, "start"):
+            self.driver.start()  # type: ignore[attr-defined]
         self._running = True
         ticks = 0
         logger.info("BotRuntimeEngine started (live=%s, session=%s)", self.live, self.hfsm.session_id)
@@ -385,8 +412,12 @@ class BotRuntimeEngine:
                     logger.info("F7 Recall + Repair Now triggered! (3h automatic schedule stays active)")
 
                 require_focus = bool(self.cfg.vm_display.get("require_focus", True))
-                if self.live and require_focus and not self.window_guard.is_game_focused():
-                    if self._had_focus or self.hfsm.auto_loot_e_active or self.hfsm.nav._holding_w:
+                focused = (not self.live) or (not require_focus) or self.window_guard.is_game_focused()
+                if hasattr(self.driver, "set_focus_state"):
+                    self.driver.set_focus_state(focused)
+                if not focused:
+                    drill_on = bool(getattr(self.hfsm.farm, "drill_active", False))
+                    if self._had_focus or self.hfsm.auto_loot_e_active or drill_on or self.hfsm.nav._holding_w:
                         self.hfsm.notify_inputs_released(now)
                         self.driver.release_all()
                     self._had_focus = False
@@ -403,14 +434,15 @@ class BotRuntimeEngine:
                     self.driver.client_origin = origin
                 img = self.capture.grab_region(origin[0], origin[1])
                 if "capture" in triggers:
-                    snap_dir = Path("dataset/manual_f8")
+                    snap_dir = Path(self.cfg.database.get("dataset_capture_dir", "dataset/manual_f8"))
                     snap_dir.mkdir(parents=True, exist_ok=True)
                     import cv2
 
-                    out = snap_dir / f"vm800_{int(now * 1000)}.png"
+                    prefix = f"{self.cfg.bot_mode}_{self.cfg.screen_width}x{self.cfg.screen_height}"
+                    out = snap_dir / f"{prefix}_{int(now * 1000)}.png"
                     cv2.imwrite(str(out), img.bgr)
                     beep_cue(1320, 70)
-                    logger.info("Saved 800x600 snapshot: %s", out)
+                    logger.info("Saved %dx%d snapshot: %s", self.cfg.screen_width, self.cfg.screen_height, out)
 
                 self.step_once(img.bgr, now, client_origin=origin)
                 if self._is_killed():
@@ -437,7 +469,7 @@ class BotRuntimeEngine:
             self.db.end_session(
                 session_id=self.hfsm.session_id,
                 total_kills=self.hfsm.farm.total_kills,
-                total_loot_presses=self.hfsm.farm.total_loot_presses,
+                total_loot_presses=int(getattr(self.hfsm.farm, "total_loot_presses", 0)),
                 leash_recoveries=self.hfsm.leash_recoveries,
             )
             self.db.close()

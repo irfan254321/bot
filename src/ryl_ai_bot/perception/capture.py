@@ -66,9 +66,11 @@ class FrameCapture:
         if grab_w <= 0 or grab_h <= 0:
             bgr = np.zeros((self.height, self.width, 3), dtype=np.uint8)
         elif grab_w == self.width and grab_h == self.height:
+            import cv2
+
             raw = sct.grab({"left": cl_l, "top": cl_t, "width": grab_w, "height": grab_h})
             bgra = np.asarray(raw, dtype=np.uint8)
-            bgr = np.ascontiguousarray(bgra[:, :, :3])
+            bgr = cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
         else:
             raw = sct.grab({"left": cl_l, "top": cl_t, "width": grab_w, "height": grab_h})
             bgra = np.asarray(raw, dtype=np.uint8)

@@ -41,6 +41,7 @@ class BotHFSM:
         self.auto_loot_e_active: bool = False
         self._last_auto_e_refresh_ts: float = -999.0
         self._kill_cmd_attempts: int = 0
+        self._durability_red_streak: int = 0
         self._corpse_confirm_streak: int = 0
         self._dead_enter_coords: Point2D | None = None
         self._dead_last_corpse_ts: float = 0.0
@@ -88,9 +89,11 @@ class BotHFSM:
             self.farm.stall_ignored_until.clear()
             self.farm.phase = FarmPhase.SCAN
             if self.nav.known_interface_mode == "mouse":
+                sx_mid = int(round(400.0 * self.cfg.scale_x))
+                sy_mid = int(round(220.0 * self.cfg.scale_y))
                 return [
-                    MmbYawIntent(dx=175, sx=400, sy=220, steps=6, reason="anti_loop_yaw_escape"),
-                    ClickIntent(x=540, y=225, button="left", hold_ms=75, reason="anti_loop_step_escape"),
+                    MmbYawIntent(dx=int(round(175.0 * self.cfg.scale_x)), sx=sx_mid, sy=sy_mid, steps=6, reason="anti_loop_yaw_escape"),
+                    ClickIntent(x=int(round(540.0 * self.cfg.scale_x)), y=int(round(225.0 * self.cfg.scale_y)), button="left", hold_ms=75, reason="anti_loop_step_escape"),
                 ]
             self.nav._holding_w = True
             return [UnstickStrafeJumpIntent(strafe_key="d", hold_ms=520, reason="anti_loop_strafe_escape")]
@@ -130,10 +133,14 @@ class BotHFSM:
 
     def _has_any_corpse_near_center(self, frame: PerceptionFrame) -> bool:
         """True if PLAYER_CORPSE is centered even if a PKer/other player is standing over the corpse."""
-        px, py = self.cfg.farming.get("player_center", [400, 312])
+        px, py = self.cfg.farming.get(
+            "player_center",
+            [int(round(400 * self.cfg.scale_x)), int(round(312 * self.cfg.scale_y))],
+        )
         min_conf = float(self.cfg.pk_guard.get("corpse_conf_threshold", 0.62))
+        corpse_r = 95.0 * self.cfg.scale_x
         return any(
-            d.confidence >= min_conf and Point2D(d.bbox.cx, d.bbox.cy).distance_to(Point2D(float(px), float(py))) <= 95.0
+            d.confidence >= min_conf and Point2D(d.bbox.cx, d.bbox.cy).distance_to(Point2D(float(px), float(py))) <= corpse_r
             for d in frame.find_world(WorldClass.PLAYER_CORPSE)
         )
 
@@ -141,9 +148,13 @@ class BotHFSM:
         """Require centered PLAYER_CORPSE (conf >= 0.62) without a standing PLAYER on top of self."""
         if not self._has_any_corpse_near_center(frame):
             return False
-        px, py = self.cfg.farming.get("player_center", [400, 312])
+        px, py = self.cfg.farming.get(
+            "player_center",
+            [int(round(400 * self.cfg.scale_x)), int(round(312 * self.cfg.scale_y))],
+        )
+        self_r = 65.0 * self.cfg.scale_x
         standing_self = any(
-            d.confidence >= 0.65 and Point2D(d.bbox.cx, d.bbox.cy).distance_to(Point2D(float(px), float(py))) <= 65.0
+            d.confidence >= 0.65 and Point2D(d.bbox.cx, d.bbox.cy).distance_to(Point2D(float(px), float(py))) <= self_r
             for d in frame.find_world(WorldClass.PLAYER)
         )
         return not standing_self
@@ -196,6 +207,23 @@ class BotHFSM:
             self._kill_cmd_attempts = 0
             self.last_kill_cmd_ts = -999.0
 
+    def should_refresh_weather(self, frame: PerceptionFrame, now: float) -> str | None:
+        """Return configured weather command (/setweather 50 for night or /setweather 11 for day) when due."""
+        weather_cmd = str(self.cfg.farming.get("weather_command", "/setweather 50")).strip()
+        if not weather_cmd:
+            return None
+        weather_cd = float(self.cfg.farming.get("weather_refresh_cooldown_sec", 45.0))
+        if (now - self.last_weather_cmd_ts) < weather_cd:
+            return None
+        w_mode = str(self.cfg.farming.get("weather_mode", "night")).strip().lower()
+        if w_mode == "day":
+            night_thr = float(self.cfg.farming.get("weather_night_luma_threshold", 38.0))
+            need = self._weather_pending_after_travel or frame.mean_luma <= night_thr
+        else:
+            day_thr = float(self.cfg.farming.get("weather_day_luma_threshold", 46.0))
+            need = self._weather_pending_after_travel or frame.mean_luma >= day_thr
+        return weather_cmd if need else None
+
     def _spot_center(self) -> Point2D:
         sc = self.cfg.navigation["spot_center"]
         return Point2D(float(sc[0]), float(sc[1]))
@@ -217,7 +245,12 @@ class BotHFSM:
             return (True, "manual_f7")
         in_backoff = frame.timestamp < self.maintenance_backoff_until
         if not in_backoff and frame.best_ui(UIClass.TOOLTIP_DURABILITY_RED) is not None:
-            return (True, "durability_red")
+            self._durability_red_streak += 1
+            if self._durability_red_streak >= 2:
+                self._durability_red_streak = 0
+                return (True, "durability_red")
+        else:
+            self._durability_red_streak = 0
         if self.cfg.buy_gold_enabled and not in_backoff:
             if frame.best_ui(UIClass.NOTICE_GOLD_OVERFLOW) is not None:
                 return (True, "gold_overflow_4b")
@@ -314,9 +347,15 @@ class BotHFSM:
                 self.transition(BotState.RECALL_SUICIDE_KILL, now, "manual_f7")
                 return self._set_auto_loot_e(False, "f7_stop_e_before_kill") + self.nav.release_walk("f7_recall_stop") + brake
 
-        # Hard Invariant: NEVER walk overland from city to farming spot — MUST teleport via Addon Keep first!
+        require_tp = bool(self.cfg.navigation.get("require_teleport_from_city", True))
+        city_guard_states = (
+            (BotState.TRAVEL_WASD_TO_SPOT, BotState.LEASH_RETURN_WASD, BotState.FARM_MOUSE)
+            if require_tp
+            else (BotState.LEASH_RETURN_WASD, BotState.FARM_MOUSE)
+        )
+        # Hard Invariant (when teleporter required): NEVER walk overland from city to farming spot — MUST teleport first!
         if (
-            self.state in (BotState.TRAVEL_WASD_TO_SPOT, BotState.LEASH_RETURN_WASD, BotState.FARM_MOUSE)
+            self.state in city_guard_states
             and coords is not None
             and not (frame.coords and frame.coords.is_predicted)
             and self.nav.is_in_city(coords)
@@ -397,7 +436,12 @@ class BotHFSM:
                 self.last_respawn_click_ts = now
                 self._dead_clicks_sent += 1
                 return self._set_auto_loot_e(False, "dead_click_stop_e") + [
-                    DoubleClickIntent(x=400, y=300, hold_ms=75, reason="dead_double_left_click_respawn")
+                    DoubleClickIntent(
+                        x=self.cfg.screen_width // 2,
+                        y=self.cfg.screen_height // 2,
+                        hold_ms=75,
+                        reason="dead_double_left_click_respawn",
+                    )
                 ]
             return []
 
@@ -601,21 +645,13 @@ class BotHFSM:
             if loop_acts is not None:
                 return loop_acts
 
-            # Lock dark night weather (/setweather 50) automatically after town travel or whenever luma >= 40.0
-            weather_cmd = str(self.cfg.farming.get("weather_command", "/setweather 50")).strip()
-            day_luma_thr = float(self.cfg.farming.get("weather_day_luma_threshold", 40.0))
-            weather_cd = float(self.cfg.farming.get("weather_refresh_cooldown_sec", 45.0))
-            need_weather = self._weather_pending_after_travel or frame.mean_luma >= day_luma_thr
-            if (
-                weather_cmd
-                and self.farm.phase == FarmPhase.SCAN
-                and need_weather
-                and (now - self.last_weather_cmd_ts) >= weather_cd
-            ):
+            # Lock configured weather (night /setweather 50 OR day /setweather 11) cleanly
+            weather_cmd = self.should_refresh_weather(frame, now)
+            if weather_cmd is not None and self.farm.phase == FarmPhase.SCAN:
                 self.last_weather_cmd_ts = now
                 self._weather_pending_after_travel = False
                 return self._set_auto_loot_e(False, "stop_e_before_setweather") + [
-                    ChatCommandIntent(command=weather_cmd, reason="set_night_weather_50")
+                    ChatCommandIntent(command=weather_cmd, reason="set_configured_weather")
                 ]
 
             # Keep continuous E-loot active throughout farming (refresh every 12s outside active melee chase!)

@@ -16,6 +16,8 @@ from ryl_ai_bot.input.intents import (
     ChatCommandIntent,
     ClickIntent,
     DoubleClickIntent,
+    DrillLoopIntent,
+    HeartbeatIntent,
     HoldKeyIntent,
     MmbPitchIntent,
     MmbYawIntent,
@@ -82,6 +84,12 @@ def format_ahk_command(
         return f"CHAT_CMD|{clean_cmd}"
     if isinstance(intent, AutoLootEIntent):
         return f"AUTO_E|{'ON' if intent.enabled else 'OFF'}"
+    if isinstance(intent, DrillLoopIntent):
+        if intent.enabled:
+            return f"DRILL|ON|{max(20, int(intent.gap_ms))}"
+        return "DRILL|OFF"
+    if isinstance(intent, HeartbeatIntent):
+        return "HEARTBEAT"
     return None
 
 

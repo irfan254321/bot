@@ -27,15 +27,21 @@ SetWinDelay -1
 ;   UNSTICK_STRAFE_JUMP|<strafe_key>|<hold_ms>
 ;   CHAT_CMD|<text>
 ;   AUTO_E|ON|OFF
+;   DRILL|ON|<gap_ms> | DRILL|OFF
+;   HEARTBEAT
 ;   RELEASE_ALL
 ;   QUIT
 ; =============================================================================
 
 InstallKeybdHook()
+try DllCall("winmm\timeBeginPeriod", "UInt", 1)
 
 global gHeldKeys := Map()
 global gHeldButtons := Map()
 global gAutoLootE := false
+global gDrillActive := false
+global gDrillGapMs := 50
+global gLastHeartbeatTick := 0
 global gInCommand := false
 global gStdIn := FileOpen("*", "r", "UTF-8")
 global gStdOut := FileOpen("*", "w", "UTF-8")
@@ -43,6 +49,7 @@ global gIsPipe := (DllCall("GetFileType", "Ptr", gStdIn.Handle, "UInt") = 3)
 
 OnExit(CleanupAllInputs)
 SetTimer(AutoLootETick, 65)
+SetTimer(DrillTick, 25)
 WriteReply("READY|AHK_V2")
 
 while true {
@@ -78,6 +85,16 @@ while true {
         CleanupAllInputs()
         WriteReply("OK|QUIT")
         break
+    }
+    uFast := StrUpper(line)
+    if (uFast = "HEARTBEAT") {
+        gLastHeartbeatTick := A_TickCount
+        WriteReply("OK|HEARTBEAT")
+        continue
+    }
+    if (uFast = "PING") {
+        WriteReply("PONG")
+        continue
     }
     try {
         gInCommand := true
@@ -139,18 +156,60 @@ ReleaseHeldKeys() {
     }
 }
 
+IsGameWindowActive() {
+    return WinActive("ahk_exe Minia.exe")
+        || WinActive("Risk Your Life")
+        || WinActive("Vikings")
+        || WinActive("ahk_exe Client.exe")
+        || WinActive("ahk_exe RYL.exe")
+}
+
 AutoLootETick() {
     global gAutoLootE, gInCommand
     if (!gAutoLootE || gInCommand) {
         return
     }
-    if !(WinActive("ahk_exe Minia.exe") || WinActive("Risk Your Life") || WinActive("ahk_exe Client.exe")) {
+    if (!IsGameWindowActive()) {
         return
     }
     try {
         SendEvent("{e down}")
         Sleep 16
         SendEvent("{e up}")
+    }
+}
+
+DrillTick() {
+    global gDrillActive, gDrillGapMs, gLastHeartbeatTick, gInCommand
+    if (!gDrillActive || gInCommand) {
+        return
+    }
+    ; Dead-man switch: halt drill immediately if Python heartbeat stops > 3.0s
+    if ((A_TickCount - gLastHeartbeatTick) > 3000) {
+        gDrillActive := false
+        ReleaseHeldKeys()
+        return
+    }
+    if (!IsGameWindowActive()) {
+        return
+    }
+    ; Thread-local zero key/mouse delay so hardware macro cadence (Space -> 50ms -> LClick) stays 1ms crisp
+    SetKeyDelay -1, -1
+    SetMouseDelay -1
+    try {
+        SendEvent("{Space down}")
+        Sleep 20
+        SendEvent("{Space up}")
+        if (!gDrillActive || !IsGameWindowActive()) {
+            return
+        }
+        Sleep Max(20, gDrillGapMs)
+        if (!gDrillActive || !IsGameWindowActive()) {
+            return
+        }
+        DllCall("mouse_event", "UInt", 0x0002, "Int", 0, "Int", 0, "UInt", 0, "UPtr", 0)
+        Sleep 20
+        DllCall("mouse_event", "UInt", 0x0004, "Int", 0, "Int", 0, "UInt", 0, "UPtr", 0)
     }
 }
 
@@ -202,6 +261,25 @@ HandleCommand(line) {
         return "OK|AUTO_E|" . (gAutoLootE ? "ON" : "OFF")
     }
 
+    if (cmd = "HEARTBEAT") {
+        global gLastHeartbeatTick
+        gLastHeartbeatTick := A_TickCount
+        return "OK|HEARTBEAT"
+    }
+
+    if (cmd = "DRILL" && parts.Length >= 2) {
+        global gDrillActive, gDrillGapMs, gLastHeartbeatTick, gAutoLootE
+        gDrillActive := (StrUpper(Trim(parts[2])) = "ON")
+        if (gDrillActive) {
+            gAutoLootE := false
+            gLastHeartbeatTick := A_TickCount
+            if (parts.Length >= 3) {
+                gDrillGapMs := Max(20, Min(300, Integer(parts[3])))
+            }
+        }
+        return "OK|DRILL|" . (gDrillActive ? "ON" : "OFF")
+    }
+
     if (cmd = "MOVE" && parts.Length >= 3) {
         x := Integer(parts[2])
         y := Integer(parts[3])
@@ -212,8 +290,9 @@ HandleCommand(line) {
     ; Hover-Settle Click for 3D DirectX NPCs:
     ; Optional stateless LShift down (shows cursor in Keyboard Mode) -> hover (+3/-3px) -> left click -> LShift up
     if (cmd = "NPC_CLICK" && parts.Length >= 5) {
-        global gAutoLootE
+        global gAutoLootE, gDrillActive
         gAutoLootE := false
+        gDrillActive := false
         x := Integer(parts[2])
         y := Integer(parts[3])
         hoverMs := Max(60, Integer(parts[4]))
@@ -270,8 +349,9 @@ HandleCommand(line) {
     }
 
     if (cmd = "DOUBLE_CLICK" && parts.Length >= 4) {
-        global gAutoLootE
+        global gAutoLootE, gDrillActive
         gAutoLootE := false
+        gDrillActive := false
         x := Integer(parts[2])
         y := Integer(parts[3])
         holdMs := Max(15, Integer(parts[4]))
@@ -427,8 +507,9 @@ HandleCommand(line) {
     }
 
     if (cmd = "CHAT_CMD" && parts.Length >= 2) {
-        global gAutoLootE
+        global gAutoLootE, gDrillActive
         gAutoLootE := false
+        gDrillActive := false
         text := parts[2]
         ReleaseHeldKeys()
         Sleep 250
@@ -469,9 +550,10 @@ $F10:: {
 #HotIf
 
 CleanupAllInputs(reason := "", code := 0) {
-    global gHeldKeys, gHeldButtons, gAutoLootE
+    global gHeldKeys, gHeldButtons, gAutoLootE, gDrillActive
     Critical "On"
     gAutoLootE := false
+    gDrillActive := false
     btns := []
     for btn, _ in gHeldButtons {
         btns.Push(btn)

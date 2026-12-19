@@ -79,6 +79,12 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("status", help="Inspect SQLite WAL checkpoint and PK/maintenance logs")
     ui_p = sub.add_parser("ui", help="Open the compact Vikings AI Studio control deck")
     ui_p.add_argument("--dry-run", action="store_true", help="Start with Live unchecked (no real inputs)")
+    drill_p = sub.add_parser("drill", help="Run Main Windows 1920x1080 Drill Mode directly")
+    drill_p.add_argument("--live", action="store_true", help="Send real AHK inputs (default dry-run)")
+    drill_p.add_argument("--no-focus-guard", action="store_true")
+    drill_p.add_argument("--ticks", type=int, default=None)
+    drill_ui_p = sub.add_parser("drill-ui", help="Open Vikings Drill Studio 1080p UI directly")
+    drill_ui_p.add_argument("--dry-run", action="store_true")
     sub.add_parser("diagnose", help="Step-by-step test of capture, AI models, and AHK inside VM")
 
     args = parser.parse_args(argv)
@@ -86,7 +92,12 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
-    cfg = load_config(args.config)
+    cfg_path = (
+        "config/drill_1920x1080.yaml"
+        if args.cmd in ("drill", "drill-ui") and args.config == "config/bot_800x600.yaml"
+        else args.config
+    )
+    cfg = load_config(cfg_path)
 
     if args.cmd == "status":
         db = BotDatabase(cfg.database["path"])
@@ -111,12 +122,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "diagnose":
         return _run_diagnose(cfg)
 
-    if args.cmd == "ui":
+    if args.cmd in ("ui", "drill-ui"):
         from ryl_ai_bot.ui.studio import launch_ui
 
         return launch_ui(cfg, live=not args.dry_run)
 
-    if args.cmd == "run":
+    if args.cmd in ("run", "drill"):
         if args.no_focus_guard:
             cfg.vm_display["require_focus"] = False
         engine = BotRuntimeEngine(cfg=cfg, live=bool(args.live))

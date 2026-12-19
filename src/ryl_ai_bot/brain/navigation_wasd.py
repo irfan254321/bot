@@ -89,11 +89,12 @@ class NavigationController:
         self._pre_turn_heading_deg = None
         self._non_rotating_streak = 0
 
-    @staticmethod
-    def _is_valid_banner_box(det: Detection | None) -> bool:
+    def _is_valid_banner_box(self, det: Detection | None) -> bool:
         if det is None:
             return False
-        return 310.0 <= det.bbox.cx <= 490.0 and 42.0 <= det.bbox.cy <= 112.0
+        # Banner INTERFACE TYPE berukuran pixel 1:1 pada 800x600 maupun 1920x1080 dan selalu di top-center.
+        half_w = self.cfg.screen_width * 0.5
+        return abs(det.bbox.cx - half_w) <= 220.0 and 42.0 <= det.bbox.cy <= 190.0
 
     def observe_frame(self, frame: PerceptionFrame) -> None:
         raw_mouse = frame.best_ui(UIClass.BANNER_MODE_MOUSE)
@@ -112,7 +113,9 @@ class NavigationController:
             detected_mode = "keyboard"
             detected_conf = kb_banner.confidence
 
-        if detected_mode is not None:
+        if detected_mode is not None and not (
+            detected_mode == "mouse" and bool(self.cfg.navigation.get("lock_keyboard_mode", False))
+        ):
             if self.is_awaiting_mode_banner or self.known_interface_mode is None:
                 self.known_interface_mode = detected_mode
                 self.awaiting_mode_banner_until = 0.0
@@ -188,6 +191,17 @@ class NavigationController:
             self._pending_mode_after_esc = None
             return []
 
+        if (
+            target_mode == "keyboard"
+            and bool(self.cfg.navigation.get("force_keyboard_wasd_on_boot", False))
+            and (frame is None or not frame.has_open_ui_window())
+        ):
+            # Moving with WASD directly puts RYL in Keyboard Mode without slow ESC probe/toggles
+            self.known_interface_mode = "keyboard"
+            self._pending_mode_after_esc = None
+            self.awaiting_mode_banner_until = 0.0
+            return [TapKeyIntent(key="w", hold_ms=110, reason="boot_wasd_ensure_keyboard")]
+
         if frame is not None and frame.has_open_ui_window():
             if target_mode == "mouse" and self.known_interface_mode is None:
                 return []
@@ -254,7 +268,8 @@ class NavigationController:
         center = Point2D(float(cs[0]), float(cs[1]))
         if coords.distance_to(center) <= float(self.cfg.navigation.get("city_radius", 175.0)):
             return True
-        return 880.0 <= coords.x <= 1260.0 and 2450.0 <= coords.y <= 2840.0
+        bx = self.cfg.navigation.get("city_box", [880.0, 2450.0, 1260.0, 2840.0])
+        return float(bx[0]) <= coords.x <= float(bx[2]) and float(bx[1]) <= coords.y <= float(bx[3])
 
     def is_near_addon_keep(self, coords: Point2D | None) -> bool:
         if coords is None:
@@ -265,13 +280,40 @@ class NavigationController:
 
     @staticmethod
     def select_forward_travel_wp_index(coords: Point2D, waypoints: list) -> int:
-        """Pick the first travel waypoint ahead (Westward) of coords so mid-route resumes never U-turn East."""
+        """Pick the next travel waypoint along the polyline (works for Westward, Northward +Y, or any direction)."""
         if not waypoints:
             return 0
-        for idx, wp in enumerate(waypoints):
-            if wp.point.x < (coords.x - 8.0):
-                return idx
-        return len(waypoints) - 1
+        if len(waypoints) == 1:
+            return 0
+
+        best_seg = 0
+        best_dist = float("inf")
+        best_t = 0.0
+        for i in range(len(waypoints) - 1):
+            a = waypoints[i].point
+            b = waypoints[i + 1].point
+            vx = b.x - a.x
+            vy = b.y - a.y
+            seg_len2 = vx * vx + vy * vy
+            if seg_len2 <= 1e-6:
+                t = 0.0
+                px, py = a.x, a.y
+            else:
+                t = max(0.0, min(1.0, ((coords.x - a.x) * vx + (coords.y - a.y) * vy) / seg_len2))
+                px = a.x + t * vx
+                py = a.y + t * vy
+            d = math.hypot(coords.x - px, coords.y - py)
+            if d < best_dist - 1e-6 or (abs(d - best_dist) <= 1e-6 and i > best_seg):
+                best_dist = d
+                best_seg = i
+                best_t = t
+
+        target_idx = best_seg + 1
+        if best_t >= 0.92 and target_idx + 1 < len(waypoints):
+            target_idx += 1
+        elif coords.distance_to(waypoints[target_idx].point) <= 12.0 and target_idx + 1 < len(waypoints):
+            target_idx += 1
+        return min(target_idx, len(waypoints) - 1)
 
     def steer_toward(
         self,
@@ -290,11 +332,12 @@ class NavigationController:
         if dist <= arrival_radius:
             return (self.release_walk(f"arrived_{target_name}"), True)
 
-        # Closed-loop guard: if camera failed to rotate across 2 walked segments, re-sync Keyboard Mode via ESC!
+        # Closed-loop guard: preserve Keyboard Mode when locked so travel never halts for fake mode reprobes!
+        keep_kb = bool(self.cfg.navigation.get("lock_keyboard_mode", False))
         if self._non_rotating_streak >= 2:
             self._non_rotating_streak = 0
             stop = self.release_walk("non_rotating_mode_desync_reprobe")
-            self.invalidate_after_respawn(now, settle_sec=0.25, preserve_mode=False)
+            self.invalidate_after_respawn(now, settle_sec=0.15 if keep_kb else 0.25, preserve_mode=keep_kb)
             return (stop, False)
 
         intents: list[ActionIntent] = []
@@ -344,7 +387,7 @@ class NavigationController:
                 self._zero_move_origin is None or self._zero_move_origin.distance_to(coords) < 1.0
             ):
                 stop = self.release_walk("zero_move_mode_desync_reprobe")
-                self.invalidate_after_respawn(now, settle_sec=0.35)
+                self.invalidate_after_respawn(now, settle_sec=0.20 if keep_kb else 0.35, preserve_mode=keep_kb)
                 return (stop, False)
 
             stage = ((self._unstick_count - 1) % 4) + 1

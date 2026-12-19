@@ -26,6 +26,20 @@ def mask_pov_hud_120x160(rgb: np.ndarray) -> np.ndarray:
     return out
 
 
+def measure_daytime_sky_bands(resized_bgr_160x120: np.ndarray) -> tuple[float, float, float]:
+    """Measure daytime sky pixel fraction in top [2..12%] & mid-upper [18..35%] bands plus mean brightness."""
+    import cv2
+
+    hsv = cv2.cvtColor(resized_bgr_160x120, cv2.COLOR_BGR2HSV)
+    mean_v = float(hsv[:, :, 2].mean())
+    sky_mask = ((hsv[:, :, 1] < 75) & (hsv[:, :, 2] > 115)) | (
+        (hsv[:, :, 0] >= 85) & (hsv[:, :, 0] <= 135) & (hsv[:, :, 2] > 95)
+    )
+    top_band = sky_mask[2:14, 28:132]
+    mid_band = sky_mask[22:42, 24:136]
+    return float(top_band.mean()), float(mid_band.mean()), mean_v
+
+
 class OpenVinoPovClassifier:
     """Classifies 800x600 frame camera angle into SKY_TOO_LOW, IDEAL_POV, or GROUND_TOO_HIGH."""
 
@@ -71,4 +85,10 @@ class OpenVinoPovClassifier:
         conf = float(probs[idx])
         if conf < self.conf_threshold or idx >= len(POV_LABELS):
             return (POVClass.UNKNOWN, conf)
-        return (POV_LABELS[idx], conf)
+        pred = POV_LABELS[idx]
+        # Daytime horizon veto: never classify as SKY_TOO_LOW unless sky actually reaches >=18%..35% depth!
+        if pred == POVClass.SKY_TOO_LOW and (th, tw) == (120, 160):
+            _, sky_mid, mean_v = measure_daytime_sky_bands(resized)
+            if mean_v >= 55.0 and sky_mid < 0.18:
+                return (POVClass.IDEAL_POV, max(0.85, conf))
+        return (pred, conf)

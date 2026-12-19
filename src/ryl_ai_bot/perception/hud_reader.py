@@ -83,6 +83,14 @@ class CoordKalman2D:
 
         dt = max(0.02, min(2.0, now - self.last_ts))
         dist = ((raw.x - self.x) ** 2 + (raw.y - self.y) ** 2) ** 0.5
+        # Guard against single-frame OCR truncated 4-digit Y (e.g. '3288' -> '328') while standing on spot
+        if (
+            self.y >= 1000.0
+            and raw.y < 1000.0
+            and abs(raw.x - self.x) <= 120.0
+            and time.monotonic() > self._allow_jump_until_wall
+        ):
+            return self._predict_only(now)
 
         if dist > self.max_jump_units:
             if time.monotonic() <= self._allow_jump_until_wall:

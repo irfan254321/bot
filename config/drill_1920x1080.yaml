@@ -1,0 +1,167 @@
+# Main Windows 1920x1080 Drill Mode Profile (extends shared VM config for DB/maintenance/PK logic)
+extends: "bot_800x600.yaml"
+
+bot_mode: "drill"
+
+input:
+  backend: "win32_direct"
+
+vm_display:
+  width: 1920
+  height: 1080
+  safe_horizon_min_y: 175
+  # Calibrated 1:1 corner-anchored HUD exclusion masks on 1920x1080 (override ALL bot_800x600 keys!)
+  hud_exclusion_masks:
+    minimap_and_bars: [0, 0, 185, 280]
+    chat_and_skillbar: [1340, 765, 1920, 1080]
+    bottom_right_counts: [1820, 340, 1920, 420]
+    skillbar_left: [0, 620, 245, 1080]
+  adaptive_fps:
+    farming_hz: 14.0
+    travel_hz: 10.0
+
+database:
+  path: "data/drill_state.sqlite3"
+  hard_negative_dir: "dataset/hard_negatives_1080"
+
+models:
+  yolo_world:
+    path: "models/onnx_1080/yolo_world_1080.onnx"
+    imgsz: [544, 960]
+    conf_threshold: 0.32
+    mob_target_conf: 0.28
+    mob_hp_bar_conf: 0.30
+    player_conf: 0.62
+    npc_conf: 0.45
+    threads: 4
+    zoom_crop_size: [540, 960]
+  yolo_ui:
+    path: "models/onnx_1080/yolo_ui_1080.onnx"
+    imgsz: [544, 960]
+    conf_threshold: 0.35
+    banner_conf: 0.25
+    threads: 2
+  pov_pitch_cnn:
+    path: "models/onnx_1080/pov_pitch_1080.onnx"
+    imgsz: [120, 160]
+    conf_threshold: 0.55
+    threads: 2
+  hud_ocr_ai:
+    path: "models/onnx_1080/hud_ocr_1080.onnx"
+    coords_roi: [4, 120, 100, 138]
+    gold_fallback_roi: [1580, 580, 1730, 608]
+    gold_extra_rois:
+      - [1580, 580, 1730, 608]
+      - [1580, 535, 1730, 560]
+    threads: 2
+
+navigation:
+  # Direct North overland walk from Caernarvon (1074, 2632) -> Giant Minotaur (1238, 3286); no teleporter needed
+  require_teleport_from_city: false
+  force_keyboard_wasd_on_boot: true
+  lock_keyboard_mode: true
+  city_spawn: [1077.0, 2630.0]
+  city_radius: 65.0
+  city_box: [880.0, 2480.0, 1220.0, 2705.0]
+  general_merchant: [1098.0, 2646.0]
+  merchant_arrival_radius: 3.5
+  merchant_waypoints:
+    - name: beginner_armor_merchant
+      x: 1098.0
+      y: 2646.0
+  spot_center: [1238.0, 3286.0]
+  leash_radius: 95.0
+  hard_leash_radius: 165.0
+  leash_return_radius: 32.0
+  leash_monster_resume_radius: 85.0
+  travel_arrival_radius: 14.0
+  travel_waypoints:
+    - name: caernarvon_north_gate
+      x: 1049.0
+      y: 2691.0
+    - name: road_bend_nw
+      x: 1018.0
+      y: 2749.0
+    - name: north_road_2820
+      x: 1026.0
+      y: 2820.0
+    - name: north_road_2920
+      x: 1062.0
+      y: 2920.0
+    - name: north_road_3015
+      x: 1109.0
+      y: 3015.0
+    - name: north_road_3111
+      x: 1155.0
+      y: 3111.0
+    - name: north_road_3208
+      x: 1200.0
+      y: 3208.0
+    - name: spot_center
+      x: 1238.0
+      y: 3286.0
+
+farming:
+  player_center: [960, 540]
+  self_ignore_radius_px: 120.0
+  anti_ks_player_radius_px: 220.0
+  other_player_memory_sec: 4.0
+  min_other_player_height_px: 58.0
+  full_hp_bar_width_px: 64.0     # HUD HP bar stays 1:1 64px wide on 1920x1080
+  min_mob_click_y: 235.0
+  min_horizon_mob_height: 48.0
+  weather_command: "/setweather 11"
+  weather_mode: "day"
+  weather_night_luma_threshold: 42.0
+  weather_refresh_cooldown_sec: 45.0
+  allow_pov_down_in_drill: false
+  pov_pitch_min_confidence: 0.85
+  pov_confirm_frames: 4
+  pov_pitch_step_dy: 24
+  loop_watchdog_timeout_sec: 180.0
+  # Drill Mode NEVER picks up gold bags or items -> skip gold zoom & loot states completely
+  zoom_before_loot: false
+  gold_sweep_interval_sec: 999999.0
+
+drill:
+  enabled: true
+  drill_key_hold_ms: 28
+  drill_gap_ms: 50
+  drill_cycle_rest_ms: 42
+  outdoor_ui_check_interval_sec: 1.5
+  # 3-phase constant Drill: calibrated 3D feet/body contact box + First-Hit Verification + continuous Drill macro
+  self_body_center_y: 588.0
+  self_body_half_w_px: 24.0
+  self_body_top_px: 30.0
+  self_body_bot_px: 34.0
+  point_blank_gap_px: 8.0
+  engaged_keep_gap_px: 95.0
+  first_hit_confirm_sec: 0.80
+  reclose_advance_sec: 0.95
+  max_unengaged_pushes: 3
+  hp_bar_gone_confirm_sec: 0.65
+  engage_max_aim_err_px: 115.0
+  close_in_max_walk_dx: 28
+  max_acquire_gap_px: 480.0
+  other_player_min_conf: 0.62
+  aim_yaw_gain: 0.10
+  max_aim_yaw_px: 85
+  rear_turn_yaw_px: 140
+  point_blank_dist_px: 125.0
+  aim_tolerance_px: 72.0
+  close_in_timeout_sec: 7.0
+  max_drill_lock_sec: 25.0
+  post_kill_wait_sec: 0.55
+  yaw_sweep_dx: 95
+  yaw_sweep_interval_sec: 0.45
+  max_idle_sweeps_before_recenter: 14
+  heartbeat_timeout_ms: 3000
+
+ahk:
+  target_resolution: [1920, 1080]
+  repair_all_btn_fallback: [1525, 548]
+  confirm_yes_btn_fallback: [1004, 558]
+  tunic_tab_fallback: [1508, 224]
+  gold_coin_item_fallback: [1520, 315]
+  mouse_look_step_delay_ms: 8
+  click_delay_ms: 22
