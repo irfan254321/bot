@@ -7,7 +7,7 @@ from ryl_ai_bot.brain.hfsm import BotHFSM
 from ryl_ai_bot.config import BotConfig
 from ryl_ai_bot.db.database import BotDatabase
 from ryl_ai_bot.input.intents import ActionIntent, ChatCommandIntent, KeySequenceIntent
-from ryl_ai_bot.models import BotState, PerceptionFrame, Point2D
+from ryl_ai_bot.models import BotState, PerceptionFrame, Point2D, WorldClass
 
 
 class ArcherHFSM(BotHFSM):
@@ -181,17 +181,19 @@ class ArcherHFSM(BotHFSM):
                             steps.append((ks, h_gap))
                     if ret_key:
                         steps.append((ret_key, ret_delay))
-                    # Force re-lock next tick in case x -> 3 -> z interrupted auto-attack
-                    self.combat._release_lock(now, ignore_sec=0.0)
-                    return stop_e + [KeySequenceIntent(steps=tuple(steps), hold_ms=hold_ms, reason="archer_emergency_heal")]
+                    # Immediately re-lock active monster on the SAME tick after x -> 3 -> z (zero post-heal tick delay!)
+                    self.combat._release_lock(now, ignore_sec=0.0, clear_evade_pause=True)
+                    relock = self.combat._run_scan(frame) if frame.find_world(WorldClass.MOB_TARGET) else []
+                    return stop_e + [KeySequenceIntent(steps=tuple(steps), hold_ms=hold_ms, reason="archer_emergency_heal")] + relock
             else:
                 self._low_hp_streak = 0
 
             seq = self._build_buff_heal_intent(now)
             if seq is not None:
-                # Release lock so next tick re-clicks active monster if x -> 6,7,8 -> 3 -> z paused bow auto-attack
-                self.combat._release_lock(now, ignore_sec=0.0)
-                return stop_e + [seq]
+                # Immediately re-lock active monster on the SAME tick after x -> 6,7,8 -> 3 -> z (zero delay!)
+                self.combat._release_lock(now, ignore_sec=0.0, clear_evade_pause=True)
+                relock = self.combat._run_scan(frame) if frame.find_world(WorldClass.MOB_TARGET) else []
+                return stop_e + [seq] + relock
 
             return stop_e + self.combat.step(frame)
 

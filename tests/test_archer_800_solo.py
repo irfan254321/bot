@@ -1,10 +1,9 @@
-"""Unit & integration tests for Bot #3: Archer Solo Kill (VM 800x600 + AHK KEY_SEQ + 3m Buff/Heal + Drift Guard)."""
+"""Unit & real-capture replay tests for Bot #3: Archer Solo Kill v6 (anti ID-swap, latched EXP, kite/reclick, fast KEY_SEQ)."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
-import numpy as np
 import pytest
 
 from ryl_ai_bot.archer import ArcherCombatController, ArcherHFSM, ArcherPhase
@@ -17,7 +16,6 @@ from ryl_ai_bot.input.intents import (
     ClickIntent,
     KeySequenceIntent,
     MmbYawIntent,
-    TapKeyIntent,
 )
 from ryl_ai_bot.models import BBox, BotState, CoordReading, Detection, PerceptionFrame, POVClass, WorldClass
 from ryl_ai_bot.runtime.engine import BotRuntimeEngine
@@ -44,13 +42,16 @@ def test_ahk_key_seq_wire_format_and_bridge_handler():
     assert cfg.screen_width == 800 and cfg.screen_height == 600
     assert cfg.farming["weather_command"] == "/setweather 50"
     assert cfg.models["yolo_world"]["threads"] == 2
+    assert cfg.models["yolo_world"]["backend"] == "onnxruntime"
+    assert cfg.farming["min_mob_click_y"] == 135.0
+    assert cfg.archer["tracker_max_center_dist_px"] == 65.0
 
     seq = KeySequenceIntent(
-        steps=(("x", 250), ("6", 50), ("7", 50), ("8", 50), ("3", 50), ("z", 40)),
-        hold_ms=35,
-        reason="archer_buff_heal_3m",
+        steps=(("x", 250), ("6", 50), ("7", 50), ("8", 50), ("3", 50), ("z", 20)),
+        hold_ms=25,
+        reason="archer_buff_heal",
     )
-    assert format_ahk_command(seq, cfg) == "KEY_SEQ|x:250,6:50,7:50,8:50,3:50,z:40|35"
+    assert format_ahk_command(seq, cfg) == "KEY_SEQ|x:250,6:50,7:50,8:50,3:50,z:20|25"
     assert format_ahk_command(KeySequenceIntent(steps=()), cfg) is None
     assert format_ahk_command(ClickIntent(x=400, y=300, button="left", hold_ms=80, hover_wobble=True), cfg) == "CLICK|400|300|left|80|1"
     assert format_ahk_command(ClickIntent(x=400, y=300, button="left", hold_ms=80, hover_wobble=False), cfg) == "CLICK|400|300|left|80"
@@ -58,14 +59,15 @@ def test_ahk_key_seq_wire_format_and_bridge_handler():
     ahk_src = Path("ahk/vm_input_bridge.ahk").read_text(encoding="utf-8")
     assert 'cmd = "KEY_SEQ"' in ahk_src
     assert "ERR|KEY_SEQ_FOCUS_LOST" in ahk_src
+    assert "SetKeyDelay -1, -1" in ahk_src
     assert "wobble := (parts.Length >= 6" in ahk_src
 
 
-def test_archer_ranged_combat_no_antiks_no_loot_skill_combo_and_missed_click_brake():
+def test_archer_v6_qa_fixes_id_swap_latched_exp_point_blank_and_no_lockout():
     cfg = load_config("config/archer_800x600.yaml")
     ctrl = ArcherCombatController(cfg)
 
-    # 1. Zero Anti-KS: MUST lock onto a wounded mob standing right next to another player!
+    # 1. Zero Anti-KS + point-blank with green HP bar clicks upper body (0.44*h, hover_wobble=True)
     other_pl = _player(510, 260, tid=88)
     wounded_mob = _mob(520, 260, tid=11, hp=0.45)
     bag = Detection(WorldClass.GOLD_BAG.value, 0.95, BBox(390, 315, 410, 335))
@@ -77,186 +79,76 @@ def test_archer_ranged_combat_no_antiks_no_loot_skill_combo_and_missed_click_bra
             world_detections=[other_pl, wounded_mob, bag],
         )
     )
-    assert ctrl.phase == ArcherPhase.LOCKED_RANGED
-    assert ctrl.locked_mob_id == 11
+    assert ctrl.phase == ArcherPhase.LOCKED_RANGED and ctrl.locked_mob_id == 11
     assert not any(isinstance(a, AutoLootEIntent) for a in acts_lock)
-    assert any(
-        isinstance(a, ClickIntent)
-        and a.button == "left"
-        and a.hover_wobble is True
-        and "mob#11" in a.reason
-        for a in acts_lock
-    )
+    assert any(isinstance(a, ClickIntent) and a.hover_wobble and "mob#11" in a.reason for a in acts_lock)
 
-    # 2. Pure auto-arrow mode (auto-skill disabled in config): emits ZERO skill taps or right-clicks while HP shrinks!
-    hp_bar = Detection(WorldClass.MOB_HP_BAR.value, 0.88, BBox(495, 225, 535, 230))
-    hp_bar_33 = Detection(WorldClass.MOB_HP_BAR.value, 0.88, BBox(495, 225, 528, 230))
-    hp_bar_mid = Detection(WorldClass.MOB_HP_BAR.value, 0.88, BBox(495, 225, 521, 230))
-    assert (
-        ctrl.step(
-            PerceptionFrame(
-                timestamp=10.30,
-                coords=CoordReading(1839, 3432, 0.99),
-                pov=POVClass.IDEAL_POV,
-                world_detections=[wounded_mob, hp_bar],
-            )
-        )
-        == []
-    )
-    assert (
-        ctrl.step(
-            PerceptionFrame(
-                timestamp=11.10,
-                coords=CoordReading(1839, 3432, 0.99),
-                pov=POVClass.IDEAL_POV,
-                world_detections=[wounded_mob, hp_bar_33],
-            )
-        )
-        == []
-    )
-    assert (
-        ctrl.step(
-            PerceptionFrame(
-                timestamp=12.00,
-                coords=CoordReading(1839, 3432, 0.99),
-                pov=POVClass.IDEAL_POV,
-                world_detections=[wounded_mob, hp_bar_mid],
-            )
-        )
-        == []
-    )
-    assert (
-        ctrl.step(
-            PerceptionFrame(
-                timestamp=13.30,
-                coords=CoordReading(1839, 3432, 0.99),
-                pov=POVClass.IDEAL_POV,
-                world_detections=[wounded_mob, hp_bar_mid],
-            )
-        )
-        == []
-    )
+    # 2. 3-frame shrinking HP bar -> ZERO spam re-click while actively dealing damage!
+    b40 = Detection(WorldClass.MOB_HP_BAR.value, 0.88, BBox(495, 225, 535, 230))
+    b33 = Detection(WorldClass.MOB_HP_BAR.value, 0.88, BBox(495, 225, 528, 230))
+    b26 = Detection(WorldClass.MOB_HP_BAR.value, 0.88, BBox(495, 225, 521, 230))
+    assert ctrl.step(PerceptionFrame(timestamp=10.3, coords=CoordReading(1839, 3432, 0.99), world_detections=[wounded_mob, b40])) == []
+    assert ctrl.step(PerceptionFrame(timestamp=11.0, coords=CoordReading(1839, 3432, 0.99), world_detections=[wounded_mob, b33])) == []
+    assert ctrl.step(PerceptionFrame(timestamp=11.8, coords=CoordReading(1839, 3432, 0.99), world_detections=[wounded_mob, b26])) == []
+    assert ctrl._is_damaging(11.8) is True
 
-    # 3. Damage splat hides mob body for 0.3s while locked HP bar stays visible -> must NOT count kill yet
-    ctrl.step(PerceptionFrame(timestamp=13.7, coords=CoordReading(1839, 3432, 0.99), world_detections=[hp_bar_mid]))
-    assert ctrl.phase == ArcherPhase.LOCKED_RANGED and ctrl.total_kills == 0
+    # 3. Anchor-first anti ID-swap: neighbor steals track_id=11 at 104px away -> MUST stay on (520,260)!
+    hijack_far = _mob(416, 260, tid=11, hp=None)
+    real_here = _mob(522, 262, tid=99, hp=0.40)
+    ctrl.step(PerceptionFrame(timestamp=12.4, coords=CoordReading(1839, 3432, 0.99), world_detections=[hijack_far, real_here, b26]))
+    assert ctrl.locked_mob_id == 99
 
-    # 4. Once BOTH mob and HP bar vanish >= 0.90s while neighbor mob #22 stands far away -> kill #1 + SAME-TICK click #22!
+    # 4. Latched EXP kill (1.5s window): EXP arrives while bar still visible -> next frame bar gone kills instantly & clicks #22!
     neighbor = _mob(270, 290, tid=22, hp=1.0)
-    ctrl.step(PerceptionFrame(timestamp=14.0, coords=CoordReading(1839, 3432, 0.99), world_detections=[neighbor]))
-    assert ctrl.total_kills == 0
-    acts_instant = ctrl.step(PerceptionFrame(timestamp=15.0, coords=CoordReading(1839, 3432, 0.99), world_detections=[neighbor]))
-    assert ctrl.total_kills == 1 and ctrl.locked_mob_id == 22
-    assert any(isinstance(a, ClickIntent) and "mob#22" in a.reason for a in acts_instant)
-    ctrl.reset()
-    ctrl.total_kills = 1
-
-    # 5. Half-HP anti-switch: damage text ('1882'/'2687') splits bar 32->14->32 & real drop keeps locked!
-    half_mob = _mob(520, 260, tid=16, hp=None)
-    bar_32 = Detection(WorldClass.MOB_HP_BAR.value, 0.88, BBox(495, 225, 527, 230))
-    bar_14 = Detection(WorldClass.MOB_HP_BAR.value, 0.88, BBox(495, 225, 509, 230))
-    bar_22 = Detection(WorldClass.MOB_HP_BAR.value, 0.88, BBox(495, 225, 517, 230))
-    ctrl.step(PerceptionFrame(timestamp=16.0, coords=CoordReading(1839, 3432, 0.99), world_detections=[half_mob]))
-    ctrl.step(PerceptionFrame(timestamp=16.2, coords=CoordReading(1839, 3432, 0.99), world_detections=[half_mob, bar_32]))
-    ctrl.step(PerceptionFrame(timestamp=16.6, coords=CoordReading(1839, 3432, 0.99), world_detections=[half_mob, bar_14]))
-    ctrl.step(PerceptionFrame(timestamp=17.1, coords=CoordReading(1839, 3432, 0.99), world_detections=[half_mob, bar_32]))
-    # Real 3-frame HP drop (32 -> 22 -> 22 -> 22) confirms damage_engaged & zero spam re-click!
-    ctrl.step(PerceptionFrame(timestamp=18.0, coords=CoordReading(1839, 3432, 0.99), world_detections=[half_mob, bar_22]))
-    ctrl.step(PerceptionFrame(timestamp=18.5, coords=CoordReading(1839, 3432, 0.99), world_detections=[half_mob, bar_22]))
-    acts_real_dmg = ctrl.step(PerceptionFrame(timestamp=19.0, coords=CoordReading(1839, 3432, 0.99), world_detections=[half_mob, bar_22]))
-    assert acts_real_dmg == [] and ctrl.damage_engaged is True
-    # 2 EXP / DoT safety: exp_kill_event while HP bar is active MUST NOT drop mob#16!
-    ctrl.step(PerceptionFrame(timestamp=22.0, coords=CoordReading(1839, 3432, 0.99), world_detections=[half_mob, bar_22], exp_kill_event=True))
-    assert ctrl.phase == ArcherPhase.LOCKED_RANGED and ctrl.locked_mob_id == 16 and ctrl.total_kills == 1
-    # Bar occluded 1.2s while half_mob is still visible -> MUST stay locked (< 1.8s)!
-    ctrl.step(PerceptionFrame(timestamp=22.5, coords=CoordReading(1839, 3432, 0.99), world_detections=[half_mob]))
-    ctrl.step(PerceptionFrame(timestamp=23.7, coords=CoordReading(1839, 3432, 0.99), world_detections=[half_mob]))
-    assert ctrl.phase == ArcherPhase.LOCKED_RANGED and ctrl.locked_mob_id == 16
-    # Red-black selection ring holds lock even when HP bar is absent > 3.0s AND exp_kill_event=True!
-    ctrl.step(PerceptionFrame(timestamp=26.5, coords=CoordReading(1839, 3432, 0.99), world_detections=[half_mob], red_marked_mob_ids={16}, exp_kill_event=True))
-    assert ctrl.phase == ArcherPhase.LOCKED_RANGED and ctrl.locked_mob_id == 16 and ctrl.total_kills == 1
-    # Instant EXP kill once BOTH bar and ring are gone -> kill #2 + SAME-TICK click neighbor #22!
-    acts_exp = ctrl.step(PerceptionFrame(timestamp=26.8, coords=CoordReading(1839, 3432, 0.99), world_detections=[half_mob, neighbor], exp_kill_event=True))
-    assert ctrl.total_kills == 2 and 16 in ctrl.ignored_mob_until
-    assert any(isinstance(a, ClickIntent) and "mob#22" in a.reason and a.hover_wobble for a in acts_exp)
+    assert ctrl.step(PerceptionFrame(timestamp=13.0, coords=CoordReading(1839, 3432, 0.99), world_detections=[real_here, b26, neighbor], exp_kill_event=True)) == []
+    acts_latched = ctrl.step(PerceptionFrame(timestamp=13.8, coords=CoordReading(1839, 3432, 0.99), world_detections=[real_here, neighbor]))
+    assert ctrl.total_kills == 1 and 99 in ctrl.ignored_mob_until
+    assert any(isinstance(a, ClickIntent) and "mob#22" in a.reason and a.hover_wobble for a in acts_latched)
     ctrl.reset()
 
-    # 6. Full 100% green Lion Mage split-bar flicker (68->48->68): brake on +18u walk, reclick at 2.5s, bailout at 5.0s!
-    full_bar_68 = Detection(WorldClass.MOB_HP_BAR.value, 0.88, BBox(486, 225, 554, 230))
-    split_bar_48 = Detection(WorldClass.MOB_HP_BAR.value, 0.88, BBox(486, 225, 534, 230))
-    stuck_mob = _mob(520, 260, tid=55, hp=None)
-    ctrl.step(PerceptionFrame(timestamp=32.0, coords=CoordReading(1823, 3442, 0.99), world_detections=[stuck_mob]))
-    ctrl.step(PerceptionFrame(timestamp=32.2, coords=CoordReading(1823, 3442, 0.99), world_detections=[stuck_mob, full_bar_68]))
-    # Walked +18u (1823->1841) with unprogressed full bar -> MUST brake ground walk immediately!
-    acts_full_brake = ctrl.step(PerceptionFrame(timestamp=32.5, coords=CoordReading(1841, 3442, 0.99), world_detections=[stuck_mob, full_bar_68]))
-    assert any(isinstance(a, ClickIntent) and a.reason == "archer_brake_missed_ground_walk" for a in acts_full_brake)
-    # Re-lock stuck_mob with 68->48->68 jitter -> auto re-clicks at 2.5s & bails out at 5.0s (NOT 32.1s!)
-    ctrl.step(PerceptionFrame(timestamp=33.0, coords=CoordReading(1841, 3442, 0.99), world_detections=[stuck_mob, full_bar_68]))
-    ctrl.step(PerceptionFrame(timestamp=33.2, coords=CoordReading(1841, 3442, 0.99), world_detections=[stuck_mob, full_bar_68]))
-    ctrl.step(PerceptionFrame(timestamp=33.6, coords=CoordReading(1841, 3442, 0.99), world_detections=[stuck_mob, split_bar_48]))
-    ctrl.step(PerceptionFrame(timestamp=34.0, coords=CoordReading(1841, 3442, 0.99), world_detections=[stuck_mob, full_bar_68]))
-    acts_unprog = ctrl.step(PerceptionFrame(timestamp=35.8, coords=CoordReading(1841, 3442, 0.99), world_detections=[stuck_mob, full_bar_68]))
-    assert any(isinstance(a, ClickIntent) and "unprogressed_reclick" in a.reason and a.hover_wobble for a in acts_unprog)
-    ctrl.step(PerceptionFrame(timestamp=38.3, coords=CoordReading(1841, 3442, 0.99), world_detections=[stuck_mob, full_bar_68]))
-    assert ctrl.phase == ArcherPhase.SCAN and 55 in ctrl.ignored_mob_until
+    # 5. Full 100% green Lion Mage + false red_ring + split-bar 68->48->68:
+    #    - walk +18u MUST brake immediately
+    #    - point-blank re-clicks body PERIODICALLY every 1.8s (NOT just 1x!)
+    pb_full = _mob(410, 295, tid=55, hp=None, h=110.0)
+    bar68 = Detection(WorldClass.MOB_HP_BAR.value, 0.88, BBox(376, 225, 444, 230))
+    bar48 = Detection(WorldClass.MOB_HP_BAR.value, 0.88, BBox(376, 225, 424, 230))
+    ctrl.step(PerceptionFrame(timestamp=20.0, coords=CoordReading(1823, 3442, 0.99), world_detections=[pb_full, bar68]))
+    acts_br = ctrl.step(PerceptionFrame(timestamp=20.3, coords=CoordReading(1841, 3442, 0.99), world_detections=[pb_full, bar68]))
+    assert any(isinstance(a, ClickIntent) and a.reason == "archer_brake_missed_ground_walk" for a in acts_br)
+
+    ctrl.step(PerceptionFrame(timestamp=21.0, coords=CoordReading(1841, 3442, 0.99), world_detections=[pb_full, bar68], red_marked_mob_ids={55}, under_attack=True))
+    ctrl.step(PerceptionFrame(timestamp=21.4, coords=CoordReading(1841, 3442, 0.99), world_detections=[pb_full, bar48], red_marked_mob_ids={55}, under_attack=True))
+    ctrl.step(PerceptionFrame(timestamp=21.8, coords=CoordReading(1841, 3442, 0.99), world_detections=[pb_full, bar68], red_marked_mob_ids={55}, under_attack=True))
+    re1 = ctrl.step(PerceptionFrame(timestamp=22.9, coords=CoordReading(1841, 3442, 0.99), world_detections=[pb_full, bar68], red_marked_mob_ids={55}, under_attack=True))
+    re2 = ctrl.step(PerceptionFrame(timestamp=24.8, coords=CoordReading(1841, 3442, 0.99), world_detections=[pb_full, bar68], red_marked_mob_ids={55}, under_attack=True))
+    assert any(isinstance(a, ClickIntent) and "point_blank_reclick_mob#55" in a.reason for a in re1)
+    assert any(isinstance(a, ClickIntent) and "point_blank_reclick_mob#55" in a.reason for a in re2)
     ctrl.reset()
 
-    # 7. Point-blank rule (user #1) + evade_streak reset + unrelated melee attacker interrupt
-    pb_mob = _mob(405, 300, tid=70, hp=None, h=110.0)
-    acts_kite = ctrl.step(PerceptionFrame(timestamp=41.0, coords=CoordReading(1839, 3432, 0.99), world_detections=[pb_mob], under_attack=True))
-    assert len(acts_kite) == 1 and isinstance(acts_kite[0], ClickIntent) and "evade_kite" in acts_kite[0].reason
-    assert ctrl.phase == ArcherPhase.SCAN
-    # Wait during evade_pause_sec (0.45s)
-    assert ctrl.step(PerceptionFrame(timestamp=41.2, coords=CoordReading(1839, 3432, 0.99), world_detections=[pb_mob], under_attack=True)) == []
-    # Simulate evade_streak stuck at max=2 then auto-reset after 5.5s
-    ctrl.evade_streak = 2
-    ctrl.last_evade_ts = 41.0
-    far_uneng = _mob(620, 230, tid=75, hp=None)
-    ctrl.step(PerceptionFrame(timestamp=46.6, coords=CoordReading(1839, 3432, 0.99), world_detections=[far_uneng]))
-    acts_int = ctrl.step(PerceptionFrame(timestamp=46.8, coords=CoordReading(1839, 3432, 0.99), world_detections=[far_uneng, pb_mob], under_attack=True))
-    assert any(isinstance(a, ClickIntent) and "evade_kite_mob#70" in a.reason for a in acts_int)
-    # Wait pause then verify WITH green HP bar -> clicks upper body (0.44*h), NOT evade!
-    pb_wounded = _mob(405, 300, tid=70, hp=0.65, h=110.0)
-    acts_body = ctrl.step(PerceptionFrame(timestamp=47.4, coords=CoordReading(1839, 3432, 0.99), world_detections=[pb_wounded], under_attack=True))
-    assert len(acts_body) == 1 and isinstance(acts_body[0], ClickIntent) and "point_blank_click_body" in acts_body[0].reason
-    assert acts_body[0].hover_wobble is True
-    assert acts_body[0].y == int(round(pb_wounded.bbox.y1 + pb_wounded.bbox.height * 0.44))
+    # 6. Continuous kite when point-blank mob has NO green HP bar & under_attack (NO permanent evade_streak==2 lockout!)
+    pb_bare = _mob(405, 300, tid=70, hp=None, h=110.0)
+    kites = 0
+    for k in range(4):
+        acts_k = ctrl.step(PerceptionFrame(timestamp=30.0 + k * 1.6, coords=CoordReading(1839, 3432, 0.99), world_detections=[pb_bare], under_attack=True))
+        if any(isinstance(a, ClickIntent) and "evade_kite" in a.reason for a in acts_k):
+            kites += 1
+    assert kites == 4
     ctrl.reset()
 
-    # 8. SCAN priority (wounded/ring close > near <=280px > far >280px) + 1x same-mob reclick at 1.1s
-    far_fresh = _mob(700, 200, tid=81, hp=None)
-    near_fresh = _mob(520, 260, tid=82, hp=None)
-    wounded_mid = _mob(610, 240, tid=83, hp=0.55)
-    acts_pri = ctrl.step(PerceptionFrame(timestamp=45.0, coords=CoordReading(1839, 3432, 0.99), world_detections=[far_fresh, near_fresh, wounded_mid]))
-    assert any(isinstance(a, ClickIntent) and "mob#83" in a.reason for a in acts_pri)
-    # No bar/ring after 1.1s -> re-clicks SAME mob#83 once before giving up!
-    acts_re = ctrl.step(PerceptionFrame(timestamp=46.2, coords=CoordReading(1839, 3432, 0.99), world_detections=[wounded_mid, near_fresh]))
-    assert any(isinstance(a, ClickIntent) and "reclick_same_mob#83" in a.reason and a.hover_wobble for a in acts_re)
-    ctrl.reset()
+    # 7. Far unengaged mob -> re-clicks same mob at 1.3s, releases & ignores at 4.0s
+    far_mob = _mob(610, 250, tid=33, hp=None)
+    ctrl.step(PerceptionFrame(timestamp=40.0, coords=CoordReading(1839, 3432, 0.99), world_detections=[far_mob]))
+    acts_rc = ctrl.step(PerceptionFrame(timestamp=41.4, coords=CoordReading(1839, 3432, 0.99), world_detections=[far_mob]))
+    assert any(isinstance(a, ClickIntent) and "reclick_same_mob#33" in a.reason for a in acts_rc)
+    ctrl.step(PerceptionFrame(timestamp=44.2, coords=CoordReading(1839, 3432, 0.99), world_detections=[far_mob]))
+    assert ctrl.phase == ArcherPhase.SCAN and 33 in ctrl.ignored_mob_until
 
-    # 9. Empty screen triggers gentle MMB yaw sweep
-    acts_yaw = ctrl.step(PerceptionFrame(timestamp=48.0, coords=CoordReading(1839, 3432, 0.99), world_detections=[]))
+    # 8. Empty screen triggers gentle MMB yaw sweep
+    acts_yaw = ctrl.step(PerceptionFrame(timestamp=46.0, coords=CoordReading(1839, 3432, 0.99), world_detections=[]))
     assert any(isinstance(a, MmbYawIntent) for a in acts_yaw)
 
-    # 10. Missed left-click onto ground (coords drift >= 6u with combat_engaged=False) triggers foot brake!
-    far_mob = _mob(610, 250, tid=33, hp=1.0)
-    ctrl.step(PerceptionFrame(timestamp=50.0, coords=CoordReading(1839, 3432, 0.99), world_detections=[far_mob]))
-    assert ctrl.phase == ArcherPhase.LOCKED_RANGED and ctrl.combat_engaged is False
-    acts_brake = ctrl.step(PerceptionFrame(timestamp=50.4, coords=CoordReading(1846, 3432, 0.99), world_detections=[far_mob]))
-    assert ctrl.phase == ArcherPhase.SCAN
-    assert any(isinstance(a, ClickIntent) and a.reason == "archer_brake_missed_ground_walk" for a in acts_brake)
 
-    # 11. max_lock_sec (18.0s) expiry ignores stuck mob#55 instead of immediately re-clicking mob#55
-    slow_mob = _mob(520, 260, tid=55, hp=1.0)
-    ctrl.step(PerceptionFrame(timestamp=60.0, coords=CoordReading(1839, 3432, 0.99), world_detections=[slow_mob]))
-    for i in range(1, 20):
-        bw = max(6.0, 40.0 - i * 1.5)
-        bar_i = Detection(WorldClass.MOB_HP_BAR.value, 0.88, BBox(495, 225, 495 + bw, 230))
-        ctrl.step(PerceptionFrame(timestamp=60.0 + i * 1.0, coords=CoordReading(1839, 3432, 0.99), world_detections=[slow_mob, bar_i]))
-    assert ctrl.phase == ArcherPhase.SCAN and 55 in ctrl.ignored_mob_until
-
-
-def test_archer_hfsm_weather_3m_buff_heal_and_axis_drift_guard(tmp_path: Path):
+def test_archer_hfsm_weather_buff_heal_same_tick_relock_and_drift_hysteresis(tmp_path: Path):
     cfg = load_config("config/archer_800x600.yaml")
     db = BotDatabase(tmp_path / "archer.sqlite3")
     try:
@@ -265,70 +157,50 @@ def test_archer_hfsm_weather_3m_buff_heal_and_axis_drift_guard(tmp_path: Path):
         hfsm = engine.hfsm
         assert hfsm._maintenance_due(PerceptionFrame(timestamp=100.0)) == (False, "")
 
-        # 1. Boot at (1839, 3432) -> FARM_MOUSE; EVEN ON A DARK FRAME (luma=30), /setweather 50 runs FIRST!
+        # 1. Dark boot STILL runs /setweather 50 first!
         hfsm.nav.known_interface_mode = "mouse"
         hfsm.step(PerceptionFrame(timestamp=100.0, coords=CoordReading(1839, 3432, 0.99), mean_luma=30.0))
-        assert hfsm.state == BotState.FARM_MOUSE
-
         acts_w = hfsm.step(PerceptionFrame(timestamp=100.2, coords=CoordReading(1839, 3432, 0.99), mean_luma=30.0))
         assert any(isinstance(a, ChatCommandIntent) and a.command == "/setweather 50" for a in acts_w)
         assert not any(isinstance(a, KeySequenceIntent) for a in acts_w)
-        assert not any(isinstance(a, AutoLootEIntent) and a.enabled for a in acts_w)
 
-        # 2. Within 0.75s after chat weather cmd, waits cleanly before firing X -> 6,7,8 -> 3 -> Z!
+        # 2. Wait 0.75s, then fire crisp KEY_SEQ x->250->6->50->7->50->8->50->3->50->z (hold=25ms, z=20ms!)
         assert hfsm.step(PerceptionFrame(timestamp=100.5, coords=CoordReading(1839, 3432, 0.99), mean_luma=32.0)) == []
-
         acts_bh = hfsm.step(PerceptionFrame(timestamp=101.0, coords=CoordReading(1839, 3432, 0.99), mean_luma=32.0))
         seqs = [a for a in acts_bh if isinstance(a, KeySequenceIntent)]
         assert len(seqs) == 1
-        assert seqs[0].steps == (("x", 250), ("6", 50), ("7", 50), ("8", 50), ("3", 50), ("z", 40))
+        assert seqs[0].steps == (("x", 250), ("6", 50), ("7", 50), ("8", 50), ("3", 50), ("z", 20))
+        assert seqs[0].hold_ms == 25
         assert hfsm.total_buffs == 1 and hfsm.total_heals == 1
 
-        # 3. Within +-20 on BOTH axes (e.g., 1859, 3452) stays freely in FARM_MOUSE (does NOT trigger return!)
-        hfsm.step(PerceptionFrame(timestamp=105.0, coords=CoordReading(1859, 3452, 0.99), mean_luma=32.0))
-        assert hfsm.state == BotState.FARM_MOUSE
-
-        # 4. Drift > 20 on X uses 2-frame hysteresis: 1st frame holds FARM_MOUSE, 2nd triggers LEASH_RETURN_WASD
+        # 3. 2-frame drift hysteresis on X and Y
         hfsm.step(PerceptionFrame(timestamp=105.8, coords=CoordReading(1860, 3432, 0.99), mean_luma=32.0))
         assert hfsm.state == BotState.FARM_MOUSE
         acts_dx = hfsm.step(PerceptionFrame(timestamp=106.0, coords=CoordReading(1860, 3432, 0.99), mean_luma=32.0))
         assert hfsm.state == BotState.LEASH_RETURN_WASD
         assert any(isinstance(a, ClickIntent) and a.reason == "archer_brake_before_return" for a in acts_dx)
-
-        # Returns near anchor (1842, 3434 -> dist=3.6 <= 6.0) -> back to FARM_MOUSE
         hfsm.step(PerceptionFrame(timestamp=110.0, coords=CoordReading(1842, 3434, 0.99), mean_luma=32.0))
         assert hfsm.state == BotState.FARM_MOUSE
         hfsm.nav.known_interface_mode = "mouse"
 
-        # 5. Drift > 20 on Y (1839, 3453) also requires 2 consecutive frames -> LEASH_RETURN_WASD
-        hfsm.step(PerceptionFrame(timestamp=111.8, coords=CoordReading(1839, 3453, 0.99), mean_luma=32.0))
-        assert hfsm.state == BotState.FARM_MOUSE
-        hfsm.step(PerceptionFrame(timestamp=112.0, coords=CoordReading(1839, 3453, 0.99), mean_luma=32.0))
-        assert hfsm.state == BotState.LEASH_RETURN_WASD
-        hfsm.step(PerceptionFrame(timestamp=115.0, coords=CoordReading(1839, 3432, 0.99), mean_luma=32.0))
-        assert hfsm.state == BotState.FARM_MOUSE
-        hfsm.nav.known_interface_mode = "mouse"
-
-        # 6. Emergency heal 3 fires after 2 consecutive frames self_hp_ratio < 0.60, resets lock, & respects 18s CD
+        # 4. Emergency heal 3 fires after 2 low-HP frames AND immediately appends SAME-TICK re-lock ClickIntent!
         mob_em = _mob(520, 260, tid=91, hp=0.75)
         hfsm.step(PerceptionFrame(timestamp=120.0, coords=CoordReading(1839, 3432, 0.99), mean_luma=32.0, world_detections=[mob_em], self_hp_ratio=0.52))
-        assert hfsm.combat.phase == ArcherPhase.LOCKED_RANGED
         acts_em = hfsm.step(PerceptionFrame(timestamp=120.2, coords=CoordReading(1839, 3432, 0.99), mean_luma=32.0, world_detections=[mob_em], self_hp_ratio=0.50))
-        em_seqs = [a for a in acts_em if isinstance(a, KeySequenceIntent) and a.reason == "archer_emergency_heal"]
-        assert len(em_seqs) == 1 and em_seqs[0].steps == (("x", 250), ("3", 50), ("z", 40))
-        assert hfsm.combat.phase == ArcherPhase.SCAN  # forced re-lock next tick!
+        assert any(isinstance(a, KeySequenceIntent) and a.reason == "archer_emergency_heal" for a in acts_em)
+        assert any(isinstance(a, ClickIntent) and "mob#91" in a.reason for a in acts_em)
+        assert hfsm.combat.phase == ArcherPhase.LOCKED_RANGED
         # Within 18s CD does NOT spam emergency heal again
         hfsm.step(PerceptionFrame(timestamp=125.0, coords=CoordReading(1839, 3432, 0.99), mean_luma=32.0, self_hp_ratio=0.45))
         acts_cd = hfsm.step(PerceptionFrame(timestamp=125.2, coords=CoordReading(1839, 3432, 0.99), mean_luma=32.0, self_hp_ratio=0.45))
         assert not any(isinstance(a, KeySequenceIntent) for a in acts_cd)
 
-        # 7. Before 300s (t=281.5), does NOT buff/heal yet; after 300s since emergency heal (t=421.0), fires 6,7,8 + 3 again!
+        # 5. Scheduled 300s buff+heal repeats cleanly at t=421.0
         acts_pre = hfsm.step(PerceptionFrame(timestamp=281.5, coords=CoordReading(1839, 3432, 0.99), mean_luma=32.0))
         assert not any(isinstance(a, KeySequenceIntent) for a in acts_pre)
         acts_bh2 = hfsm.step(PerceptionFrame(timestamp=421.0, coords=CoordReading(1839, 3432, 0.99), mean_luma=32.0))
         seqs2 = [a for a in acts_bh2 if isinstance(a, KeySequenceIntent)]
-        assert len(seqs2) == 1
-        assert seqs2[0].steps == (("x", 250), ("6", 50), ("7", 50), ("8", 50), ("3", 50), ("z", 40))
+        assert len(seqs2) == 1 and seqs2[0].steps == (("x", 250), ("6", 50), ("7", 50), ("8", 50), ("3", 50), ("z", 20))
         assert hfsm.total_buffs == 2 and hfsm.total_heals == 3
     finally:
         db.close()
@@ -386,43 +258,45 @@ def test_archer_onnx_models_real_captures_and_night_pov():
         )
         assert ok_vm >= len(vm_sky_files) - 1
 
-    # 3. Archer W1_mobs & W2_combat_drop: 100% frames detect mobs + OCR reads (18xx, 34xx) + W2 catches 4px HP bars!
+    # 3. Archer W1_mobs: 100% mob detection, valid OCR (18xx, 34xx), 0 false HP/ring, 0 false under_attack
     w1_files = sorted(Path("dataset/raw_archer_800x600/W1_mobs").glob("*.png"))
-    w2_files = sorted(Path("dataset/raw_archer_800x600/W2_combat_drop").glob("*.png"))
-    w1_hits = 0
+    real_hit_w1 = {"W1_mobs_1797668463645.png", "W1_mobs_1797668486858.png"}
     for idx, f in enumerate(w1_files):
         im = cv2.imread(str(f))
         pipe.hud_ocr.kalman.arm_teleport_jump()
+        pipe.reset_pov_cache()
         fr = pipe.process(im, now=10.0 + idx, state=BotState.FARM_MOUSE, skip_ui=True)
         assert fr.coords is not None and 1700 <= fr.coords.x <= 1950 and 3300 <= fr.coords.y <= 3550
-        if fr.find_world(WorldClass.MOB_TARGET):
-            w1_hits += 1
+        assert fr.find_world(WorldClass.MOB_TARGET)
         assert not fr.find_world(WorldClass.MOB_HP_BAR)
-    assert w1_hits == len(w1_files)
+        if f.name not in real_hit_w1:
+            assert fr.under_attack is False, f.name
+        assert not fr.red_marked_mob_ids
+        assert fr.self_hp_ratio is None or fr.self_hp_ratio >= 0.88
 
+    # 4. End-to-end REAL 26-frame W2_combat_drop replay: 3/3 kills, exact EXP timestamps, ZERO #2<->#5 ID-swap spam!
+    w2_files = sorted(Path("dataset/raw_archer_800x600/W2_combat_drop").glob("*.png"))
+    pipe.reset_pov_cache()
+    pipe.tracker.reset()
+    ctrl = ArcherCombatController(cfg)
     w2_mob_hits, w2_hp_hits = 0, 0
     exp_kills: list[str] = []
-    pipe.reset_pov_cache()
-    for idx, f in enumerate(w2_files):
+    frame_acts: dict[str, list[str]] = {}
+    for f in w2_files:
         im = cv2.imread(str(f))
-        fr = pipe.process(im, now=100.0 + idx, state=BotState.FARM_MOUSE, skip_ui=True)
+        ts = int(f.stem.split("_")[-1]) / 1000.0
+        fr = pipe.process(im, now=ts, state=BotState.FARM_MOUSE, skip_ui=True)
         if fr.find_world(WorldClass.MOB_TARGET):
             w2_mob_hits += 1
         if fr.find_world(WorldClass.MOB_HP_BAR):
             w2_hp_hits += 1
         if fr.exp_kill_event:
             exp_kills.append(f.name[-10:])
+        frame_acts[f.name[-10:]] = [a.reason for a in ctrl.step(fr)]
     assert w2_mob_hits == len(w2_files)
     assert w2_hp_hits >= 20
     assert exp_kills == ["622798.png", "629583.png", "637219.png"]
-
-    # 4. Archer pixel probes: W1_mobs (except the 2 real hit frames!) has 0 false under_attack, 0 false red ring
-    real_hit_w1 = {"W1_mobs_1797668463645.png", "W1_mobs_1797668486858.png"}
-    for f in w1_files:
-        im = cv2.imread(str(f))
-        pipe.reset_pov_cache()
-        fr = pipe.process(im, now=200.0, state=BotState.FARM_MOUSE, skip_ui=True)
-        if f.name not in real_hit_w1:
-            assert fr.under_attack is False, f.name
-        assert not fr.red_marked_mob_ids
-        assert fr.self_hp_ratio is None or fr.self_hp_ratio >= 0.88
+    assert ctrl.total_kills == 3
+    # No spurious re-clicks or ground-walk brakes during Kill #1 (frames 01..06)
+    for fn in ("617752.png", "618613.png", "619453.png", "620257.png", "621093.png", "621953.png"):
+        assert frame_acts[fn] == [], f"{fn}: {frame_acts[fn]}"

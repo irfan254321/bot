@@ -436,8 +436,9 @@ HandleCommand(line) {
 
     ; Atomic timed key sequence: KEY_SEQ|x:250,6:50,7:50,8:50,3:50,z:40|35
     if (cmd = "KEY_SEQ" && parts.Length >= 2) {
+        SetKeyDelay -1, -1
         seqRaw := Trim(parts[2])
-        holdMs := (parts.Length >= 3) ? Max(15, Min(250, Integer(parts[3]))) : 35
+        holdMs := (parts.Length >= 3) ? Max(15, Min(250, Integer(parts[3]))) : 25
         items := StrSplit(seqRaw, ",")
         for _, item in items {
             if (!IsGameWindowActive()) {

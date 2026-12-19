@@ -156,7 +156,13 @@ class PerceptionPipeline:
             threads=int(ocr_cfg["threads"]),
         )
         f_cfg = cfg.farming
+        max_trk_dist = (
+            float(cfg.archer.get("tracker_max_center_dist_px", 125.0))
+            if cfg.is_archer_mode
+            else 125.0
+        )
         self.tracker = ByteTracker(
+            max_center_dist_px=max_trk_dist,
             full_hp_bar_width_px=float(f_cfg.get("full_hp_bar_width_px", 64.0 * cfg.scale_x)),
             screen_scale=cfg.scale_x,
         )
@@ -402,7 +408,7 @@ class PerceptionPipeline:
                 spike_xs.append(fcx)
             n_sp = len(spike_xs)
             span_x = (max(spike_xs) - min(spike_xs)) if n_sp >= 2 else 0.0
-            if n_sp >= 3 or (n_sp >= 2 and dark_px >= 120 and span_x >= 28.0):
+            if n_sp >= 4 or (n_sp >= 3 and dark_px >= 90 and span_x >= 32.0):
                 red_marked.add(mob.track_id)
 
         return (self_hp_ratio, under_attack, red_marked)
