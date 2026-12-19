@@ -313,6 +313,39 @@ class PerceptionPipeline:
                 merged.append(Detection(label=WorldClass.MOB_HP_BAR.value, confidence=0.82, bbox=cand_box))
         return merged
 
+    def read_archer_self_hp_ratio(self, bgr: np.ndarray) -> float | None:
+        """Ultra-lightweight probe for Archer's floating cyan HP bar (emergency heal < 60%)."""
+        if bgr.ndim != 3 or int(bgr.max()) == 0:
+            return None
+        import cv2
+
+        fh, fw = bgr.shape[:2]
+        px, py = self.cfg.farming.get(
+            "player_center",
+            [int(round(400 * self.cfg.scale_x)), int(round(312 * self.cfg.scale_y))],
+        )
+        px_f, py_f = float(px), float(py)
+        full_self_w = max(24.0, float(self.cfg.archer.get("self_full_hp_width_px", 68.0 * self.cfg.scale_x)))
+        sx1, sx2 = max(0, int(px_f - 46)), min(fw, int(px_f + 46))
+        sy1, sy2 = max(0, int(py_f - 4)), min(fh, int(py_f + 16))
+        if sx2 <= sx1 or sy2 <= sy1:
+            return None
+        sroi = bgr[sy1:sy2, sx1:sx2]
+        sb = sroi[:, :, 0].astype(np.int16)
+        sg = sroi[:, :, 1].astype(np.int16)
+        sr = sroi[:, :, 2].astype(np.int16)
+        cyan = ((sb > 170) & (sg > 180) & (sr > 130) & (sr < 225)).astype(np.uint8) * 255
+        if int(cyan.max()) == 0:
+            return None
+        num_c, _, st_c, _ = cv2.connectedComponentsWithStats(cyan)
+        best_w = 0
+        for i in range(1, num_c):
+            _, _, cw, ch, _ = [int(v) for v in st_c[i]]
+            if 6 <= cw <= int(full_self_w + 10) and 2 <= ch <= 8 and (cw / max(1, ch)) >= 2.2:
+                if cw > best_w:
+                    best_w = cw
+        return max(0.0, min(1.0, best_w / full_self_w)) if best_w > 0 else None
+
     def analyze_archer_signals(
         self,
         bgr: np.ndarray,
@@ -529,11 +562,10 @@ class PerceptionPipeline:
                 )
 
         self_hp_ratio: float | None = None
-        under_attack = False
-        red_marked_mob_ids: set[int] = set()
         exp_kill_event = False
         if not fast_mode_probe and state in WORLD_ACTIVE_STATES and self.cfg.is_archer_mode:
-            self_hp_ratio, under_attack, red_marked_mob_ids = self.analyze_archer_signals(bgr, world_dets, now=now)
+            # v7 Stand & Shoot: only probe self cyan HP (emergency heal) & EXP chat line (skip heavy red/ring scans)
+            self_hp_ratio = self.read_archer_self_hp_ratio(bgr)
             exp_kill_event = self.detect_exp_gain_chat(bgr)
 
         return PerceptionFrame(
@@ -549,7 +581,7 @@ class PerceptionPipeline:
             world_detections=world_dets,
             ui_detections=ui_dets,
             self_hp_ratio=self_hp_ratio,
-            under_attack=under_attack,
-            red_marked_mob_ids=red_marked_mob_ids,
+            under_attack=False,
+            red_marked_mob_ids=set(),
             exp_kill_event=exp_kill_event,
         )

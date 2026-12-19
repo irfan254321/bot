@@ -58,7 +58,7 @@ navigation:
 
 farming:
   player_center: [400, 312]
-  min_mob_click_y: 135.0
+  min_mob_click_y: 160.0
   min_horizon_mob_height: 24.0
   full_hp_bar_width_px: 64.0
   weather_command: "/setweather 50"
@@ -99,22 +99,18 @@ archer:
   return_skillbar_key: "z"
   return_skillbar_delay_ms: 20
   seq_key_hold_ms: 25
-  # Combat lock (clean deterministic v6 — anti ID-swap, latched EXP, point-blank kite/reclick)
+  # Combat lock (v7 ultra-simple Stand & Shoot: zero evade_kite, zero reclick spam, hands-off until dead)
   tracker_max_center_dist_px: 65.0
-  click_y_ratio: 0.44
+  click_y_ratio: 0.46
   max_acquire_dist_px: 280.0
-  melee_evade_radius_px: 135.0
-  evade_step_px: 110.0
-  evade_cooldown_sec: 1.4
-  evade_pause_sec: 0.45
-  damaging_window_sec: 2.8
-  reclick_same_mob_sec: 1.3
-  point_blank_reclick_sec: 1.8
-  missed_click_brake_units: 6.0
-  combat_max_lock_sec: 18.0
+  missed_click_brake_units: 5.0
+  unengaged_reclick_sec: 2.8
+  unengaged_timeout_sec: 4.8
+  stall_reclick_sec: 10.0
+  no_damage_stall_sec: 16.0
+  combat_max_lock_sec: 22.0
   exp_kill_latch_sec: 1.5
-  hp_bar_gone_confirm_sec: 1.8
-  no_damage_stall_sec: 4.0
+  hp_bar_gone_confirm_sec: 2.2
   post_kill_wait_sec: 0.90
   post_kill_ignore_sec: 2.0
   yaw_sweep_dx: 135
