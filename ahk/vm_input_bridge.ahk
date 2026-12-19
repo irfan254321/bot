@@ -425,6 +425,31 @@ HandleCommand(line) {
         return "OK|KEY_TAP"
     }
 
+    ; Atomic timed key sequence: KEY_SEQ|x:250,6:50,7:50,8:50,3:50,z:40|35
+    if (cmd = "KEY_SEQ" && parts.Length >= 2) {
+        seqRaw := Trim(parts[2])
+        holdMs := (parts.Length >= 3) ? Max(15, Min(250, Integer(parts[3]))) : 35
+        items := StrSplit(seqRaw, ",")
+        for _, item in items {
+            if (!IsGameWindowActive()) {
+                return "ERR|KEY_SEQ_FOCUS_LOST"
+            }
+            pair := StrSplit(Trim(item), ":")
+            if (pair.Length < 1 || Trim(pair[1]) = "") {
+                continue
+            }
+            kName := MapKeyName(pair[1])
+            waitMs := (pair.Length >= 2) ? Max(10, Min(5000, Integer(pair[2]))) : 50
+            SendEvent("{" . kName . " down}")
+            Sleep holdMs
+            SendEvent("{" . kName . " up}")
+            if (waitMs > 0) {
+                Sleep waitMs
+            }
+        }
+        return "OK|KEY_SEQ"
+    }
+
     if (cmd = "KEY_DOWN" && parts.Length >= 2) {
         key := MapKeyName(parts[2])
         SendEvent("{" . key . " down}")

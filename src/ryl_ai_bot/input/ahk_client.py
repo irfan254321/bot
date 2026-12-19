@@ -19,6 +19,7 @@ from ryl_ai_bot.input.intents import (
     DrillLoopIntent,
     HeartbeatIntent,
     HoldKeyIntent,
+    KeySequenceIntent,
     MmbPitchIntent,
     MmbYawIntent,
     MouseLookIntent,
@@ -90,6 +91,14 @@ def format_ahk_command(
         return "DRILL|OFF"
     if isinstance(intent, HeartbeatIntent):
         return "HEARTBEAT"
+    if isinstance(intent, KeySequenceIntent):
+        if not intent.steps:
+            return None
+        parts = [f"{k.strip().lower()}:{max(10, min(5000, int(d)))}" for k, d in intent.steps if k.strip()]
+        if not parts:
+            return None
+        hold_ms = max(15, min(250, int(intent.hold_ms)))
+        return f"KEY_SEQ|{','.join(parts)}|{hold_ms}"
     return None
 
 

@@ -101,5 +101,13 @@ class DrillLoopIntent(ActionIntent):
 
 
 @dataclass(slots=True)
+class KeySequenceIntent(ActionIntent):
+    """Execute ordered (key, post_delay_ms) taps atomically inside AHK (e.g., x:250, 6:50, 7:50, 8:50, 3:50, z:40)."""
+
+    steps: tuple[tuple[str, int], ...] = ()
+    hold_ms: int = 35
+
+
+@dataclass(slots=True)
 class HeartbeatIntent(ActionIntent):
     pass

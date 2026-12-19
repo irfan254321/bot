@@ -9,6 +9,8 @@ import time
 
 import numpy as np
 
+from ryl_ai_bot.archer.archer_hfsm import ArcherHFSM
+from ryl_ai_bot.archer.combat_archer import ArcherPhase
 from ryl_ai_bot.brain.combat_mouse import FarmPhase
 from ryl_ai_bot.brain.hfsm import BotHFSM
 from ryl_ai_bot.config import BotConfig
@@ -56,7 +58,12 @@ class BotRuntimeEngine:
         else:
             self.driver = AhkBridgeClient(cfg)
         self.perception = PerceptionPipeline(cfg)
-        self.hfsm: BotHFSM = DrillHFSM(cfg, self.db) if cfg.bot_mode == "drill" else BotHFSM(cfg, self.db)
+        if cfg.bot_mode == "drill":
+            self.hfsm: BotHFSM = DrillHFSM(cfg, self.db)
+        elif cfg.bot_mode == "archer_solo":
+            self.hfsm = ArcherHFSM(cfg, self.db)
+        else:
+            self.hfsm = BotHFSM(cfg, self.db)
         self._running = False
         self._kill_requested = False
         self._black_frames = 0
@@ -225,6 +232,7 @@ class BotRuntimeEngine:
             FarmPhase.LOOT_E,
             DrillPhase.AIM_AND_CLOSE_IN,
             DrillPhase.DRILL_ENGAGE,
+            ArcherPhase.LOCKED_RANGED,
         ):
             return
         if frame.coords is None and self.hfsm.state in (
@@ -253,22 +261,35 @@ class BotRuntimeEngine:
         client_origin: tuple[int, int] = (0, 0),
     ) -> list:
         want_zoom = (
-            self.cfg.bot_mode != "drill"
+            self.cfg.bot_mode not in ("drill", "archer_solo")
             and self.hfsm.state == BotState.FARM_MOUSE
             and self.hfsm.farm.phase in (FarmPhase.SCAN, FarmPhase.LOOT_E)
         )
         skip_mid_combat_ui = (
             self.hfsm.state == BotState.FARM_MOUSE
-            and self.hfsm.farm.phase in (FarmPhase.LOCKED_ATTACK, FarmPhase.LOOT_E, DrillPhase.DRILL_ENGAGE, DrillPhase.AIM_AND_CLOSE_IN)
+            and self.hfsm.farm.phase in (
+                FarmPhase.LOCKED_ATTACK,
+                FarmPhase.LOOT_E,
+                DrillPhase.DRILL_ENGAGE,
+                DrillPhase.AIM_AND_CLOSE_IN,
+                ArcherPhase.LOCKED_RANGED,
+            )
         )
         if (
             not skip_mid_combat_ui
-            and self.cfg.bot_mode == "drill"
+            and self.cfg.bot_mode in ("drill", "archer_solo")
             and not self.hfsm.nav.is_awaiting_mode_banner
-            and bool(self.cfg.navigation.get("lock_keyboard_mode", False))
+            and (
+                (self.cfg.bot_mode == "drill" and bool(self.cfg.navigation.get("lock_keyboard_mode", False)))
+                or self.cfg.bot_mode == "archer_solo"
+            )
             and self.hfsm.state in (BotState.FARM_MOUSE, BotState.TRAVEL_WASD_TO_SPOT, BotState.LEASH_RETURN_WASD)
         ):
-            ui_interval = float(self.cfg.drill.get("outdoor_ui_check_interval_sec", 1.5))
+            ui_interval = float(
+                (self.cfg.archer if self.cfg.bot_mode == "archer_solo" else self.cfg.drill).get(
+                    "outdoor_ui_check_interval_sec", 1.5
+                )
+            )
             if (now - self._last_drill_ui_check_ts) < ui_interval:
                 skip_mid_combat_ui = True
             else:

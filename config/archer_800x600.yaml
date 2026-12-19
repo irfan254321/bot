@@ -1,0 +1,99 @@
+# Guest VM 800x600 Archer Solo Kill Profile (Stage A: Kill + Skill 1/2 + 3m Buff/Heal + Drift Guard, 0% Loot, 0% Anti-KS)
+extends: "bot_800x600.yaml"
+
+bot_mode: "archer_solo"
+
+vm_display:
+  width: 800
+  height: 600
+  safe_horizon_min_y: 135
+  adaptive_fps:
+    farming_hz: 12.0
+    travel_hz: 8.0
+    town_ui_hz: 5.0
+    wait_hz: 2.0
+
+database:
+  path: "data/archer_state.sqlite3"
+  hard_negative_dir: "dataset/hard_negatives_archer"
+  dataset_capture_dir: "dataset/raw_archer_800x600"
+
+models:
+  yolo_world:
+    path: "models/onnx_archer/yolo_world_archer.onnx"
+    imgsz: [608, 800]
+    conf_threshold: 0.35
+    mob_target_conf: 0.30
+    mob_hp_bar_conf: 0.28
+    player_conf: 0.55
+    npc_conf: 0.45
+    iou_threshold: 0.45
+    threads: 1
+
+maintenance:
+  # Stage A focuses purely on solo kill loop; town repair route will be added in Stage 2
+  enabled: false
+
+navigation:
+  require_teleport_from_city: false
+  force_keyboard_wasd_on_boot: false
+  lock_keyboard_mode: false
+  spot_center: [1839.0, 3432.0]
+  max_axis_drift: 20.0
+  drift_return_arrival_radius: 6.0
+  leash_radius: 28.0
+  hard_leash_radius: 40.0
+  leash_return_radius: 6.0
+  travel_arrival_radius: 6.0
+  travel_waypoints:
+    - name: archer_spot_anchor
+      x: 1839.0
+      y: 3432.0
+
+farming:
+  player_center: [400, 312]
+  min_mob_click_y: 165.0
+  min_horizon_mob_height: 24.0
+  full_hp_bar_width_px: 64.0
+  weather_command: "/setweather 50"
+  weather_mode: "night"
+  weather_day_luma_threshold: 46.0
+  weather_refresh_cooldown_sec: 45.0
+  zoom_before_loot: false
+  gold_sweep_interval_sec: 999999.0
+
+archer:
+  enabled: true
+  outdoor_ui_check_interval_sec: 1.5
+  # Skill combo on Z bar (no hold, 10s cooldown, auto-arrows keep shooting without re-left-click)
+  skill_keys: ["1", "2"]
+  skill_cooldown_sec: 10.0
+  skill_after_lock_delay_sec: 0.25
+  skill_key_hold_ms: 40
+  skill_right_click_hold_ms: 65
+  # Auto-buff (Def/Atk) on X bar every 3 min: x -> 250ms -> 6 -> 50ms -> 7 -> 50ms -> 8 -> 50ms -> z
+  buff_enabled: true
+  buff_interval_sec: 180.0
+  buff_switch_key: "x"
+  buff_switch_delay_ms: 250
+  buff_keys: ["6", "7", "8"]
+  buff_key_gap_ms: 50
+  # Auto-heal on X bar every 3 min: x -> 250ms -> 3 -> 50ms -> z (combined into 1 switch when both due)
+  heal_enabled: true
+  heal_interval_sec: 180.0
+  heal_switch_key: "x"
+  heal_switch_delay_ms: 250
+  heal_keys: ["3"]
+  heal_key_gap_ms: 50
+  return_skillbar_key: "z"
+  return_skillbar_delay_ms: 40
+  seq_key_hold_ms: 35
+  # Combat lock & drift recovery
+  missed_click_brake_units: 6.0
+  combat_engage_confirm_sec: 2.8
+  combat_max_lock_sec: 28.0
+  post_kill_wait_sec: 0.55
+  yaw_sweep_dx: 135
+  yaw_sweep_interval_sec: 0.95
+  max_unengaged_retries_per_mob: 2
+  mob_retry_ignore_sec: 4.0

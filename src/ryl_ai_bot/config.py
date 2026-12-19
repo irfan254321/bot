@@ -68,6 +68,10 @@ class BotConfig:
         return self.raw.get("drill", {})
 
     @property
+    def archer(self) -> dict[str, Any]:
+        return self.raw.get("archer", {})
+
+    @property
     def ahk(self) -> dict[str, Any]:
         return self.raw["ahk"]
 
@@ -82,6 +86,10 @@ class BotConfig:
     @property
     def is_drill_mode(self) -> bool:
         return self.bot_mode == "drill"
+
+    @property
+    def is_archer_mode(self) -> bool:
+        return self.bot_mode == "archer_solo"
 
     @property
     def screen_width(self) -> int:

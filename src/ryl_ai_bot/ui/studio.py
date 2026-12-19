@@ -27,6 +27,7 @@ BG = "#121318"
 PANEL = "#1b1d25"
 GOLD = "#d4af37"
 COPPER = "#e0703c"
+TEAL = "#2ecc9a"
 TEXT = "#e8e6df"
 MUTED = "#8a8d98"
 GREEN = "#3fbf6f"
@@ -52,6 +53,16 @@ CAPTURE_CATEGORIES: list[tuple[str, str]] = [
     ("W2_combat_drop", "Pertarungan aktif + HP bar monster di tengah layar"),
 ]
 
+ARCHER_CAPTURE_CATEGORIES: list[tuple[str, str]] = [
+    ("W1_mobs", "Monster spot baru malam (/setweather 50, Lion Mage / Naga Warrior) + loot"),
+    ("W2_combat_drop", "Pertarungan aktif Archer + HP bar monster + angka damage"),
+    ("W6_ideal_pov", "Kamera datar ideal (horison sepertiga atas)"),
+    ("W6_sky_too_low", "Kamera mendongak terlalu ke langit"),
+    ("W6_ground_too_high", "Kamera menunduk terlalu ke tanah"),
+    ("U4_mode_banners_dura", "Banner INTERFACE TYPE Keyboard / Mouse"),
+    ("U5_coords_ocr", "Kotak koordinat minimap (1839, 3432)"),
+]
+
 
 def fmt_hms(minutes: float) -> str:
     total = max(0, int(round(minutes * 60.0)))
@@ -74,7 +85,9 @@ class StudioApp:
     def __init__(self, cfg: BotConfig, live: bool = True) -> None:
         self.cfg = cfg
         self.is_drill = cfg.bot_mode == "drill"
-        self.accent = COPPER if self.is_drill else GOLD
+        self.is_archer = cfg.bot_mode == "archer_solo"
+        self.capture_categories = ARCHER_CAPTURE_CATEGORIES if self.is_archer else CAPTURE_CATEGORIES
+        self.accent = COPPER if self.is_drill else (TEAL if self.is_archer else GOLD)
         self.bus = TelemetryBus()
         self.engine = None
         self.thread: threading.Thread | None = None
@@ -103,11 +116,12 @@ class StudioApp:
 
         logging.getLogger().addHandler(BusLogHandler(self.bus))
 
-        title = (
-            f"VIKINGS DRILL STUDIO {cfg.screen_height}p"
-            if self.is_drill
-            else f"VIKINGS AI STUDIO ({cfg.screen_width}x{cfg.screen_height})"
-        )
+        if self.is_drill:
+            title = f"VIKINGS DRILL STUDIO {cfg.screen_height}p"
+        elif self.is_archer:
+            title = f"VIKINGS ARCHER STUDIO ({cfg.screen_width}x{cfg.screen_height})"
+        else:
+            title = f"VIKINGS AI STUDIO ({cfg.screen_width}x{cfg.screen_height})"
         self.root = tk.Tk()
         self.root.title(title)
         self.root.geometry(f"{MAIN_W}x{MAIN_H}+16+16")
@@ -136,7 +150,7 @@ class StudioApp:
 
     @property
     def current_category(self) -> tuple[str, str]:
-        return CAPTURE_CATEGORIES[self._cat_idx % len(CAPTURE_CATEGORIES)]
+        return self.capture_categories[self._cat_idx % len(self.capture_categories)]
 
     def count_category_files(self, cat_name: str) -> int:
         folder = self.capture_base_dir() / cat_name
@@ -171,7 +185,7 @@ class StudioApp:
             lb.pack(side="left")
             lb.bind("<Button-1>", lambda _e, k=key: self._show_tab(k))
             self.tab_labels[key] = lb
-        badge = "DRILL 0% LOOT" if self.is_drill else "FARM + LOOT"
+        badge = "DRILL 0% LOOT" if self.is_drill else ("ARCHER SOLO 0% LOOT" if self.is_archer else "FARM + LOOT")
         tk.Label(bar, text=badge, bg=BG, fg=self.accent, font=(MONO, 7, "bold")).pack(side="right", padx=4)
         tk.Frame(self.root, bg=self.accent, height=1).pack(fill="x", padx=8, pady=(2, 4))
         self.body = tk.Frame(self.root, bg=BG)
@@ -409,7 +423,7 @@ class StudioApp:
         )
 
     def cycle_category(self, delta: int) -> None:
-        self._cat_idx = (self._cat_idx + delta) % len(CAPTURE_CATEGORIES)
+        self._cat_idx = (self._cat_idx + delta) % len(self.capture_categories)
         self._update_capture_labels()
 
     def toggle_burst_capture(self) -> None:
@@ -549,7 +563,12 @@ class StudioApp:
         self._pipeline_drawn = key
         c = self.pipe
         c.delete("all")
-        steps = ("Recall /kill", "Walk Merchant", "Repair All", "Teleport", "Drill Spot") if self.is_drill else PIPELINE_STEPS
+        if self.is_drill:
+            steps = ("Recall /kill", "Walk Merchant", "Repair All", "Teleport", "Drill Spot")
+        elif self.is_archer:
+            steps = ("Weather 50", "Buff 6/7/8", "Heal 3", "Drift +-20", "Archer Kill")
+        else:
+            steps = PIPELINE_STEPS
         n = len(steps)
         step_w = 498 / n
         for i, name in enumerate(steps):

@@ -1,0 +1,152 @@
+"""Archer Solo Kill HFSM for Guest VM 800x600 (Mouse Mode Ranged, 0% Loot, 0% Anti-KS, 3m Buff/Heal, +-20 Drift)."""
+
+from __future__ import annotations
+
+from ryl_ai_bot.archer.combat_archer import ArcherCombatController, ArcherPhase
+from ryl_ai_bot.brain.hfsm import BotHFSM
+from ryl_ai_bot.config import BotConfig
+from ryl_ai_bot.db.database import BotDatabase
+from ryl_ai_bot.input.intents import ActionIntent, ChatCommandIntent, KeySequenceIntent
+from ryl_ai_bot.models import BotState, PerceptionFrame, Point2D
+
+
+class ArcherHFSM(BotHFSM):
+    """Solo Archer loop at (1839, 3432): kill all mobs ranged, 3m buff/heal on X->Z, return if |dx|>20 or |dy|>20."""
+
+    def __init__(self, cfg: BotConfig, db: BotDatabase, session_id: str | None = None) -> None:
+        super().__init__(cfg, db, session_id=session_id)
+        self.combat = ArcherCombatController(cfg)
+        self.farm = self.combat  # type: ignore[assignment]
+        self.last_buff_ts: float = -999.0
+        self.last_heal_ts: float = -999.0
+        self.total_buffs: int = 0
+        self.total_heals: int = 0
+
+    def _maintenance_due(self, frame: PerceptionFrame) -> tuple[bool, str]:
+        # Stage A focuses purely on kill loop; town repair route will be wired in Stage 2
+        if not bool(self.cfg.maintenance.get("enabled", False)):
+            return (False, "")
+        return super()._maintenance_due(frame)
+
+    def _is_drifted(self, coords: Point2D) -> bool:
+        anchor = self._spot_center()
+        max_drift = float(self.cfg.navigation.get("max_axis_drift", 20.0))
+        return abs(coords.x - anchor.x) > max_drift or abs(coords.y - anchor.y) > max_drift
+
+    def _build_buff_heal_intent(self, now: float) -> KeySequenceIntent | None:
+        a_cfg = self.cfg.archer
+        buff_on = bool(a_cfg.get("buff_enabled", True))
+        heal_on = bool(a_cfg.get("heal_enabled", True))
+        buff_cd = float(a_cfg.get("buff_interval_sec", 180.0))
+        heal_cd = float(a_cfg.get("heal_interval_sec", 180.0))
+
+        buff_due = buff_on and (self.last_buff_ts < 0.0 or (now - self.last_buff_ts) >= buff_cd)
+        heal_due = heal_on and (self.last_heal_ts < 0.0 or (now - self.last_heal_ts) >= heal_cd)
+        if not buff_due and not heal_due:
+            return None
+
+        switch_key = str(a_cfg.get("buff_switch_key" if buff_due else "heal_switch_key", "x")).strip().lower()
+        switch_delay = int(a_cfg.get("buff_switch_delay_ms" if buff_due else "heal_switch_delay_ms", 250))
+        ret_key = str(a_cfg.get("return_skillbar_key", "z")).strip().lower()
+        ret_delay = int(a_cfg.get("return_skillbar_delay_ms", 40))
+        hold_ms = int(a_cfg.get("seq_key_hold_ms", 35))
+
+        steps: list[tuple[str, int]] = [(switch_key, switch_delay)]
+        parts: list[str] = []
+        if buff_due:
+            b_gap = int(a_cfg.get("buff_key_gap_ms", 50))
+            for k in a_cfg.get("buff_keys", ["6", "7", "8"]):
+                ks = str(k).strip().lower()
+                if ks:
+                    steps.append((ks, b_gap))
+            self.last_buff_ts = now
+            self.total_buffs += 1
+            parts.append("buff")
+        if heal_due:
+            h_gap = int(a_cfg.get("heal_key_gap_ms", 50))
+            for k in a_cfg.get("heal_keys", ["3"]):
+                ks = str(k).strip().lower()
+                if ks:
+                    steps.append((ks, h_gap))
+            self.last_heal_ts = now
+            self.total_heals += 1
+            parts.append("heal")
+        if ret_key:
+            steps.append((ret_key, ret_delay))
+
+        return KeySequenceIntent(
+            steps=tuple(steps),
+            hold_ms=hold_ms,
+            reason=f"archer_{'_'.join(parts)}_3m",
+        )
+
+    def step(self, frame: PerceptionFrame) -> list[ActionIntent]:
+        now = frame.timestamp
+        if self.paused or self.state == BotState.PAUSED:
+            return []
+
+        self.nav.observe_frame(frame)
+        coords = Point2D(frame.coords.x, frame.coords.y) if frame.coords is not None else None
+        is_real_coord = frame.coords is not None and not frame.coords.is_predicted
+
+        if self.state == BotState.BOOT_CALIBRATE:
+            if coords is None or not is_real_coord:
+                return []
+            if self._is_drifted(coords):
+                self.transition(BotState.LEASH_RETURN_WASD, now, "archer_boot_return_to_anchor")
+            else:
+                self.transition(BotState.FARM_MOUSE, now, "archer_boot_at_anchor")
+            return []
+
+        # Drift return via Keyboard Mode WASD back to (1839, 3432) whenever |dx| > 20 or |dy| > 20
+        if self.state == BotState.LEASH_RETURN_WASD:
+            stop_e = self._set_auto_loot_e(False, "archer_stop_e_return")
+            arrival_r = float(self.cfg.navigation.get("drift_return_arrival_radius", 6.0))
+            anchor = self._spot_center()
+            if is_real_coord and coords is not None and coords.distance_to(anchor) <= arrival_r:
+                stop_w = self.nav.release_walk("archer_returned_to_anchor")
+                self.transition(BotState.FARM_MOUSE, now, "archer_anchor_reached")
+                return stop_e + stop_w
+
+            mode_intents = self.nav.ensure_mode("keyboard", now, frame)
+            if mode_intents or not self.nav.is_mode_ready("keyboard", now, frame):
+                return stop_e + mode_intents
+            intents, arrived = self.nav.steer_toward(coords, anchor, "archer_spot_anchor", now, arrival_r, frame=frame)
+            if arrived:
+                self.transition(BotState.FARM_MOUSE, now, "archer_anchor_reached")
+            return stop_e + intents
+
+        # Active Solo Kill State (Mouse Mode, 0% Loot, 0% Anti-KS)
+        if self.state == BotState.FARM_MOUSE:
+            stop_e = self._set_auto_loot_e(False, "archer_disable_loot_e")
+            if is_real_coord and coords is not None and self._is_drifted(coords):
+                self.leash_recoveries += 1
+                brake = (
+                    self.combat.brake_ground_walk("archer_brake_before_return")
+                    if self.nav.known_interface_mode == "mouse"
+                    else []
+                )
+                self.transition(BotState.LEASH_RETURN_WASD, now, "archer_axis_drift_exceeded_20")
+                return stop_e + brake
+
+            mode_intents = self.nav.ensure_mode("mouse", now, frame)
+            if mode_intents or not self.nav.is_mode_ready("mouse", now, frame):
+                return stop_e + mode_intents
+
+            # Keep night weather locked (/setweather 50) before buffing or fighting
+            weather_cmd = self.should_refresh_weather(frame, now)
+            if weather_cmd is not None and (self.last_weather_cmd_ts < 0.0 or self.combat.phase == ArcherPhase.SCAN):
+                self.last_weather_cmd_ts = now
+                self._weather_pending_after_travel = False
+                return stop_e + [ChatCommandIntent(command=weather_cmd, reason="archer_set_night_weather_50")]
+
+            # Wait briefly after closing chat weather command before firing X -> 6,7,8 / 3 -> Z or clicking mobs
+            if self.last_weather_cmd_ts >= 0.0 and (now - self.last_weather_cmd_ts) < 0.75:
+                return stop_e
+            seq = self._build_buff_heal_intent(now)
+            if seq is not None:
+                return stop_e + [seq]
+
+            return stop_e + self.combat.step(frame)
+
+        return super().step(frame)
