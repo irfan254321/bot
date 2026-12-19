@@ -195,8 +195,21 @@ def test_drill_1080p_point_blank_anti_whiff_zero_loot_and_phase3_repair(tmp_path
                 world_detections=[mob_right, bag_only],
             )
         )
+        # Wide off-center mob (dx=+46 > 28): turns straight FIRST without running diagonally past the mob!
         assert any(isinstance(a, MouseLookIntent) and a.dx > 0 for a in acts_close)
-        assert any(isinstance(a, HoldKeyIntent) and a.key == "w" and a.hold for a in acts_close)
+        assert not any(isinstance(a, HoldKeyIntent) and a.key == "w" and a.hold for a in acts_close)
+
+        mob_aligned = Detection(WorldClass.MOB_TARGET.value, 0.92, BBox(1120, 380, 1200, 500), track_id=31)
+        acts_walk = hfsm.step(
+            PerceptionFrame(
+                timestamp=102.6,
+                coords=CoordReading(1238, 3286, 0.99),
+                pov=POVClass.IDEAL_POV,
+                mean_luma=75.0,
+                world_detections=[mob_aligned, bag_only],
+            )
+        )
+        assert any(isinstance(a, HoldKeyIntent) and a.key == "w" and a.hold for a in acts_walk)
 
         # 3. Once squared & chest-to-chest point-blank (cx=965, y2=615) -> releases W and starts DRILL|ON|50 + Heartbeat!
         mob_pb = Detection(WorldClass.MOB_TARGET.value, 0.92, BBox(920, 460, 1010, 615), track_id=31, hp_ratio_est=1.0)
@@ -720,29 +733,111 @@ def test_1080p_merchant_trade_row_precision_and_spot_arrival_first_hit_advance(t
         assert any(isinstance(a, HoldKeyIntent) and a.key == "w" and a.hold for a in acts_walk_in)
         assert ctrl.drill_active is False
 
-        # 4. Closed-loop First-Hit Verification: if Drill starts (y2=545 -> gap=13<=18) but 0.85s passes with zero hit,
-        #    MUST stop Drill and push W forward for 0.55s even while gap <= 18, then blacklist after 3 failed pushes!
+        # 4. Closed-loop First-Hit Verification: if Drill starts (y2=552 -> gap=6<=8) but 0.80s passes with zero hit,
+        #    MUST stop Drill and push W forward for 0.95s even while gap <= 8, then blacklist after 3 failed pushes!
         ctrl.reset()
-        edge_mob = Detection(WorldClass.MOB_TARGET.value, 0.92, BBox(915, 380, 1005, 545), track_id=77)
-        assert ctrl._mob_body_gap_px(edge_mob) <= 18.0
+        edge_mob = Detection(WorldClass.MOB_TARGET.value, 0.92, BBox(915, 380, 1005, 552), track_id=77)
+        assert ctrl._mob_body_gap_px(edge_mob) <= 8.0
         ctrl.step(PerceptionFrame(timestamp=40.0, pov=POVClass.IDEAL_POV, world_detections=[edge_mob]))
         assert ctrl.phase == DrillPhase.DRILL_ENGAGE and ctrl.combat_engaged is False
 
-        acts_push1 = ctrl.step(PerceptionFrame(timestamp=40.90, pov=POVClass.IDEAL_POV, world_detections=[edge_mob]))
+        acts_push1 = ctrl.step(PerceptionFrame(timestamp=40.85, pov=POVClass.IDEAL_POV, world_detections=[edge_mob]))
         assert ctrl.phase == DrillPhase.AIM_AND_CLOSE_IN
         assert any(isinstance(a, DrillLoopIntent) and not a.enabled and "reclose_unengaged_drill#1" in a.reason for a in acts_push1)
         assert any(isinstance(a, HoldKeyIntent) and a.key == "w" and a.hold for a in acts_push1)
-        # During the 0.55s force-advance window (t=41.15 < 41.45), keeps holding W even though gap <= 18!
-        ctrl.step(PerceptionFrame(timestamp=41.15, pov=POVClass.IDEAL_POV, world_detections=[edge_mob]))
+        # During the 0.95s force-advance window (t=41.55 < 41.80), keeps holding W even though gap <= 8!
+        ctrl.step(PerceptionFrame(timestamp=41.55, pov=POVClass.IDEAL_POV, world_detections=[edge_mob]))
         assert ctrl.phase == DrillPhase.AIM_AND_CLOSE_IN and ctrl.holding_close_w is True
 
-        # After window expires (t=41.50), re-enters DRILL_ENGAGE; 2 more unengaged timeouts blacklist track_id=77!
-        ctrl.step(PerceptionFrame(timestamp=41.50, pov=POVClass.IDEAL_POV, world_detections=[edge_mob]))
+        # After window expires (t=41.85), re-enters DRILL_ENGAGE; 2 more unengaged timeouts blacklist track_id=77!
+        ctrl.step(PerceptionFrame(timestamp=41.85, pov=POVClass.IDEAL_POV, world_detections=[edge_mob]))
         assert ctrl.phase == DrillPhase.DRILL_ENGAGE
-        ctrl.step(PerceptionFrame(timestamp=42.40, pov=POVClass.IDEAL_POV, world_detections=[edge_mob]))  # push #2
-        ctrl.step(PerceptionFrame(timestamp=43.00, pov=POVClass.IDEAL_POV, world_detections=[edge_mob]))  # engage #3
-        acts_abandon = ctrl.step(PerceptionFrame(timestamp=43.90, pov=POVClass.IDEAL_POV, world_detections=[edge_mob]))  # push #3 -> abandon!
+        ctrl.step(PerceptionFrame(timestamp=42.70, pov=POVClass.IDEAL_POV, world_detections=[edge_mob]))  # push #2
+        ctrl.step(PerceptionFrame(timestamp=43.70, pov=POVClass.IDEAL_POV, world_detections=[edge_mob]))  # engage #3
+        acts_abandon = ctrl.step(PerceptionFrame(timestamp=44.55, pov=POVClass.IDEAL_POV, world_detections=[edge_mob]))  # push #3 -> abandon!
         assert any(isinstance(a, DrillLoopIntent) and not a.enabled and a.reason == "abandon_unengaged_mob" for a in acts_abandon)
         assert 77 in ctrl.unreachable_mob_until
+    finally:
+        db.close()
+
+
+def test_drill_4_live_bugs_timing_fast_kill_no_relock_and_no_travel_at_spot(tmp_path: Path):
+    from ryl_ai_bot.input.win32_direct import Win32DirectInputDriver
+
+    cfg = load_config("config/drill_1920x1080.yaml")
+    # Bug #1: Stable DirectInput timing + is_drill_running() re-sync when dead-man/focus clears _drill_event
+    assert int(cfg.drill["drill_key_hold_ms"]) >= 25
+    assert int(cfg.drill["drill_gap_ms"]) == 50
+    assert int(cfg.drill["drill_cycle_rest_ms"]) >= 35
+    drv = Win32DirectInputDriver(cfg, dry_run=True)
+    assert drv.is_drill_running() is False
+    drv.execute(DrillLoopIntent(enabled=True, gap_ms=50, reason="start"))
+    assert drv.is_drill_running() is True
+    drv._drill_event.clear()  # simulate dead-man timeout / focus drop
+    assert drv.is_drill_running() is False
+
+    # Bug #2: After engaged mob #10 dies (HP bar gone >= 0.65s), NEVER silently adopt neighbor mob #20 (gap<=95px)!
+    ctrl = DrillCombatController(cfg)
+    mob_a_fresh = Detection(WorldClass.MOB_TARGET.value, 0.92, BBox(900, 400, 1020, 580), track_id=10, hp_ratio_est=1.0)
+    mob_a_hit = Detection(WorldClass.MOB_TARGET.value, 0.92, BBox(900, 400, 1020, 580), track_id=10, hp_ratio_est=0.70)
+    bar_a = Detection(WorldClass.MOB_HP_BAR.value, 0.85, BBox(925, 390, 970, 394))
+    mob_neighbor = Detection(WorldClass.MOB_TARGET.value, 0.90, BBox(1040, 430, 1180, 610), track_id=20, hp_ratio_est=1.0)
+    ctrl.step(PerceptionFrame(timestamp=9.8, pov=POVClass.IDEAL_POV, world_detections=[mob_a_fresh]))
+    ctrl.step(PerceptionFrame(timestamp=10.0, pov=POVClass.IDEAL_POV, world_detections=[mob_a_hit, bar_a]))
+    assert ctrl.phase == DrillPhase.DRILL_ENGAGE and ctrl.saw_active_hp_bar is True and ctrl.drill_active is True
+    # Target #10 dies cleanly while neighbor #20 sits nearby (gap=56px <= 95px)
+    acts_after = ctrl.step(PerceptionFrame(timestamp=10.75, pov=POVClass.IDEAL_POV, world_detections=[mob_neighbor]))
+    assert ctrl.total_kills == 1
+    assert ctrl.phase == DrillPhase.SCAN_360
+    assert ctrl.drill_active is False
+    assert any(isinstance(a, DrillLoopIntent) and not a.enabled and a.reason == "drill_mob_killed_hp_gone" for a in acts_after)
+
+    # Bug #3: Exact live regression from hn_1797638375512 (coords=(1264,3292) with 4 Minotaurs) & hn_1797638648140 (1248,3340)
+    db = BotDatabase(tmp_path / "no_travel_spot.sqlite3")
+    try:
+        db.update_maintenance_checkpoint(now=900.0, gold_balance=0)
+        hfsm = DrillHFSM(cfg, db)
+        hfsm.nav.known_interface_mode = "keyboard"
+        mobs_at_spot = [
+            Detection(WorldClass.MOB_TARGET.value, 0.93, BBox(1503, 296, 1642, 494), track_id=1),
+            Detection(WorldClass.MOB_TARGET.value, 0.67, BBox(809, 264, 1028, 504), track_id=2),
+        ]
+        # Even if forcibly put into TRAVEL_WASD_TO_SPOT with wp_index=0 at (1264,3292), early guard jumps straight to FARM_MOUSE!
+        hfsm.transition(BotState.TRAVEL_WASD_TO_SPOT, 1000.0, "test_bad_travel")
+        hfsm.nav.travel_wp_index = 0
+        hfsm.step(
+            PerceptionFrame(
+                timestamp=1000.5,
+                coords=CoordReading(1264, 3292, 0.99),
+                pov=POVClass.IDEAL_POV,
+                world_detections=mobs_at_spot,
+            )
+        )
+        assert hfsm.state == BotState.FARM_MOUSE
+
+        # Mid-route (1217, 3138) picks forward waypoint north of 3138 instead of U-turning back to wp[0]=(1049,2691)!
+        hfsm.transition(BotState.TRAVEL_WASD_TO_SPOT, 1010.0, "test_midroute")
+        hfsm.step(
+            PerceptionFrame(
+                timestamp=1010.5,
+                coords=CoordReading(1217, 3138, 0.99),
+                pov=POVClass.IDEAL_POV,
+                world_detections=[],
+            )
+        )
+        assert cfg.travel_waypoints[hfsm.nav.travel_wp_index].point.y > 3138.0
+
+        # At (1248, 3340) (dist=54.9u) with idle_sweeps=6 and visible mobs, MUST NOT enter LEASH_RETURN_WASD!
+        hfsm.transition(BotState.FARM_MOUSE, 1020.0, "test_no_premature_leash")
+        hfsm.combat.idle_sweeps = 6
+        hfsm.step(
+            PerceptionFrame(
+                timestamp=1020.5,
+                coords=CoordReading(1248, 3340, 0.99),
+                pov=POVClass.IDEAL_POV,
+                world_detections=mobs_at_spot,
+            )
+        )
+        assert hfsm.state == BotState.FARM_MOUSE
     finally:
         db.close()

@@ -301,6 +301,10 @@ class BotRuntimeEngine:
         consume_fn = getattr(self.driver, "consume_restarted", None)
         if callable(consume_fn) and consume_fn():
             self.hfsm.notify_inputs_released(now)
+        # Re-sync Python drill_active flag if Win32 dead-man switch / focus drop cleared _drill_event
+        drill_alive_fn = getattr(self.driver, "is_drill_running", None)
+        if callable(drill_alive_fn) and getattr(self.hfsm.farm, "drill_active", False) and not drill_alive_fn():
+            self.hfsm.farm.drill_active = False
         self._check_and_log_hard_negatives(bgr, frame)
         prev_state = self.hfsm.state
         intents = self.hfsm.step(frame)

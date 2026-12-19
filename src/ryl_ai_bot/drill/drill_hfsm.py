@@ -26,6 +26,7 @@ class DrillHFSM(BotHFSM):
         # Keep farm.total_kills synchronized or alias farm property to combat for shared UI/session telemetry
         self.farm = self.combat  # type: ignore[assignment]
         self._last_heartbeat_intent_ts: float = -999.0
+        self._travel_wp_needs_pick: bool = False
 
     def notify_inputs_released(self, now: float) -> None:
         super().notify_inputs_released(now)
@@ -86,6 +87,8 @@ class DrillHFSM(BotHFSM):
         if new_state == BotState.FARM_MOUSE:
             self.combat.reset()
             self._reset_loop_watchdog(None, now)
+        elif new_state == BotState.TRAVEL_WASD_TO_SPOT:
+            self._travel_wp_needs_pick = True
 
     def step(self, frame: PerceptionFrame) -> list[ActionIntent]:
         now = frame.timestamp
@@ -120,7 +123,15 @@ class DrillHFSM(BotHFSM):
             self._corpse_confirm_streak = 0
 
         if self.state == BotState.BOOT_CALIBRATE:
-            if coords is None:
+            if coords is None or (frame.coords and frame.coords.is_predicted):
+                return []
+            dist_spot = coords.distance_to(self._spot_center())
+            leash_r = float(self.cfg.navigation.get("leash_radius", 95.0))
+            hard_leash_r = float(self.cfg.navigation.get("hard_leash_radius", 165.0))
+            if not self.nav.is_in_city(coords) and (
+                dist_spot <= leash_r or (dist_spot <= hard_leash_r and self.combat.has_engageable_target(frame))
+            ):
+                self.transition(BotState.FARM_MOUSE, now, "boot_already_at_spot")
                 return []
             self._route_outside_city_after_calib_or_recover(coords, now, "boot")
             return []
@@ -206,6 +217,20 @@ class DrillHFSM(BotHFSM):
             if self.state == BotState.TELEPORT_ADDON_KEEP and not require_tp:
                 self.transition(BotState.TRAVEL_WASD_TO_SPOT, now, "walk_only_no_tp")
                 return []
+            if self.state == BotState.TRAVEL_WASD_TO_SPOT and coords is not None and not (frame.coords and frame.coords.is_predicted):
+                dist_spot = coords.distance_to(self._spot_center())
+                leash_r = float(self.cfg.navigation.get("leash_radius", 95.0))
+                spot_mob_r = float(self.cfg.navigation.get("travel_mob_stop_radius", 150.0))
+                if dist_spot <= leash_r or (dist_spot <= spot_mob_r and self.combat.has_engageable_target(frame)):
+                    stop = self.nav.release_walk("drill_already_at_spot_or_mobs_visible")
+                    self._travel_wp_needs_pick = False
+                    self.transition(BotState.FARM_MOUSE, now, "spot_reached_early_guard")
+                    return stop
+                if self._travel_wp_needs_pick:
+                    self._travel_wp_needs_pick = False
+                    wps = self.cfg.travel_waypoints
+                    if wps and not self.nav.is_in_city(coords):
+                        self.nav.travel_wp_index = self.nav.select_forward_travel_wp_index(coords, wps)
             return super().step(frame)
 
         # Leash return back to drill spot center via Keyboard WASD
@@ -247,14 +272,21 @@ class DrillHFSM(BotHFSM):
             self.transition(BotState.RECALL_SUICIDE_KILL, now, reason)
             return self._stop_drill("stop_drill_before_kill") + self.nav.release_walk("recall_stop")
 
-        leash_r = float(self.cfg.navigation.get("leash_radius", 70.0))
-        hard_leash_r = float(self.cfg.navigation.get("hard_leash_radius", 125.0))
-        max_idle_sweeps = int(self.cfg.drill.get("max_idle_sweeps_before_recenter", 4))
-        if coords is not None:
+        leash_r = float(self.cfg.navigation.get("leash_radius", 95.0))
+        hard_leash_r = float(self.cfg.navigation.get("hard_leash_radius", 165.0))
+        max_idle_sweeps = int(self.cfg.drill.get("max_idle_sweeps_before_recenter", 14))
+        if coords is not None and not (frame.coords and frame.coords.is_predicted):
             dist_spot = coords.distance_to(self._spot_center())
             if dist_spot > hard_leash_r or (
                 self.combat.phase == DrillPhase.SCAN_360
-                and (dist_spot > leash_r or (self.combat.idle_sweeps >= max_idle_sweeps and dist_spot > float(self.cfg.navigation.get("leash_return_radius", 25.0))))
+                and not self.combat.has_engageable_target(frame)
+                and (
+                    dist_spot > leash_r
+                    or (
+                        self.combat.idle_sweeps >= max_idle_sweeps
+                        and dist_spot > float(self.cfg.navigation.get("leash_return_radius", 32.0))
+                    )
+                )
             ):
                 self.leash_recoveries += 1
                 self.transition(BotState.LEASH_RETURN_WASD, now, "drill_leash_return")

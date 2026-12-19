@@ -31,6 +31,7 @@ class DrillCombatController:
         self.engage_started_ts: float = 0.0
         self.lock_initial_hp_ratio: float | None = None
         self.combat_engaged: bool = False
+        self.saw_active_hp_bar: bool = False
         self.missing_since_ts: float | None = None
         self.out_of_melee_since_ts: float | None = None
         self.last_hit_confirm_ts: float = -999.0
@@ -52,6 +53,7 @@ class DrillCombatController:
         self.locked_mob_id = None
         self.locked_last_pos = None
         self.combat_engaged = False
+        self.saw_active_hp_bar = False
         self.lock_initial_hp_ratio = None
         self.missing_since_ts = None
         self.out_of_melee_since_ts = None
@@ -223,6 +225,28 @@ class DrillCombatController:
             if direct is not None:
                 return direct
 
+        # Once engaged and the target's HP bar is gone, never silently adopt a passing neighbor mob!
+        # Only re-acquire a fresh track_id right at locked_last_pos (handles ByteTracker ID resets on damage splat).
+        if self.combat_engaged and self.saw_active_hp_bar and not active_hp_bar:
+            tight_lock_r = 95.0 if self.cfg.screen_width >= 1400 else 65.0
+            best_same: Detection | None = None
+            best_dist = 9999.0
+            for d in all_mobs:
+                if d.track_id is not None and d.track_id in self.ks_flagged_until:
+                    continue
+                if self.locked_last_pos is None:
+                    continue
+                dist_lock = Point2D(d.bbox.cx, d.bbox.cy).distance_to(self.locked_last_pos)
+                if dist_lock <= tight_lock_r and dist_lock < best_dist:
+                    best_dist = dist_lock
+                    best_same = d
+            if best_same is not None and best_same.track_id is not None:
+                self.locked_mob_id = best_same.track_id
+                self.engaged_mob_until[best_same.track_id] = frame.timestamp + float(
+                    self.cfg.farming.get("engaged_mob_memory_sec", 120.0)
+                )
+            return best_same
+
         keep_gap = float(self.cfg.drill.get("engaged_keep_gap_px", 95.0 if self.cfg.screen_width >= 1400 else 60.0))
         reacquire_lock_r = 175.0 if self.cfg.screen_width >= 1400 else 115.0
         best: Detection | None = None
@@ -267,7 +291,9 @@ class DrillCombatController:
         self.out_of_melee_since_ts = None
         self.force_advance_until_ts = 0.0
         self.lock_initial_hp_ratio = mob.hp_ratio_est
-        self.combat_engaged = self._has_active_combat_hp_bar(frame) or (
+        has_bar = self._has_active_combat_hp_bar(frame)
+        self.saw_active_hp_bar = has_bar
+        self.combat_engaged = has_bar or (
             mob.hp_ratio_est is not None and mob.hp_ratio_est < 0.96
         )
         if self.combat_engaged:
@@ -278,16 +304,18 @@ class DrillCombatController:
         now = frame.timestamp
         d_cfg = self.cfg.drill
         is_hd = self.cfg.screen_width >= 1400
-        point_blank_gap = float(d_cfg.get("point_blank_gap_px", 18.0 if is_hd else 22.0))
+        point_blank_gap = float(d_cfg.get("point_blank_gap_px", 8.0 if is_hd else 22.0))
         keep_gap = float(d_cfg.get("engaged_keep_gap_px", 95.0 if is_hd else 60.0))
-        first_hit_timeout = float(d_cfg.get("first_hit_confirm_sec", 0.85))
-        reclose_advance_sec = float(d_cfg.get("reclose_advance_sec", 0.55))
+        first_hit_timeout = float(d_cfg.get("first_hit_confirm_sec", 0.80))
+        reclose_advance_sec = float(d_cfg.get("reclose_advance_sec", 0.95))
         max_unengaged_pushes = int(d_cfg.get("max_unengaged_pushes", 3))
+        hp_gone_confirm_sec = float(d_cfg.get("hp_bar_gone_confirm_sec", 0.65))
+        max_walk_dx = int(d_cfg.get("close_in_max_walk_dx", 28 if is_hd else 65))
         close_in_timeout = float(d_cfg.get("close_in_timeout_sec", 7.0))
         max_lock_sec = float(d_cfg.get("max_drill_lock_sec", 25.0))
         post_kill_wait = float(d_cfg.get("post_kill_wait_sec", 0.55 if is_hd else 1.2))
         cx_mid = self.cfg.screen_width * 0.5
-        engage_aim_err = float(d_cfg.get("engage_max_aim_err_px", 150.0 if is_hd else 75.0))
+        engage_aim_err = float(d_cfg.get("engage_max_aim_err_px", 115.0 if is_hd else 75.0))
         rear_turn_mag = int(d_cfg.get("rear_turn_yaw_px", 140 if is_hd else 155))
 
         # Phase 1: CHASE (smooth HoldKey W + calibrated aim + instant point-blank intercept)
@@ -397,7 +425,7 @@ class DrillCombatController:
                 self._shift_on_camera_yaw(dx)
                 acts.append(MouseLookIntent(dx=dx, dy=0, steps=6, reason=f"drill_aim_mob#{mob.track_id}"))
 
-            if abs(dx) <= 65:
+            if abs(dx) <= max_walk_dx:
                 if not self.holding_close_w:
                     self.holding_close_w = True
                     acts.append(HoldKeyIntent(key="w", hold=True, reason=f"drill_hold_w gap={int(gap_pb)}"))
@@ -414,6 +442,7 @@ class DrillCombatController:
 
             if active_hp_bar:
                 self.combat_engaged = True
+                self.saw_active_hp_bar = True
                 self.unengaged_pushes = 0
                 self.last_hit_confirm_ts = now
 
@@ -429,10 +458,27 @@ class DrillCombatController:
                         self.unengaged_pushes = 0
                         self.last_hit_confirm_ts = now
 
+            # Fast kill confirm: once our HP bar appeared and later vanished with no locked target remaining
+            if (
+                self.saw_active_hp_bar
+                and not active_hp_bar
+                and mob is None
+                and (now - self.last_hit_confirm_ts) >= hp_gone_confirm_sec
+            ):
+                self.total_kills += 1
+                self.phase = DrillPhase.SCAN_360
+                self.locked_mob_id = None
+                self.combat_engaged = False
+                self.saw_active_hp_bar = False
+                self.unengaged_pushes = 0
+                self.force_advance_until_ts = 0.0
+                return move_stop + self.set_drill(False, "drill_mob_killed_hp_gone")
+
             if elapsed >= max_lock_sec:
                 self.phase = DrillPhase.SCAN_360
                 self.locked_mob_id = None
                 self.combat_engaged = False
+                self.saw_active_hp_bar = False
                 self.unengaged_pushes = 0
                 return move_stop + self.set_drill(False, "drill_max_lock_timeout")
 
@@ -467,7 +513,7 @@ class DrillCombatController:
                             reclose_acts.append(
                                 MouseLookIntent(dx=dx_push, dy=0, steps=6, reason=f"drill_aim_mob#{mob.track_id}")
                             )
-                        if abs(dx_push) <= 65:
+                        if abs(dx_push) <= max_walk_dx:
                             self.holding_close_w = True
                             reclose_acts.append(
                                 HoldKeyIntent(key="w", hold=True, reason=f"drill_reclose_hold_w#{self.unengaged_pushes}")
@@ -487,14 +533,15 @@ class DrillCombatController:
                         ]
                 return move_stop + self.set_drill(True, "keep_drill_constant")
 
-            # Mob stepped beyond keep_gap -> wait 1.2s, then seamlessly resume Hold-W chase
+            # Mob stepped beyond keep_gap -> wait 0.75s, then seamlessly resume Hold-W chase
             if mob is not None:
                 self.missing_since_ts = None
                 if self.out_of_melee_since_ts is None:
                     self.out_of_melee_since_ts = now
-                if (now - self.out_of_melee_since_ts) >= 1.2:
+                if (now - self.out_of_melee_since_ts) >= 0.75:
                     self.phase = DrillPhase.AIM_AND_CLOSE_IN
                     self.combat_engaged = False
+                    self.saw_active_hp_bar = False
                     self.lock_started_ts = now
                     return move_stop + self.set_drill(False, "resume_chase_mob_out_of_range")
                 return move_stop + self.set_drill(True, "keep_drill_confirming_range")
@@ -507,6 +554,7 @@ class DrillCombatController:
                 self.phase = DrillPhase.SCAN_360
                 self.locked_mob_id = None
                 self.combat_engaged = False
+                self.saw_active_hp_bar = False
                 self.unengaged_pushes = 0
                 self.force_advance_until_ts = 0.0
                 return move_stop + self.set_drill(False, "drill_mob_killed_no_loot")

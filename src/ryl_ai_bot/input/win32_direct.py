@@ -313,6 +313,10 @@ class Win32DirectInputDriver:
         else:
             self._held_buttons.discard(name)
 
+    def is_drill_running(self) -> bool:
+        """True when the native Drill worker event is currently armed and active."""
+        return self._drill_event.is_set() and not self._stop_event.is_set() and not self.killed_by_hotkey
+
     def _drill_worker(self) -> None:
         """Dedicated 1ms-aligned Space -> gap_ms -> Left-Click macro loop with 3.0s dead-man guard."""
         if not self.dry_run:
@@ -332,20 +336,32 @@ class Win32DirectInputDriver:
             if not self._focused_cached:
                 self._drill_event.clear()
                 continue
-
-            _send_scancode_event(SCANCODES["space"], key_up=False)
-            self._sleep_ms(self._drill_key_hold_ms)
-            _send_scancode_event(SCANCODES["space"], key_up=True)
-            if not self._drill_event.is_set() or not self._focused_cached:
+            # Avoid interleaving Space/LMB mid-execution of HoldKey / MouseLook / Click on _io_lock
+            if not self._io_lock.acquire(blocking=False):
+                self._sleep_ms(3.0)
                 continue
+            try:
+                if not self._drill_event.is_set() or not self._focused_cached or self._stop_event.is_set() or self.killed_by_hotkey:
+                    continue
+                _send_scancode_event(SCANCODES["space"], key_up=False)
+                try:
+                    self._sleep_ms(self._drill_key_hold_ms)
+                finally:
+                    _send_scancode_event(SCANCODES["space"], key_up=True)
+                if not self._drill_event.is_set() or not self._focused_cached:
+                    continue
 
-            self._sleep_ms(float(self._drill_gap_ms))
-            if not self._drill_event.is_set() or not self._focused_cached:
-                continue
+                self._sleep_ms(float(self._drill_gap_ms))
+                if not self._drill_event.is_set() or not self._focused_cached:
+                    continue
 
-            _send_mouse_event(MOUSEEVENTF_LEFTDOWN)
-            self._sleep_ms(self._drill_key_hold_ms)
-            _send_mouse_event(MOUSEEVENTF_LEFTUP)
+                _send_mouse_event(MOUSEEVENTF_LEFTDOWN)
+                try:
+                    self._sleep_ms(self._drill_key_hold_ms)
+                finally:
+                    _send_mouse_event(MOUSEEVENTF_LEFTUP)
+            finally:
+                self._io_lock.release()
 
             self._sleep_ms(float(self._drill_cycle_rest_ms))
 
