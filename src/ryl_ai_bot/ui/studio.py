@@ -1,8 +1,8 @@
-"""Vikings AI Studio: unified compact Tk control deck (Gold 800 / Archer 800 / Drill 1080).
+"""Vikings AI Studio: unified compact Tk control deck + CAPTURE F8 (Gold 800 / Archer 800 / Drill 1080).
 
-Pure stdlib (tkinter + ctypes). One app & one launcher (Start_Bot_UI.bat) switches cleanly between
-all 3 bot profiles via top tabs; the engine runs in a worker thread while this module polls
-TelemetryBus snapshots twice per second.
+Pure stdlib (tkinter + ctypes + cv2 on capture). One app & one launcher (Start_Bot_UI.bat) switches
+cleanly between all 3 bot profiles via top tabs; the engine runs in a worker thread while this
+module polls TelemetryBus snapshots twice per second.
 """
 
 from __future__ import annotations
@@ -15,6 +15,8 @@ import tkinter as tk
 
 from ryl_ai_bot.config import BotConfig, load_config
 from ryl_ai_bot.db.database import BotDatabase
+from ryl_ai_bot.perception.capture import FrameCapture, WindowGuard
+from ryl_ai_bot.runtime.safety import HotkeyPoller, beep_cue
 from ryl_ai_bot.ui.telemetry import PIPELINE_STEPS, BusLogHandler, TelemetryBus, TelemetrySnapshot
 from ryl_ai_bot.ui.win32_shield import apply_no_focus_capture_shield, toplevel_hwnd
 
@@ -41,6 +43,26 @@ PROFILES: list[tuple[str, str, str, str]] = [
     ("drill", "DRILL 1080", "config/drill_1920x1080.yaml", COPPER),
 ]
 PROFILE_MAP: dict[str, tuple[str, str, str]] = {k: (lbl, path, col) for k, lbl, path, col in PROFILES}
+
+ARCHER_CAPTURE_CATEGORIES: list[tuple[str, str]] = [
+    ("W1_mobs", "Elepan & Dark Knight Robber (depan/samping/jauh/dekat)"),
+    ("W2_combat_drop", "Saat menembak: HP bar hijau, damage, & chat EXP"),
+    ("W6_ideal_pov", "Kamera datar ideal (horison sepertiga atas)"),
+    ("W6_sky_too_low", "Kamera terlalu mendongak (langit dominan)"),
+    ("W6_ground_too_high", "Kamera terlalu menunduk (tanah dominan)"),
+]
+
+DEFAULT_CAPTURE_CATEGORIES: list[tuple[str, str]] = [
+    ("W1_mobs", "Monster spot farming (berbagai arah & jarak)"),
+    ("W2_combat_drop", "Pertarungan aktif + HP bar monster"),
+    ("W6_ideal_pov", "Kamera datar ideal (horison sepertiga atas)"),
+    ("W6_sky_too_low", "Kamera terlalu mendongak (langit dominan)"),
+    ("W6_ground_too_high", "Kamera terlalu menunduk (tanah dominan)"),
+]
+
+
+def capture_categories_for_mode(bot_mode: str) -> list[tuple[str, str]]:
+    return ARCHER_CAPTURE_CATEGORIES if bot_mode == "archer_solo" else DEFAULT_CAPTURE_CATEGORIES
 
 
 def profile_key_for_config(cfg: BotConfig) -> str:
@@ -83,6 +105,26 @@ class StudioApp:
         self._pipeline_drawn: tuple[str, int, bool] | None = None
         self._shield_ok = True
 
+        # Idle dataset capture (F8 1x snap, F9 0.8s burst; focused strictly on kill-only mobs/POV on Archer)
+        self.capture_categories = capture_categories_for_mode(cfg.bot_mode)
+        self._cat_idx = 0
+        self._burst_on = False
+        self._last_burst_ts = 0.0
+        self._capture_count = 0
+        self._cap_screen: FrameCapture | None = None
+        self._cap_screen_wh: tuple[int, int] | None = None
+        self._cap_guard = WindowGuard(
+            process_aliases=list(cfg.vm_display.get("process_aliases", [])),
+            title_aliases=list(cfg.vm_display.get("title_aliases", [])),
+        )
+        self._idle_hotkeys = HotkeyPoller(
+            {
+                "capture": str(cfg.safety.get("capture_key", "F8")),
+                "burst": str(cfg.safety.get("pause_toggle", "F9")),
+            },
+            start_background=False,
+        )
+
         logging.getLogger().addHandler(BusLogHandler(self.bus))
 
         self.root = tk.Tk()
@@ -97,12 +139,14 @@ class StudioApp:
         self._build_profile_bar()
         self._build_tabs()
         self._build_deck()
+        self._build_capture_tab()
         self._build_history()
         self._build_mini()
         self._apply_profile_theme()
         self._show_tab("deck")
         self._alive_ui = True
         self._tick_after_id = self.root.after(300, self._tick)
+        self._cap_after_id = self.root.after(80, self._idle_capture_tick)
 
     # ---------------------------------------------------------------- helpers
     def _btn(self, parent: tk.Widget, text: str, color: str, cmd) -> tk.Button:
@@ -160,6 +204,17 @@ class StudioApp:
         self.is_drill = new_cfg.bot_mode == "drill"
         self.is_archer = new_cfg.bot_mode == "archer_solo"
         self.accent = PROFILE_MAP[key][2]
+        self.capture_categories = capture_categories_for_mode(new_cfg.bot_mode)
+        self._cat_idx = 0
+        self._burst_on = False
+        if self._cap_screen is not None:
+            self._cap_screen.close()
+            self._cap_screen = None
+            self._cap_screen_wh = None
+        self._cap_guard = WindowGuard(
+            process_aliases=list(new_cfg.vm_display.get("process_aliases", [])),
+            title_aliases=list(new_cfg.vm_display.get("title_aliases", [])),
+        )
         self._last_hist_ts = 0.0
         self._pipeline_drawn = None
         self._apply_profile_theme()
@@ -186,12 +241,20 @@ class StudioApp:
         self.btn_repair.configure(fg=self.accent, highlightbackground=self.accent)
         for b in (self.btn_start, self.btn_pause, self.btn_stop):
             b.configure(highlightbackground=self.accent)
+        self.cap_top.configure(highlightbackground=self.accent)
+        self.lbl_cap_target.configure(fg=self.accent)
+        for b in self._cap_accent_btns:
+            b.configure(highlightbackground=self.accent)
+        self.btn_cap_mini.configure(fg=self.accent)
+        self._update_capture_labels()
         self.hist_text.tag_configure("head", foreground=self.accent)
         self.mini.configure(highlightbackground=self.accent)
         self.mini_repair_btn.configure(fg=self.accent)
         for k, lb in self.tab_labels.items():
-            is_active = (k == "deck" and self.deck.winfo_ismapped()) or (
-                k == "history" and self.history.winfo_ismapped()
+            is_active = (
+                (k == "deck" and self.deck.winfo_ismapped())
+                or (k == "capture" and self.cap_tab.winfo_ismapped())
+                or (k == "history" and self.history.winfo_ismapped())
             )
             lb.configure(fg=self.accent if is_active else MUTED)
         self._draw_pipeline(4, False)
@@ -222,7 +285,7 @@ class StudioApp:
         bar = tk.Frame(self.root, bg=BG)
         bar.pack(fill="x", padx=8, pady=(5, 0))
         self.tab_labels: dict[str, tk.Label] = {}
-        for key, title in (("deck", "COMMAND DECK"), ("history", "HISTORY")):
+        for key, title in (("deck", "COMMAND DECK"), ("capture", "CAPTURE F8"), ("history", "HISTORY")):
             lb = tk.Label(bar, text=title, bg=BG, fg=MUTED, font=(MONO, 9, "bold"), cursor="hand2", padx=8)
             lb.pack(side="left")
             lb.bind("<Button-1>", lambda _e, k=key: self._show_tab(k))
@@ -303,6 +366,60 @@ class StudioApp:
         self.log.pack(fill="both", expand=True, pady=(3, 6))
         self.log.configure(state="disabled")
 
+    def _build_capture_tab(self) -> None:
+        self.cap_tab = tk.Frame(self.body, bg=BG)
+
+        self.cap_top = tk.Frame(self.cap_tab, bg=PANEL, highlightthickness=1, highlightbackground=self.accent)
+        self.cap_top.pack(fill="x", pady=(2, 6))
+        self.lbl_cap_target = tk.Label(self.cap_top, text="", bg=PANEL, fg=self.accent, font=(MONO, 8, "bold"))
+        self.lbl_cap_target.pack(anchor="w", padx=8, pady=(5, 2))
+        tk.Label(
+            self.cap_top,
+            text="IDLE: [F8] foto 1x | [F9] Burst 0.8s (hanya saat jendela game fokus)",
+            bg=PANEL,
+            fg=MUTED,
+            font=(MONO, 8),
+        ).pack(anchor="w", padx=8, pady=(0, 5))
+
+        nav = tk.Frame(self.cap_tab, bg=PANEL, highlightthickness=1, highlightbackground="#3a3320")
+        nav.pack(fill="x", pady=4)
+        btn_prev = self._btn(nav, " < ", TEXT, lambda: self.cycle_category(-1))
+        btn_prev.pack(side="left", padx=6, pady=8, ipady=2)
+        mid = tk.Frame(nav, bg=PANEL)
+        mid.pack(side="left", fill="x", expand=True, padx=4, pady=4)
+        self.lbl_cap_cat = tk.Label(mid, text="", bg=PANEL, fg=TEXT, font=(MONO, 10, "bold"), anchor="w")
+        self.lbl_cap_cat.pack(fill="x")
+        self.lbl_cap_hint = tk.Label(mid, text="", bg=PANEL, fg=MUTED, font=(MONO, 8), anchor="w")
+        self.lbl_cap_hint.pack(fill="x")
+        self.lbl_cap_count = tk.Label(nav, text="0 PNG", bg=PANEL, fg=GREEN, font=(MONO, 9, "bold"), padx=8)
+        self.lbl_cap_count.pack(side="right")
+        btn_next = self._btn(nav, " > ", TEXT, lambda: self.cycle_category(1))
+        btn_next.pack(side="right", padx=6, pady=8, ipady=2)
+
+        btns = tk.Frame(self.cap_tab, bg=BG)
+        btns.pack(fill="x", pady=6)
+        btn_snap = self._btn(btns, "SNAP F8 (1x)", GREEN, lambda: self.capture_dataset_frame(require_focus=False))
+        btn_snap.pack(side="left", expand=True, fill="x", padx=2, ipady=6)
+        self.btn_cap_burst = self._btn(btns, "BURST F9: OFF", AMBER, self.toggle_burst_capture)
+        self.btn_cap_burst.pack(side="left", expand=True, fill="x", padx=2, ipady=6)
+        self.btn_cap_mini = self._btn(btns, "MINI-BAR CAPTURE", self.accent, self.collapse)
+        self.btn_cap_mini.pack(side="left", expand=True, fill="x", padx=2, ipady=6)
+        self._cap_accent_btns = [btn_prev, btn_next, btn_snap, self.btn_cap_burst, self.btn_cap_mini]
+
+        self.lbl_cap_last = tk.Label(
+            self.cap_tab,
+            text="Belum ada foto diambil sesi ini.",
+            bg="#0c0d11",
+            fg="#b9c4b0",
+            font=(MONO, 8),
+            anchor="w",
+            padx=8,
+            pady=6,
+            highlightthickness=1,
+            highlightbackground="#3a3320",
+        )
+        self.lbl_cap_last.pack(fill="x", pady=4)
+
     def _build_history(self) -> None:
         self.history = tk.Frame(self.body, bg=BG)
         self.hist_text = tk.Text(
@@ -333,6 +450,7 @@ class StudioApp:
         self.mini_lbl = tk.Label(self.mini, text="IDLE", bg=PANEL, fg=TEXT, font=(MONO, 8, "bold"))
         self.mini_lbl.pack(side="left")
 
+        self.mini_run_btns = tk.Frame(self.mini, bg=PANEL)
         for text, color, cmd in (
             ("+", TEXT, self.expand),
             ("X", RED, self.on_stop),
@@ -340,7 +458,7 @@ class StudioApp:
             ("II", AMBER, self.on_pause),
         ):
             btn = tk.Button(
-                self.mini,
+                self.mini_run_btns,
                 text=text,
                 command=cmd,
                 bg=PANEL,
@@ -355,15 +473,116 @@ class StudioApp:
             btn.pack(side="right", padx=1)
             if text == "F7":
                 self.mini_repair_btn = btn
+
+        self.mini_cap_btns = tk.Frame(self.mini, bg=PANEL)
+        for text, color, cmd in (
+            ("+", TEXT, self.expand),
+            ("B9", AMBER, self.toggle_burst_capture),
+            ("F8", GREEN, lambda: self.capture_dataset_frame(require_focus=False)),
+            (">", TEXT, lambda: self.cycle_category(1)),
+            ("<", TEXT, lambda: self.cycle_category(-1)),
+        ):
+            tk.Button(
+                self.mini_cap_btns,
+                text=text,
+                command=cmd,
+                bg=PANEL,
+                fg=color,
+                activebackground="#272a35",
+                relief="flat",
+                bd=0,
+                width=3,
+                font=(MONO, 8, "bold"),
+                cursor="hand2",
+            ).pack(side="right", padx=1)
+        self.mini_cap_btns.pack(side="right")
         self.mini.withdraw()
 
-    # ---------------------------------------------------------------- tabs
+    # ---------------------------------------------------------------- tabs / capture
+    @property
+    def current_category(self) -> tuple[str, str]:
+        return self.capture_categories[self._cat_idx % len(self.capture_categories)]
+
+    def capture_base_dir(self) -> Path:
+        fallback = (
+            "dataset/raw_archer_elepan_800x600"
+            if self.is_archer
+            else f"dataset/raw_{self.cfg.screen_width}x{self.cfg.screen_height}"
+        )
+        return Path(self.cfg.database.get("dataset_capture_dir", fallback))
+
+    def count_category_files(self, cat_name: str) -> int:
+        d = self.capture_base_dir() / cat_name
+        return len(list(d.glob("*.png"))) if d.exists() else 0
+
+    def _update_capture_labels(self) -> None:
+        cat_name, hint = self.current_category
+        cnt = self.count_category_files(cat_name)
+        self.lbl_cap_target.configure(
+            text=f"TARGET {self.cfg.screen_width}x{self.cfg.screen_height}  ->  {self.capture_base_dir()}"
+        )
+        self.lbl_cap_cat.configure(text=cat_name)
+        self.lbl_cap_hint.configure(text=hint)
+        self.lbl_cap_count.configure(text=f"{cnt} PNG")
+        self.btn_cap_burst.configure(
+            text="BURST F9: ON" if self._burst_on else "BURST F9: OFF",
+            fg=RED if self._burst_on else AMBER,
+        )
+
+    def cycle_category(self, delta: int) -> None:
+        self._cat_idx = (self._cat_idx + delta) % len(self.capture_categories)
+        self._update_capture_labels()
+
+    def toggle_burst_capture(self) -> None:
+        if self.running:
+            return
+        self._burst_on = not self._burst_on
+        self._last_burst_ts = time.monotonic()
+        beep_cue(990 if self._burst_on else 600, 75)
+        self._update_capture_labels()
+
+    def capture_dataset_frame(
+        self,
+        bgr=None,
+        category: str | None = None,
+        require_focus: bool = True,
+    ) -> Path | None:
+        """Capture one frame at configured profile resolution into dataset_capture_dir/<category>/."""
+        import cv2
+
+        cat_name = category or self.current_category[0]
+        if bgr is None:
+            if require_focus and not self._cap_guard.is_game_focused():
+                self.lbl_cap_last.configure(text="Skip: fokuskan jendela game dulu sebelum tekan F8.")
+                return None
+            target_wh = (self.cfg.screen_width, self.cfg.screen_height)
+            if self._cap_screen is None or self._cap_screen_wh != target_wh:
+                if self._cap_screen is not None:
+                    self._cap_screen.close()
+                self._cap_screen = FrameCapture(target_wh[0], target_wh[1])
+                self._cap_screen_wh = target_wh
+            origin = self._cap_guard.get_client_origin() if self._cap_guard.is_game_focused() else (0, 0)
+            bgr = self._cap_screen.grab_region(origin[0], origin[1]).bgr
+        out_dir = self.capture_base_dir() / cat_name
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / f"{cat_name}_{int(time.time() * 1000)}.png"
+        cv2.imwrite(str(out_path), bgr)
+        self._capture_count += 1
+        self.lbl_cap_last.configure(text=f"[{self._capture_count}] Tersimpan: {cat_name}/{out_path.name}")
+        self._update_capture_labels()
+        self.bus.push_log(f"{time.strftime('%H:%M:%S')} [CAP] {cat_name}/{out_path.name}")
+        return out_path
+
     def _show_tab(self, key: str) -> None:
         for k, lb in self.tab_labels.items():
             lb.configure(fg=self.accent if k == key else MUTED)
         self.deck.pack_forget()
+        self.cap_tab.pack_forget()
         self.history.pack_forget()
-        if key == "history":
+        if key == "capture":
+            self.cap_tab.pack(fill="both", expand=True)
+            self._update_capture_labels()
+        elif key == "history":
             self.history.pack(fill="both", expand=True)
             self._last_hist_ts = 0.0
             self._refresh_history()
@@ -394,6 +613,8 @@ class StudioApp:
             return
         from ryl_ai_bot.runtime.engine import BotRuntimeEngine
 
+        self._burst_on = False
+        self._update_capture_labels()
         live = bool(self.var_live.get())
         self.engine = BotRuntimeEngine(cfg=self.cfg, live=live)
         self.engine.telemetry = self.bus
@@ -423,18 +644,43 @@ class StudioApp:
 
     def on_close(self) -> None:
         self._alive_ui = False
-        aid = getattr(self, "_tick_after_id", None)
-        if aid:
-            try:
-                self.root.after_cancel(aid)
-            except Exception:
-                pass
+        for attr in ("_tick_after_id", "_cap_after_id"):
+            aid = getattr(self, attr, None)
+            if aid:
+                try:
+                    self.root.after_cancel(aid)
+                except Exception:
+                    pass
+        self._idle_hotkeys.close()
+        if self._cap_screen is not None:
+            self._cap_screen.close()
+            self._cap_screen = None
         self.on_stop()
         if self.thread is not None:
             self.thread.join(timeout=3.0)
         if self._hist_db is not None:
             self._hist_db.close()
         self.root.destroy()
+
+    def _idle_capture_tick(self) -> None:
+        if not getattr(self, "_alive_ui", True):
+            return
+        try:
+            if not self.running:
+                triggers = self._idle_hotkeys.poll_triggered()
+                if "burst" in triggers:
+                    self.toggle_burst_capture()
+                if "capture" in triggers:
+                    saved = self.capture_dataset_frame(require_focus=True)
+                    if saved is not None:
+                        beep_cue(1320, 60)
+                if self._burst_on and (time.monotonic() - self._last_burst_ts) >= 0.8:
+                    self._last_burst_ts = time.monotonic()
+                    self.capture_dataset_frame(require_focus=True)
+        except Exception:
+            logger.exception("Idle capture tick error")
+        if getattr(self, "_alive_ui", True):
+            self._cap_after_id = self.root.after(80, self._idle_capture_tick)
 
     def _tick(self) -> None:
         if not getattr(self, "_alive_ui", True):
@@ -514,9 +760,15 @@ class StudioApp:
 
         self.mini_led.itemconfigure(self.mini_dot, fill=color)
         if alive:
+            self.mini_cap_btns.pack_forget()
+            self.mini_run_btns.pack(side="right")
             self.mini_lbl.configure(text=f"{'PAUSE' if snap.paused else snap.state[:12]} K:{snap.kills} R:{int(snap.maint_in_min)}m")
         else:
-            self.mini_lbl.configure(text=f"{PROFILE_MAP[self.profile_key][0]} IDLE")
+            self.mini_run_btns.pack_forget()
+            self.mini_cap_btns.pack(side="right")
+            cat_name, _ = self.current_category
+            tag = "B9" if self._burst_on else "CAP"
+            self.mini_lbl.configure(text=f"{tag} {cat_name[:10]} ({self.count_category_files(cat_name)})")
 
         if self.deck.winfo_ismapped():
             self._set_text(self.log, self.bus.tail_logs(6))

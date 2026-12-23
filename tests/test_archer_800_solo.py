@@ -262,11 +262,14 @@ def test_archer_hfsm_weather_buff_heal_same_tick_relock_and_drift_hysteresis(tmp
 
 
 def test_ui_archer_profile_teal_accent_and_capture_dir(tmp_path: Path):
+    import numpy as np
+
     tk = pytest.importorskip("tkinter")
     from ryl_ai_bot.ui import studio
 
     cfg = load_config("config/archer_800x600.yaml")
     cfg.raw["database"]["path"] = str(tmp_path / "archer_ui.sqlite3")
+    cfg.raw["database"]["dataset_capture_dir"] = str(tmp_path / "archer_cap")
     try:
         app = studio.StudioApp(cfg, live=False)
     except tk.TclError:
@@ -276,8 +279,18 @@ def test_ui_archer_profile_teal_accent_and_capture_dir(tmp_path: Path):
         assert app.is_drill is False
         assert app.accent == studio.TEAL
         assert "ARCHER" in app.root.title()
-        assert list(app.tab_labels.keys()) == ["deck", "history"]
+        assert list(app.tab_labels.keys()) == ["deck", "capture", "history"]
         assert list(app.profile_btns.keys()) == ["gold", "archer", "drill"]
+        cat_names = [c for c, _ in app.capture_categories]
+        assert "W1_mobs" in cat_names and "W2_combat_drop" in cat_names
+        assert not any("gold" in c or "npc" in c or "loot" in c for c in cat_names)
+        assert load_config("config/archer_800x600.yaml").database["dataset_capture_dir"] == "dataset/raw_archer_elepan_800x600"
+
+        saved = app.capture_dataset_frame(bgr=np.zeros((600, 800, 3), dtype=np.uint8), require_focus=False)
+        assert saved is not None and saved.exists() and saved.parent.name == "W1_mobs"
+        assert app.count_category_files("W1_mobs") == 1
+        app._cap_guard.is_game_focused = lambda: False  # type: ignore[method-assign]
+        assert app.capture_dataset_frame(require_focus=True) is None
     finally:
         app.on_close()
 

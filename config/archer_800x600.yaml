@@ -16,7 +16,7 @@ vm_display:
 database:
   path: "data/archer_state.sqlite3"
   hard_negative_dir: "dataset/hard_negatives_archer"
-  dataset_capture_dir: "dataset/raw_archer_800x600"
+  dataset_capture_dir: "dataset/raw_archer_elepan_800x600"
 
 models:
   yolo_world:

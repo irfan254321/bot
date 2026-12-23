@@ -280,7 +280,7 @@ def test_ui_capture_tab_saves_1080p_and_drill_profile_accent(tmp_path: Path):
     except tk.TclError:
         pytest.skip("no display available for Tk")
     try:
-        assert list(app.tab_labels.keys()) == ["deck", "history"]
+        assert list(app.tab_labels.keys()) == ["deck", "capture", "history"]
         assert app.profile_key == "gold" and app.accent == studio.GOLD
         assert app.switch_profile("drill") is True
         assert app.is_drill is True and app.accent == studio.COPPER
