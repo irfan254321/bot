@@ -134,3 +134,39 @@ def test_background_f10_kill_switch_latches_brief_tap_and_halts_ahk_instantly(tm
         assert engine.driver.execute(ClickIntent(x=400, y=260, reason="post_kill_blocked")) is False
     finally:
         db.close()
+
+
+def test_boot_calibrate_coords_unread_logs_diagnostic_and_detects_shift(tmp_path: Path, caplog):
+    import logging
+    import cv2
+
+    from ryl_ai_bot.perception.hud_reader import OpenVinoHudOcr
+
+    # 1. Missing model warns once cleanly instead of returning silent False
+    missing_ocr = OpenVinoHudOcr(model_path=tmp_path / "nope.onnx")
+    with caplog.at_level(logging.WARNING):
+        assert missing_ocr.try_load() is False
+        assert "HUD OCR model missing" in caplog.text
+        assert "model_missing=" in missing_ocr.debug_coords_read(np.full((600, 800, 3), 80, dtype=np.uint8))
+
+    # 2. Real 800x600 frame shifted down by +16px triggers shift diagnostic in debug_coords_read
+    sample = sorted(Path("dataset/raw_800x600/W4_npc_and_obstacles").glob("*.png"))[0]
+    im = cv2.imread(str(sample))
+    shifted = np.full_like(im, 40)
+    shifted[16:, :] = im[:-16, :]
+
+    cfg = load_config("config/bot_800x600.yaml")
+    cfg.raw["database"]["hard_negative_dir"] = str(tmp_path / "hn_boot")
+    db = BotDatabase(tmp_path / "boot_diag.sqlite3")
+    try:
+        engine = BotRuntimeEngine(cfg=cfg, db=db, live=False)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            engine.step_once(shifted, now=50.0, client_origin=(10, 30))
+        assert "BOOT_CALIBRATE menunggu coords" in caplog.text
+        assert "origin=(10, 30)" in caplog.text
+        assert "shifted_dy=+16->" in caplog.text
+        hn_files = list((tmp_path / "hn_boot").glob("hn_*_BOOT_CALIBRATE_coords_unread.png"))
+        assert len(hn_files) == 1
+    finally:
+        db.close()

@@ -71,6 +71,7 @@ class BotRuntimeEngine:
         self._last_drill_ui_check_ts = -999.0
         self._last_heartbeat_ts = -999.0
         self._last_focus_log_ts = -999.0
+        self._last_boot_diag_ts = -999.0
         self._had_focus = False
         self._pause_lock = threading.Lock()
         self._pause_toggled_by_callback = False
@@ -236,6 +237,7 @@ class BotRuntimeEngine:
         ):
             return
         if frame.coords is None and self.hfsm.state in (
+            BotState.BOOT_CALIBRATE,
             BotState.FARM_MOUSE,
             BotState.TRAVEL_WASD_TO_SPOT,
             BotState.LEASH_RETURN_WASD,
@@ -327,6 +329,15 @@ class BotRuntimeEngine:
         if callable(drill_alive_fn) and getattr(self.hfsm.farm, "drill_active", False) and not drill_alive_fn():
             self.hfsm.farm.drill_active = False
         self._check_and_log_hard_negatives(bgr, frame)
+        if self.hfsm.state == BotState.BOOT_CALIBRATE and frame.coords is None and (now - self._last_boot_diag_ts) >= 6.0:
+            self._last_boot_diag_ts = now
+            logger.warning(
+                "BOOT_CALIBRATE menunggu coords: origin=%s luma=%.1f ui=%d | %s",
+                client_origin,
+                frame.mean_luma,
+                len(frame.ui_detections),
+                self.perception.hud_ocr.debug_coords_read(bgr),
+            )
         prev_state = self.hfsm.state
         intents = self.hfsm.step(frame)
         if self.hfsm.state != prev_state:

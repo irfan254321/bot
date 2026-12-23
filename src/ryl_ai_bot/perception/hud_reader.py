@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import logging
 import re
 
 import time
@@ -11,6 +12,8 @@ import numpy as np
 
 from ryl_ai_bot.models import BBox, CoordReading, Detection, GoldReading
 from ryl_ai_bot.perception.openvino_yolo import decode_yolo11_output, letterbox_pad
+
+logger = logging.getLogger(__name__)
 
 DIGIT_CLASSES: list[str] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ","]
 
@@ -156,20 +159,24 @@ class OpenVinoHudOcr:
         self.min_confidence = float(min_confidence)
         self.threads = max(1, int(threads))
         self._compiled = None
+        self._warned_missing_model: bool = False
         self.kalman = CoordKalman2D()
 
     def try_load(self) -> bool:
         if self._compiled is not None:
             return True
         if not self.model_path.exists():
+            if not self._warned_missing_model:
+                self._warned_missing_model = True
+                logger.warning("HUD OCR model missing: %s", self.model_path)
             return False
         from ryl_ai_bot.perception.model_runner import CompiledModelRunner
 
         self._compiled = CompiledModelRunner(self.model_path, threads=self.threads)
         return True
 
-    def _detect_digits(self, roi_bgr: np.ndarray) -> list[Detection]:
-        if not self.try_load():
+    def _detect_digits(self, roi_bgr: np.ndarray, conf_threshold: float | None = None) -> list[Detection]:
+        if not self.try_load() or roi_bgr.size == 0:
             return []
         import cv2
 
@@ -188,7 +195,7 @@ class OpenVinoHudOcr:
             scale=scale,
             pad_xy=pad_xy,
             orig_wh=(up_w, up_h),
-            conf_threshold=self.min_confidence,
+            conf_threshold=self.min_confidence if conf_threshold is None else float(conf_threshold),
             iou_threshold=0.35,
         )
 
@@ -197,6 +204,32 @@ class OpenVinoHudOcr:
         crop = bgr[y1:y2, x1:x2]
         raw = parse_coord_tokens(self._detect_digits(crop))
         return self.kalman.update(raw, now)
+
+    def debug_coords_read(self, bgr: np.ndarray) -> str:
+        """Compact diagnostic summary when coords stay None (only called on throttled warnings)."""
+        fh, fw = bgr.shape[:2]
+        if not self.try_load():
+            return f"frame={fw}x{fh} model_missing={self.model_path}"
+        backend = getattr(self._compiled, "backend", "?")
+        x1, y1, x2, y2 = self.coords_roi
+        crop = bgr[max(0, y1) : min(fh, y2), max(0, x1) : min(fw, x2)]
+        roi_luma = float(crop.mean()) if crop.size else 0.0
+        low_dets = sorted(self._detect_digits(crop, conf_threshold=0.25), key=lambda d: d.bbox.cx)
+        tokens = "".join(d.label for d in low_dets)
+        min_c = min((d.confidence for d in low_dets), default=0.0)
+        shift_hit = ""
+        for dy in (-24, -16, -8, 8, 16, 24, 32):
+            sy1, sy2 = y1 + dy, y2 + dy
+            if sy1 < 0 or sy2 > fh:
+                continue
+            cand = parse_coord_tokens(self._detect_digits(bgr[sy1:sy2, max(0, x1) : min(fw, x2)]))
+            if cand is not None:
+                shift_hit = f" shifted_dy={dy:+d}->({int(cand.x)},{int(cand.y)})"
+                break
+        return (
+            f"frame={fw}x{fh} roi={self.coords_roi} roi_luma={roi_luma:.1f} "
+            f"backend={backend} low_tokens='{tokens}' min_c={min_c:.2f}{shift_hit}"
+        )
 
     def read_gold(self, bgr: np.ndarray, gold_box: BBox | None = None) -> GoldReading | None:
         if gold_box is not None:
