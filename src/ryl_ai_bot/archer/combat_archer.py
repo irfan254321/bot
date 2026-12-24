@@ -10,7 +10,7 @@ import statistics
 
 from ryl_ai_bot.config import BotConfig
 from ryl_ai_bot.input.intents import ActionIntent, ClickIntent, MmbPitchIntent, MmbYawIntent
-from ryl_ai_bot.models import Detection, PerceptionFrame, Point2D, POVClass, WorldClass
+from ryl_ai_bot.models import BBox, Detection, PerceptionFrame, Point2D, POVClass, WorldClass
 
 logger = logging.getLogger(__name__)
 
@@ -92,8 +92,15 @@ class ArcherCombatController:
         ]
 
     def _click_point(self, mob: Detection) -> tuple[int, int]:
-        y_ratio = float(self.cfg.archer.get("click_y_ratio", 0.46))
-        return (int(round(mob.bbox.cx)), int(round(mob.bbox.y1 + mob.bbox.height * y_ratio)))
+        y_ratio = float(self.cfg.archer.get("click_y_ratio", 0.36))
+        tx = int(round(mob.bbox.cx))
+        ty = int(round(mob.bbox.y1 + mob.bbox.height * y_ratio))
+        # On tall point-blank bodies overlapping the Archer, aim upper torso above feet/loot piles
+        if mob.bbox.height >= 95.0 * self.cfg.scale_y:
+            p = self._player_center()
+            if abs(tx - p.x) <= 65.0 * self.cfg.scale_x and ty > p.y - 8.0 * self.cfg.scale_y:
+                ty = int(round(max(mob.bbox.y1 + 14.0 * self.cfg.scale_y, p.y - 12.0 * self.cfg.scale_y)))
+        return (tx, ty)
 
     def _click_mob(self, mob: Detection, reason: str) -> list[ActionIntent]:
         tx, ty = self._click_point(mob)
@@ -134,7 +141,33 @@ class ArcherCombatController:
 
     @staticmethod
     def _all_mobs(frame: PerceptionFrame) -> list[Detection]:
-        return [d for d in frame.world_detections if d.label in ARCHER_MOB_LABELS]
+        """Return detected mobs plus synthesized targets for orphan high-conf HP bars (e.g. close poisoned-green mobs)."""
+        mobs = [d for d in frame.world_detections if d.label in ARCHER_MOB_LABELS]
+        for idx, bar in enumerate(frame.find_world(WorldClass.MOB_HP_BAR)):
+            if bar.confidence < 0.28 or bar.bbox.width < 18.0:
+                continue
+            has_owner = any(
+                abs(bar.bbox.cx - m.bbox.cx) <= max(62.0, m.bbox.width * 1.15)
+                and (m.bbox.y1 - 70.0) <= bar.bbox.cy <= (m.bbox.y2 + 52.0)
+                for m in mobs
+            )
+            if not has_owner:
+                synth_box = BBox(
+                    max(0.0, bar.bbox.cx - 26.0),
+                    max(0.0, bar.bbox.y2),
+                    min(float(frame.frame_width), bar.bbox.cx + 26.0),
+                    min(float(frame.frame_height), bar.bbox.y2 + 72.0),
+                )
+                mobs.append(
+                    Detection(
+                        label="elepan",
+                        confidence=bar.confidence,
+                        bbox=synth_box,
+                        track_id=-(1000 + idx),
+                        hp_ratio_est=0.5,
+                    )
+                )
+        return mobs
 
     def _resolve_locked_mob(self, frame: PerceptionFrame) -> Detection | None:
         """Anchor-first lookup: reject track_ids that ByteTracker swapped >65px onto a neighbor."""
@@ -173,7 +206,7 @@ class ArcherCombatController:
         min_horizon_h = float(self.cfg.farming.get("min_horizon_mob_height", 24.0 * self.cfg.scale_y))
         max_acq_dist = float(self.cfg.archer.get("max_acquire_dist_px", 280.0)) * self.cfg.scale_x
 
-        scored: list[tuple[int, int, float, Detection]] = []
+        scored: list[tuple[int, int, int, float, Detection]] = []
         for mob in self._all_mobs(frame):
             if mob.track_id is not None and mob.track_id in self.ignored_mob_until:
                 continue
@@ -186,12 +219,14 @@ class ArcherCombatController:
                 continue
             dist = math.hypot(cx - p.x, cy - p.y)
             has_bar = mob.hp_ratio_est is not None or self._find_locked_hp_bar(frame, mob) is not None
-            # Priority: Dark Knight Robber ALWAYS first when choosing next target (finish current Elepan first!)
+            # Range-first guard: never ignore close/attacking mobs for an out-of-range Dark Knight at screen edge!
+            # Within in-range (<= max_acq_dist or active HP bar), Dark Knight ALWAYS beats Elepan (Option B).
+            in_range = 0 if (has_bar or dist <= max_acq_dist) else 1
             species_prio = 0 if mob.label == "dark_knight" else 1
-            group = 0 if has_bar else (1 if dist <= max_acq_dist else 2)
-            scored.append((species_prio, group, dist - mob.confidence * 18.0, mob))
-        scored.sort(key=lambda item: (item[0], item[1], item[2]))
-        return [m for _, _, _, m in scored]
+            bar_prio = 0 if has_bar else 1
+            scored.append((in_range, species_prio, bar_prio, dist - mob.confidence * 18.0, mob))
+        scored.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+        return [m for _, _, _, _, m in scored]
 
     def has_engageable_target(self, frame: PerceptionFrame) -> bool:
         return bool(self._valid_mobs(frame))

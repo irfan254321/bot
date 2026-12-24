@@ -179,6 +179,7 @@ class PerceptionPipeline:
         self._stable_pov: tuple[POVClass, float] = (POVClass.UNKNOWN, 0.0)
         self._prev_exp_green_px: int | None = None
         self._prev_exp_bottom: np.ndarray | None = None
+        self._prev_exp_upper: np.ndarray | None = None
         self._prev_self_hp_ratio: float | None = None
         self._last_self_hp_drop_ts: float = -999.0
 
@@ -191,6 +192,7 @@ class PerceptionPipeline:
         self._stable_pov = (POVClass.UNKNOWN, 0.0)
         self._prev_exp_green_px = None
         self._prev_exp_bottom = None
+        self._prev_exp_upper = None
         self._prev_self_hp_ratio = None
         self._last_self_hp_drop_ts = -999.0
 
@@ -220,6 +222,19 @@ class PerceptionPipeline:
                 # Allow synthetic blank-frame unit tests that mock yolo_ui detections
                 verified_ui.append(det)
         return verified_ui
+
+    @staticmethod
+    def _cross_class_mob_nms(dets: list[Detection], iou_thr: float = 0.45) -> list[Detection]:
+        """Eliminate duplicate overlapping dark_knight + elepan detections on the same monster."""
+        species = {"dark_knight", "elepan"}
+        mobs = sorted((d for d in dets if d.label in species), key=lambda d: d.confidence, reverse=True)
+        others = [d for d in dets if d.label not in species]
+        kept: list[Detection] = []
+        for cand in mobs:
+            if any(cand.bbox.iou(ex.bbox) >= iou_thr for ex in kept):
+                continue
+            kept.append(cand)
+        return kept + others
 
     @staticmethod
     def _merge_world_and_zoom_bags(
@@ -294,7 +309,10 @@ class PerceptionPipeline:
         hud_boxes = self.cfg.hud_exclusion_boxes
         for i in range(1, num):
             x, y, w, h, _ = [int(v) for v in stats[i]]
-            if not (12 <= w <= 72 and 2 <= h <= 10) or (w / max(1, h)) < 2.2:
+            min_w = 16 if is_archer else 12
+            max_h = 6 if is_archer else 10
+            min_aspect = 3.2 if is_archer else 2.2
+            if not (min_w <= w <= 72 and 2 <= h <= max_h) or (w / max(1, h)) < min_aspect:
                 continue
             fx1 = float(rx1 + x)
             fy1 = float(ry1 + y)
@@ -308,6 +326,32 @@ class PerceptionPipeline:
                 continue
             if any(m.contains(fcx, fcy) for m in hud_boxes):
                 continue
+            if is_archer:
+                # Reject glowing poisoned-green monster arm/foot segments by requiring real RYL HP-bar framing
+                iy1, iy2, ix1, ix2 = int(fy1), int(fy2), int(fx1), int(fx2)
+                framed = False
+                if ix2 + 6 <= fw:
+                    # Unfilled right bar segment is dark navy-blue (B > R + 15) spanning >= 6px
+                    rt_seg = bgr[iy1:iy2, ix2 : min(fw, ix2 + 8)]
+                    if rt_seg.size:
+                        rt_b = rt_seg[:, :, 0].astype(np.int16)
+                        rt_r = rt_seg[:, :, 2].astype(np.int16)
+                        if int(((rt_b - rt_r) >= 15).sum()) >= 6:
+                            framed = True
+                if not framed and iy1 >= 1 and iy2 < fh:
+                    top_row = bgr[iy1 - 1, ix1:ix2]
+                    bot_row = bgr[iy2, ix1:ix2]
+                    dark_top = float((top_row.max(axis=1) <= 45).mean()) if top_row.size else 0.0
+                    dark_bot = float((bot_row.max(axis=1) <= 45).mean()) if bot_row.size else 0.0
+                    if dark_top >= 0.50 and dark_bot >= 0.50:
+                        framed = True
+                if not framed and ix1 >= 4 and ix2 + 4 <= fw:
+                    lt_seg = bgr[iy1:iy2, max(0, ix1 - 4) : ix1]
+                    rt_cap = bgr[iy1:iy2, ix2 : min(fw, ix2 + 4)]
+                    if lt_seg.size and rt_cap.size and int((lt_seg.max(axis=2) >= 175).sum()) >= 2 and int((rt_cap.max(axis=2) >= 175).sum()) >= 2:
+                        framed = True
+                if not framed:
+                    continue
             cand_box = BBox(fx1, fy1, fx2, fy2)
             is_dup = any(
                 ex.label == WorldClass.MOB_HP_BAR.value
@@ -331,27 +375,7 @@ class PerceptionPipeline:
         )
         px_f, py_f = float(px), float(py)
         full_self_w = max(24.0, float(self.cfg.archer.get("self_full_hp_width_px", 68.0 * self.cfg.scale_x)))
-        cyan_ratio: float | None = None
-        sx1, sx2 = max(0, int(px_f - 46)), min(fw, int(px_f + 46))
-        sy1, sy2 = max(0, int(py_f - 4)), min(fh, int(py_f + 16))
-        if sx2 > sx1 and sy2 > sy1:
-            sroi = bgr[sy1:sy2, sx1:sx2]
-            sb = sroi[:, :, 0].astype(np.int16)
-            sg = sroi[:, :, 1].astype(np.int16)
-            sr = sroi[:, :, 2].astype(np.int16)
-            cyan = ((sb > 170) & (sg > 180) & (sr > 130) & (sr < 225)).astype(np.uint8) * 255
-            if int(cyan.max()) > 0:
-                num_c, _, st_c, _ = cv2.connectedComponentsWithStats(cyan)
-                best_w = 0
-                for i in range(1, num_c):
-                    _, _, cw, ch, _ = [int(v) for v in st_c[i]]
-                    if 6 <= cw <= int(full_self_w + 10) and 2 <= ch <= 8 and (cw / max(1, ch)) >= 2.2:
-                        if cw > best_w:
-                            best_w = cw
-                if best_w > 0:
-                    cyan_ratio = max(0.0, min(1.0, best_w / full_self_w))
-
-        # Backup: bottom-left HP bar (open only when user keeps stats bar expanded: x=20..100, y=562..586 on 800x600)
+        # 1. Bottom-left red HP bar (preferred when panel is expanded: never occluded by giant red damage text!)
         red_ratio: float | None = None
         if fh >= 588 and fw >= 110:
             rroi = bgr[562:586, 20:104]
@@ -364,10 +388,40 @@ class PerceptionPipeline:
                 red_w = float(cols.max() - cols.min() + 1)
                 red_full = max(40.0, float(self.cfg.archer.get("self_red_full_hp_width_px", 72.0)))
                 red_ratio = max(0.0, min(1.0, red_w / red_full))
+        if red_ratio is not None:
+            return red_ratio
 
-        if cyan_ratio is not None and red_ratio is not None:
-            return min(cyan_ratio, red_ratio)
-        return cyan_ratio if cyan_ratio is not None else red_ratio
+        # 2. Fallback: floating cyan HP bar under name (merge horizontal fragments split by red damage numbers!)
+        cyan_ratio: float | None = None
+        sx1, sx2 = max(0, int(px_f - 40)), min(fw, int(px_f + 40))
+        sy1, sy2 = max(0, int(py_f - 4)), min(fh, int(py_f + 16))
+        if sx2 > sx1 and sy2 > sy1:
+            sroi = bgr[sy1:sy2, sx1:sx2]
+            sb = sroi[:, :, 0].astype(np.int16)
+            sg = sroi[:, :, 1].astype(np.int16)
+            sr = sroi[:, :, 2].astype(np.int16)
+            cyan = ((sb > 170) & (sg > 180) & (sr > 130) & (sr < 225)).astype(np.uint8) * 255
+            if int(cyan.max()) > 0:
+                num_c, _, st_c, _ = cv2.connectedComponentsWithStats(cyan)
+                row_spans: list[tuple[int, int, int]] = []  # (cy_row, x1, x2)
+                for i in range(1, num_c):
+                    cx, cy, cw, ch, _ = [int(v) for v in st_c[i]]
+                    if 4 <= cw <= int(full_self_w + 10) and 2 <= ch <= 8:
+                        row_spans.append((cy + ch // 2, cx, cx + cw))
+                if row_spans:
+                    # Group fragments lying on the same horizontal bar line (+-2px) and take widest span
+                    best_w = 0
+                    for r_y, rx1, rx2 in row_spans:
+                        xs = [rx1, rx2]
+                        for oy, ox1, ox2 in row_spans:
+                            if abs(oy - r_y) <= 2:
+                                xs.extend((ox1, ox2))
+                        span = max(xs) - min(xs)
+                        if 6 <= span <= int(full_self_w + 10) and span > best_w:
+                            best_w = span
+                    if best_w > 0:
+                        cyan_ratio = max(0.0, min(1.0, best_w / full_self_w))
+        return cyan_ratio
 
     def analyze_archer_signals(
         self,
@@ -469,8 +523,27 @@ class PerceptionPipeline:
 
         return (self_hp_ratio, under_attack, red_marked)
 
+    @staticmethod
+    def _line_is_obtained_exp(line_mask: np.ndarray) -> bool:
+        if int(line_mask.sum()) < 90:
+            return False
+        cols = np.where(line_mask.sum(axis=0) > 0)[0]
+        if cols.size < 20:
+            return False
+        x_span = int(cols.max() - cols.min() + 1)
+        if not (102 <= x_span <= 156):
+            return False
+        col_sums = line_mask[:, int(cols.min()) : min(line_mask.shape[1], int(cols.min()) + 45)].sum(axis=0)
+        if col_sums.size >= 42:
+            left_peak = int(col_sums[0:3].max())
+            b_stroke = int(col_sums[7:10].max())
+            d_stroke = int(col_sums[40:43].max())
+            if left_peak >= 5 or b_stroke < 4 or d_stroke < 4:
+                return False
+        return True
+
     def detect_exp_gain_chat(self, bgr: np.ndarray) -> bool:
-        """Detect a newly printed green 'Obtained XXXX experience' line in bottom-left 800x600 chat (0 ms cost)."""
+        """Detect newly printed 'Obtained XXXX experience' on bottom 2 lines (handles shouts pushing EXP up 1 row)."""
         if bgr.ndim != 3 or bgr.shape[0] < 585 or bgr.shape[1] < 460 or int(bgr.max()) == 0:
             return False
         roi = bgr[510:585, 240:460]
@@ -479,35 +552,28 @@ class PerceptionPipeline:
         r = roi[:, :, 2].astype(np.int16)
         gm = ((g >= 145) & (r <= 115) & (b <= 115) & ((g - r) >= 55)).astype(np.uint8)
         green_px = int(gm.sum())
+        upper = gm[41:55, :]   # y=551..565 (2nd newest chat line)
         bottom = gm[58:72, :]  # y=568..582 (latest chat line)
-        bottom_px = int(bottom.sum())
 
         prev_px = self._prev_exp_green_px
         prev_bottom = self._prev_exp_bottom
+        prev_upper = self._prev_exp_upper
         self._prev_exp_green_px = green_px
         self._prev_exp_bottom = bottom
+        self._prev_exp_upper = upper
         if prev_px is None or prev_bottom is None:
             return False
-        # Require bright green text on the newest line AND match 'Obtained XXXX experience' span/prefix
-        # (rejects 'Press ESC key to play in Mouse Mode.' width ~180px & 'Picked up ...' width ~92px)
-        if bottom_px < 90:
-            return False
-        cols = np.where(bottom.sum(axis=0) > 0)[0]
-        if cols.size < 20:
-            return False
-        x_span = int(cols.max() - cols.min() + 1)
-        if not (102 <= x_span <= 156):
-            return False
-        # Verify distinctive 'O' / 'b' / 'd' vertical stroke peaks at start of 'Obtained '
-        col_sums = bottom[:, int(cols.min()) : min(bottom.shape[1], int(cols.min()) + 45)].sum(axis=0)
-        if col_sums.size >= 42:
-            left_peak = int(col_sums[0:3].max())
-            b_stroke = int(col_sums[7:10].max())
-            d_stroke = int(col_sums[40:43].max())
-            if left_peak >= 5 or b_stroke < 4 or d_stroke < 4:
-                return False
-        # Hamming pixel diff >= 25 ignores 1-2px shimmer/compression jitter while catching new EXP text on full chat
-        return (green_px - prev_px) >= 100 or int(np.count_nonzero(bottom != prev_bottom)) >= 25
+
+        if self._line_is_obtained_exp(bottom):
+            if (green_px - prev_px) >= 100 or int(np.count_nonzero(bottom != prev_bottom)) >= 25:
+                return True
+        # Catch EXP pushed up 1 line by a global shout arriving in the exact same tick (dedup vs prev_bottom & prev_upper!)
+        if self._line_is_obtained_exp(upper) and prev_upper is not None:
+            diff_vs_prev_bot = int(np.count_nonzero(upper != prev_bottom))
+            diff_vs_prev_up = int(np.count_nonzero(upper != prev_upper))
+            if diff_vs_prev_bot >= 25 and diff_vs_prev_up >= 25:
+                return True
+        return False
 
     def process(
         self,
@@ -527,6 +593,8 @@ class PerceptionPipeline:
         world_dets: list[Detection] = []
         if not fast_mode_probe and state in WORLD_ACTIVE_STATES:
             raw_world = self.yolo_world.detect(bgr)
+            if self.cfg.is_archer_mode:
+                raw_world = self._cross_class_mob_nms(raw_world, iou_thr=0.45)
             raw_world = self._supplement_native_hp_bars(bgr, raw_world)
             if want_zoom_loot:
                 yw_cfg = self.cfg.models["yolo_world"]

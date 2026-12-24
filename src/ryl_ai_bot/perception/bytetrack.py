@@ -8,6 +8,7 @@ from ryl_ai_bot.models import BBox, Detection, WorldClass
 
 
 MOB_LABELS: tuple[str, ...] = (WorldClass.MOB_TARGET.value, "dark_knight", "elepan")
+ARCHER_SPECIES_LABELS: tuple[str, ...] = ("dark_knight", "elepan")
 
 
 @dataclass(slots=True)
@@ -68,7 +69,10 @@ class ByteTracker:
             best_tid: int | None = None
             best_score = -1.0
             for tid, tr in self._tracks.items():
-                if tid in matched_tracks or tr.label != det.label:
+                same_group = (tr.label == det.label) or (
+                    tr.label in ARCHER_SPECIES_LABELS and det.label in ARCHER_SPECIES_LABELS
+                )
+                if tid in matched_tracks or not same_group:
                     continue
                 iou = tr.bbox.iou(det.bbox)
                 dist = ((tr.bbox.cx - det.bbox.cx) ** 2 + (tr.bbox.cy - det.bbox.cy) ** 2) ** 0.5
@@ -89,6 +93,7 @@ class ByteTracker:
                 vy = (det.bbox.cy - tr.bbox.cy) / dt
                 tr.vx = 0.6 * tr.vx + 0.4 * vx
                 tr.vy = 0.6 * tr.vy + 0.4 * vy
+                tr.label = det.label
                 tr.bbox = det.bbox
                 tr.confidence = det.confidence
                 tr.last_ts = timestamp

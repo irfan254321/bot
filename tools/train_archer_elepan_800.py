@@ -387,6 +387,26 @@ def prepare_world_dataset() -> None:
         )
         split_counts[split] += 1
 
+        # Add poison-green tinted training copies for mid/close monsters so close neon-green Elepan/DK never vanish!
+        if split == "train" and lines and i_rec % 3 == 0:
+            pg = bgr.astype(np.float32)
+            applied = False
+            for cid, x1, y1, x2, y2 in boxes:
+                if cid in (0, 1) and (y2 - y1) >= 48.0:
+                    ix1, iy1, ix2, iy2 = max(0, int(x1)), max(0, int(y1)), min(800, int(x2)), min(600, int(y2))
+                    if ix2 > ix1 and iy2 > iy1:
+                        patch = pg[iy1:iy2, ix1:ix2]
+                        # Shift dark grey/brown body strongly toward poison green (BGR channels)
+                        patch[:, :, 0] *= 0.42
+                        patch[:, :, 1] = np.clip(patch[:, :, 1] * 1.65 + 22.0, 0.0, 255.0)
+                        patch[:, :, 2] *= 0.42
+                        applied = True
+            if applied:
+                p_name = f"poison_{out_name}"
+                cv2.imwrite(str(OUT_WORLD / "images" / "train" / f"{p_name}.png"), np.clip(pg, 0, 255).astype(np.uint8))
+                (OUT_WORLD / "labels" / "train" / f"{p_name}.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+                split_counts["train"] += 1
+
         if i_rec % 4 == 0:
             th = cv2.resize(vis, (400, 300))
             dk_n = sum(1 for b in boxes if b[0] == 0)

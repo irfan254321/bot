@@ -86,6 +86,71 @@ class ArcherHFSM(BotHFSM):
             reason=f"archer_{'_'.join(parts)}",
         )
 
+    def _step_emergency_heal(
+        self,
+        frame: PerceptionFrame,
+        now: float,
+        stop_prefix: list[ActionIntent],
+        allow_relock: bool,
+    ) -> list[ActionIntent] | None:
+        """2-step emergency vanish (1 + right-click center) -> 250ms -> x:250,1:250,2:250,3:250,z:20 when HP < 50%."""
+        a_cfg = self.cfg.archer
+        if self._pending_emergency_heal_ts is not None:
+            if now < self._pending_emergency_heal_ts:
+                return stop_prefix
+            self._pending_emergency_heal_ts = None
+            switch_key = str(a_cfg.get("heal_switch_key", "x")).strip().lower()
+            switch_delay = int(a_cfg.get("heal_switch_delay_ms", 250))
+            h_gap = int(a_cfg.get("heal_key_gap_ms", 250))
+            ret_key = str(a_cfg.get("return_skillbar_key", "z")).strip().lower()
+            ret_delay = int(a_cfg.get("return_skillbar_delay_ms", 20))
+            hold_ms = int(a_cfg.get("seq_key_hold_ms", 25))
+            steps: list[tuple[str, int]] = [(switch_key, switch_delay)]
+            for k in a_cfg.get("heal_keys", ["1", "2", "3"]):
+                ks = str(k).strip().lower()
+                if ks:
+                    steps.append((ks, h_gap))
+            if ret_key:
+                steps.append((ret_key, ret_delay))
+            self.last_heal_ts = now
+            self.total_heals += 1
+            self.combat._release_lock(now, ignore_sec=0.0, clear_evade_pause=True)
+            relock = self.combat._run_scan(frame) if (allow_relock and self.combat._all_mobs(frame)) else []
+            return stop_prefix + [KeySequenceIntent(steps=tuple(steps), hold_ms=hold_ms, reason="archer_emergency_heal")] + relock
+
+        if bool(a_cfg.get("emergency_heal_enabled", True)) and frame.self_hp_ratio is not None:
+            thr = float(a_cfg.get("emergency_heal_hp_threshold", 0.50))
+            if frame.self_hp_ratio < thr:
+                self._low_hp_streak += 1
+            else:
+                self._low_hp_streak = 0
+            em_cd = float(a_cfg.get("emergency_heal_cooldown_sec", 18.0))
+            if self._low_hp_streak >= 2 and (now - self.last_emergency_heal_ts) >= em_cd:
+                self._low_hp_streak = 0
+                self.last_emergency_heal_ts = now
+                vanish_key = str(a_cfg.get("emergency_vanish_key", "1")).strip().lower()
+                vanish_delay = float(a_cfg.get("emergency_vanish_delay_sec", 0.25))
+                px, py = self.cfg.farming.get("player_center", [400, 312])
+                self.combat._release_lock(now, ignore_sec=0.0, clear_evade_pause=True)
+                acts_em: list[ActionIntent] = list(stop_prefix)
+                if vanish_key:
+                    acts_em.append(TapKeyIntent(key=vanish_key, hold_ms=40, reason="archer_emergency_vanish_key"))
+                    acts_em.append(
+                        ClickIntent(
+                            x=int(round(px)),
+                            y=int(round(py)),
+                            button="right",
+                            hold_ms=int(self.cfg.ahk.get("right_click_hold_ms", 65)),
+                            reason="archer_emergency_vanish_rclick",
+                        )
+                    )
+                    self._pending_emergency_heal_ts = now + vanish_delay
+                    return acts_em
+                self._pending_emergency_heal_ts = now
+        else:
+            self._low_hp_streak = 0
+        return None
+
     def step(self, frame: PerceptionFrame) -> list[ActionIntent]:
         now = frame.timestamp
         if self.paused or self.state == BotState.PAUSED:
@@ -138,13 +203,17 @@ class ArcherHFSM(BotHFSM):
                     self.transition(BotState.FARM_MOUSE, now, "archer_arrived_spot_waypoints")
             return stop_e + intents
 
-        # Drift return via Keyboard Mode WASD back to (1839, 3432) whenever |dx| > 20 or |dy| > 20
+        # Drift return via Keyboard Mode WASD back to (880, 2671) whenever |dx| > 40 or |dy| > 40
         if self.state == BotState.LEASH_RETURN_WASD:
             stop_e = self._set_auto_loot_e(False, "archer_stop_e_return")
+            em_acts = self._step_emergency_heal(frame, now, stop_e + self.nav.release_walk("archer_stop_w_emergency"), allow_relock=False)
+            if em_acts is not None:
+                return em_acts
             arrival_r = float(self.cfg.navigation.get("drift_return_arrival_radius", 6.0))
             anchor = self._spot_center()
             if is_real_coord and coords is not None and coords.distance_to(anchor) <= arrival_r:
                 stop_w = self.nav.release_walk("archer_returned_to_anchor")
+                self._pending_emergency_heal_ts = None
                 self.transition(BotState.FARM_MOUSE, now, "archer_anchor_reached")
                 return stop_e + stop_w
 
@@ -190,63 +259,9 @@ class ArcherHFSM(BotHFSM):
             if self.last_weather_cmd_ts >= 0.0 and (now - self.last_weather_cmd_ts) < 0.75:
                 return stop_e
 
-            # Emergency step 2: execute x -> 1 -> 2 -> 3 -> z 250ms after vanish (1 + right-click center)
-            a_cfg = self.cfg.archer
-            if self._pending_emergency_heal_ts is not None:
-                if now < self._pending_emergency_heal_ts:
-                    return stop_e
-                self._pending_emergency_heal_ts = None
-                switch_key = str(a_cfg.get("heal_switch_key", "x")).strip().lower()
-                switch_delay = int(a_cfg.get("heal_switch_delay_ms", 250))
-                h_gap = int(a_cfg.get("heal_key_gap_ms", 250))
-                ret_key = str(a_cfg.get("return_skillbar_key", "z")).strip().lower()
-                ret_delay = int(a_cfg.get("return_skillbar_delay_ms", 20))
-                hold_ms = int(a_cfg.get("seq_key_hold_ms", 25))
-                steps: list[tuple[str, int]] = [(switch_key, switch_delay)]
-                for k in a_cfg.get("heal_keys", ["1", "2", "3"]):
-                    ks = str(k).strip().lower()
-                    if ks:
-                        steps.append((ks, h_gap))
-                if ret_key:
-                    steps.append((ret_key, ret_delay))
-                self.last_heal_ts = now
-                self.total_heals += 1
-                self.combat._release_lock(now, ignore_sec=0.0, clear_evade_pause=True)
-                relock = self.combat._run_scan(frame) if self.combat._all_mobs(frame) else []
-                return stop_e + [KeySequenceIntent(steps=tuple(steps), hold_ms=hold_ms, reason="archer_emergency_heal")] + relock
-
-            # Emergency trigger: HP < 50% for 2 consecutive frames -> vanish (1 + right-click center) then wait 250ms
-            if bool(a_cfg.get("emergency_heal_enabled", True)) and frame.self_hp_ratio is not None:
-                thr = float(a_cfg.get("emergency_heal_hp_threshold", 0.50))
-                if frame.self_hp_ratio < thr:
-                    self._low_hp_streak += 1
-                else:
-                    self._low_hp_streak = 0
-                em_cd = float(a_cfg.get("emergency_heal_cooldown_sec", 18.0))
-                if self._low_hp_streak >= 2 and (now - self.last_emergency_heal_ts) >= em_cd:
-                    self._low_hp_streak = 0
-                    self.last_emergency_heal_ts = now
-                    vanish_key = str(a_cfg.get("emergency_vanish_key", "1")).strip().lower()
-                    vanish_delay = float(a_cfg.get("emergency_vanish_delay_sec", 0.25))
-                    px, py = self.cfg.farming.get("player_center", [400, 312])
-                    self.combat._release_lock(now, ignore_sec=0.0, clear_evade_pause=True)
-                    acts_em: list[ActionIntent] = list(stop_e)
-                    if vanish_key:
-                        acts_em.append(TapKeyIntent(key=vanish_key, hold_ms=40, reason="archer_emergency_vanish_key"))
-                        acts_em.append(
-                            ClickIntent(
-                                x=int(round(px)),
-                                y=int(round(py)),
-                                button="right",
-                                hold_ms=int(self.cfg.ahk.get("right_click_hold_ms", 65)),
-                                reason="archer_emergency_vanish_rclick",
-                            )
-                        )
-                        self._pending_emergency_heal_ts = now + vanish_delay
-                        return acts_em
-                    self._pending_emergency_heal_ts = now
-            else:
-                self._low_hp_streak = 0
+            em_acts = self._step_emergency_heal(frame, now, stop_e, allow_relock=True)
+            if em_acts is not None:
+                return em_acts
 
             seq = self._build_buff_heal_intent(now)
             if seq is not None:
