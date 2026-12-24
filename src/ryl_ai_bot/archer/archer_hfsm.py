@@ -98,7 +98,7 @@ class ArcherHFSM(BotHFSM):
         a_cfg = self.cfg.archer
         if self._pending_emergency_heal_ts is not None:
             walk_stop = self.nav.release_walk("archer_stop_w_emergency") if release_walk_when_active else []
-            full_prefix = stop_prefix + walk_stop
+            full_prefix = stop_prefix + self._set_auto_loot_e(False, "archer_stop_e_em_heal") + walk_stop
             if now < self._pending_emergency_heal_ts:
                 return full_prefix
             self._pending_emergency_heal_ts = None
@@ -136,7 +136,7 @@ class ArcherHFSM(BotHFSM):
                 px, py = self.cfg.farming.get("player_center", [400, 312])
                 self.combat._release_lock(now, ignore_sec=0.0, clear_evade_pause=True)
                 walk_stop = self.nav.release_walk("archer_stop_w_emergency") if release_walk_when_active else []
-                acts_em: list[ActionIntent] = list(stop_prefix) + walk_stop
+                acts_em: list[ActionIntent] = list(stop_prefix) + self._set_auto_loot_e(False, "archer_stop_e_em_vanish") + walk_stop
                 # Only fire vanish (1 + right-click player center) when Mouse Mode cursor is active!
                 if vanish_key and self.nav.known_interface_mode == "mouse":
                     acts_em.append(TapKeyIntent(key=vanish_key, hold_ms=40, reason="archer_emergency_vanish_key"))
@@ -236,9 +236,9 @@ class ArcherHFSM(BotHFSM):
                 self.transition(BotState.FARM_MOUSE, now, "archer_anchor_reached")
             return stop_e + intents
 
-        # Active Solo Kill State (Mouse Mode, 0% Loot, 0% Anti-KS)
+        # Active Solo Kill State (Mouse Mode, passive E macro only — zero loot walking/picking, 0% Anti-KS)
         if self.state == BotState.FARM_MOUSE:
-            stop_e = self._set_auto_loot_e(False, "archer_disable_loot_e")
+            auto_e_on = bool(self.cfg.archer.get("auto_press_e", False))
             if is_real_coord and coords is not None and self._is_drifted(coords):
                 self._drift_streak += 1
                 if self._drift_streak >= 2:
@@ -253,26 +253,28 @@ class ArcherHFSM(BotHFSM):
                     self.transition(BotState.LEASH_RETURN_WASD, now, "archer_axis_drift_exceeded_40")
                     # Camera was rotated by MMB_YAW / Mouse Mode clicks; always re-measure true heading when walking back!
                     self.nav.heading_deg = None
-                    return stop_e + brake
+                    return self._set_auto_loot_e(False, "archer_stop_e_drift") + brake
             else:
                 self._drift_streak = 0
 
             mode_intents = self.nav.ensure_mode("mouse", now, frame)
             if mode_intents or not self.nav.is_mode_ready("mouse", now, frame):
-                return stop_e + mode_intents
+                return self._set_auto_loot_e(False, "archer_stop_e_mode_sync") + mode_intents
 
             # Keep night weather locked (/setweather 50) before buffing or fighting
             weather_cmd = self.should_refresh_weather(frame, now)
             if weather_cmd is not None and (self.last_weather_cmd_ts < 0.0 or self.combat.phase == ArcherPhase.SCAN):
                 self.last_weather_cmd_ts = now
                 self._weather_pending_after_travel = False
-                return stop_e + [ChatCommandIntent(command=weather_cmd, reason="archer_set_night_weather_50")]
+                return self._set_auto_loot_e(False, "archer_stop_e_before_weather") + [
+                    ChatCommandIntent(command=weather_cmd, reason="archer_set_night_weather_50")
+                ]
 
             # Wait briefly after closing chat weather command before firing X -> 6,7,8 / 3 -> Z or clicking mobs
             if self.last_weather_cmd_ts >= 0.0 and (now - self.last_weather_cmd_ts) < 0.75:
-                return stop_e
+                return self._set_auto_loot_e(False, "archer_stop_e_weather_wait")
 
-            em_acts = self._step_emergency_heal(frame, now, stop_e, allow_relock=True)
+            em_acts = self._step_emergency_heal(frame, now, [], allow_relock=True)
             if em_acts is not None:
                 return em_acts
 
@@ -301,8 +303,15 @@ class ArcherHFSM(BotHFSM):
                                 relock = click_same
                     if not relock and self.combat._all_mobs(frame):
                         relock = self.combat._run_scan(frame)
-                    return stop_e + [seq] + relock
+                    # AHK pauses AutoLootETick while gInCommand=true during KEY_SEQ and resumes cleanly after 'z'
+                    return [seq] + relock
 
-            return stop_e + self.combat.step(frame)
+            e_prefix: list[ActionIntent] = []
+            if auto_e_on and (now - self.last_weather_cmd_ts) >= 0.85:
+                refresh_ts = now if self.combat.phase != ArcherPhase.LOCKED_RANGED else None
+                e_prefix = self._set_auto_loot_e(True, "archer_auto_e_on", now=refresh_ts)
+            elif not auto_e_on:
+                e_prefix = self._set_auto_loot_e(False, "archer_disable_loot_e")
+            return e_prefix + self.combat.step(frame)
 
         return super().step(frame)

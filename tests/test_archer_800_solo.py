@@ -63,6 +63,10 @@ def test_ahk_key_seq_wire_format_and_bridge_handler():
     assert cfg.navigation["max_axis_drift"] == 40.0
     assert cfg.maintenance["enabled"] is False
     assert cfg.archer["buff_interval_sec"] == 120.0
+    assert cfg.archer["buff_switch_delay_ms"] == 1000
+    assert cfg.archer["buff_key_gap_ms"] == 1000
+    assert cfg.archer["seq_key_hold_ms"] == 45
+    assert cfg.archer["auto_press_e"] is True
     assert cfg.archer["heal_enabled"] is False
     assert cfg.archer["heal_keys"] == ["1", "2", "3"]
     assert cfg.archer["heal_key_gap_ms"] == 250
@@ -72,11 +76,13 @@ def test_ahk_key_seq_wire_format_and_bridge_handler():
     assert "point_blank_reclick_sec" not in cfg.archer
 
     seq = KeySequenceIntent(
-        steps=(("x", 250), ("6", 50), ("7", 50), ("8", 50), ("3", 50), ("z", 20)),
-        hold_ms=25,
-        reason="archer_buff_heal",
+        steps=(("x", 1000), ("6", 1000), ("7", 1000), ("8", 1000), ("z", 50)),
+        hold_ms=45,
+        reason="archer_buff",
     )
-    assert format_ahk_command(seq, cfg) == "KEY_SEQ|x:250,6:50,7:50,8:50,3:50,z:20|25"
+    assert format_ahk_command(seq, cfg) == "KEY_SEQ|x:1000,6:1000,7:1000,8:1000,z:50|45"
+    from ryl_ai_bot.input.ahk_client import AhkBridgeClient
+    assert AhkBridgeClient(cfg).compute_intent_timeout_sec(seq) >= 6.5
     assert format_ahk_command(KeySequenceIntent(steps=()), cfg) is None
     assert format_ahk_command(ClickIntent(x=400, y=300, button="left", hold_ms=80, hover_wobble=True), cfg) == "CLICK|400|300|left|80|1"
     assert format_ahk_command(ClickIntent(x=400, y=300, button="left", hold_ms=80, hover_wobble=False), cfg) == "CLICK|400|300|left|80"
@@ -375,7 +381,7 @@ def test_archer_hfsm_walk_from_town_2m_buff_and_vanish_heal_123(tmp_path: Path):
         hfsm.step(PerceptionFrame(timestamp=95.0, coords=CoordReading(881, 2671, 0.99), mean_luma=30.0))
         assert hfsm.state == BotState.FARM_MOUSE
 
-        # 2. Switch mouse -> /setweather 50 -> wait 0.75s -> fire 2m buff KEY_SEQ x:250,6:50,7:50,8:50,z:50 (NO timer heal!)
+        # 2. Switch mouse -> /setweather 50 -> wait 0.75s -> fire 2m buff KEY_SEQ x:1000,6:1000,7:1000,8:1000,z:50 (NO timer heal!)
         hfsm.nav.known_interface_mode = "mouse"
         acts_w = hfsm.step(PerceptionFrame(timestamp=100.2, coords=CoordReading(880, 2671, 0.99), mean_luma=30.0))
         assert any(isinstance(a, ChatCommandIntent) and a.command == "/setweather 50" for a in acts_w)
@@ -383,8 +389,12 @@ def test_archer_hfsm_walk_from_town_2m_buff_and_vanish_heal_123(tmp_path: Path):
         acts_b = hfsm.step(PerceptionFrame(timestamp=101.0, coords=CoordReading(880, 2671, 0.99), mean_luma=32.0))
         seqs = [a for a in acts_b if isinstance(a, KeySequenceIntent)]
         assert len(seqs) == 1
-        assert seqs[0].steps == (("x", 250), ("6", 50), ("7", 50), ("8", 50), ("z", 50))
+        assert seqs[0].steps == (("x", 1000), ("6", 1000), ("7", 1000), ("8", 1000), ("z", 50))
+        assert seqs[0].hold_ms == 45
         assert hfsm.total_buffs == 1 and hfsm.total_heals == 0
+        # Passive background E macro turns ON on the next combat tick (zero loot walking!)
+        acts_e_on = hfsm.step(PerceptionFrame(timestamp=101.2, coords=CoordReading(880, 2671, 0.99), mean_luma=32.0))
+        assert any(isinstance(a, AutoLootEIntent) and a.enabled is True for a in acts_e_on)
 
         # 3. 2-frame drift hysteresis at +-40 from (880, 2671), heading reset, & REAL compass turn-back (zero blind W!)
         assert hfsm.nav.is_in_city(Point2D(880, 2671)) is False
@@ -397,6 +407,7 @@ def test_archer_hfsm_walk_from_town_2m_buff_and_vanish_heal_123(tmp_path: Path):
         acts_dx = hfsm.step(PerceptionFrame(timestamp=106.0, coords=CoordReading(921, 2671, 0.99), mean_luma=32.0))
         assert hfsm.state == BotState.LEASH_RETURN_WASD
         assert hfsm.nav.heading_deg is None  # stale heading MUST be cleared!
+        assert any(isinstance(a, AutoLootEIntent) and a.enabled is False for a in acts_dx)
         assert any(isinstance(a, ClickIntent) and a.reason == "archer_brake_before_return" for a in acts_dx)
 
         # Verify LEASH_RETURN_WASD preserves _holding_w & _heading_anchor_pos, measures Eastward drift, and turns around!
@@ -459,7 +470,7 @@ def test_archer_hfsm_walk_from_town_2m_buff_and_vanish_heal_123(tmp_path: Path):
         hfsm.combat.saw_hp_bar = False
         acts_b2 = hfsm.step(PerceptionFrame(timestamp=222.0, coords=CoordReading(880, 2671, 0.99), mean_luma=32.0))
         seqs2 = [a for a in acts_b2 if isinstance(a, KeySequenceIntent)]
-        assert len(seqs2) == 1 and seqs2[0].steps == (("x", 250), ("6", 50), ("7", 50), ("8", 50), ("z", 50))
+        assert len(seqs2) == 1 and seqs2[0].steps == (("x", 1000), ("6", 1000), ("7", 1000), ("8", 1000), ("z", 50))
         assert hfsm.total_buffs == 2 and hfsm.total_heals == 2
     finally:
         db.close()

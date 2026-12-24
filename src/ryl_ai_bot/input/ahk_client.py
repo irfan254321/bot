@@ -257,7 +257,7 @@ class AhkBridgeClient:
             return True
         return False
 
-    def _send_line(self, line: str) -> str:
+    def _send_line(self, line: str, timeout_sec: float | None = None) -> str:
         if self._check_ahk_hotkey_exit():
             return "KILLED|F10"
         with self._io_lock:
@@ -269,7 +269,7 @@ class AhkBridgeClient:
             try:
                 self.proc.stdin.write(line + "\n")
                 self.proc.stdin.flush()
-                resp = self._readline_timeout()
+                resp = self._readline_timeout(timeout_sec=timeout_sec)
             except OSError:
                 if self._check_ahk_hotkey_exit():
                     return "KILLED|F10"
@@ -284,13 +284,21 @@ class AhkBridgeClient:
                 return "KILLED|F10"
             return resp
 
+    def compute_intent_timeout_sec(self, intent: ActionIntent) -> float:
+        """Scale pipe read timeout above total KEY_SEQ duration so 1s-gap buffs never kill/restart AHK."""
+        if isinstance(intent, KeySequenceIntent) and intent.steps:
+            hold_ms = max(15, min(250, int(intent.hold_ms)))
+            total_ms = sum(max(10, min(5000, int(d))) + hold_ms for k, d in intent.steps if k.strip())
+            return max(self.io_timeout_sec, (total_ms / 1000.0) + 2.5)
+        return self.io_timeout_sec
+
     def execute(self, intent: ActionIntent) -> bool:
         if self._check_ahk_hotkey_exit():
             return False
         wire = format_ahk_command(intent, self.cfg, client_origin=self.client_origin)
         if wire is None:
             return False
-        resp = self._send_line(wire)
+        resp = self._send_line(wire, timeout_sec=self.compute_intent_timeout_sec(intent))
         ok = resp.startswith("OK|") or resp == "PONG"
         if not ok:
             logger.warning("AHK bridge rejected %r -> %r", wire, resp)

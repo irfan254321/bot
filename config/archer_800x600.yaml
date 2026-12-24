@@ -101,13 +101,14 @@ archer:
   skill_after_lock_delay_sec: 0.25
   skill_key_hold_ms: 40
   skill_right_click_hold_ms: 65
-  # Auto-buff on X bar after arriving at spot & /setweather 50, then every 2 min (120s): x -> 250ms -> 6,7,8 -> z
+  # Auto-buff on X bar after arriving at spot & /setweather 50, then every 2 min (120s): x -> 1s -> 6 -> 1s -> 7 -> 1s -> 8 -> 1s -> z
+  auto_press_e: true
   buff_enabled: true
   buff_interval_sec: 120.0
   buff_switch_key: "x"
-  buff_switch_delay_ms: 250
+  buff_switch_delay_ms: 1000
   buff_keys: ["6", "7", "8"]
-  buff_key_gap_ms: 50
+  buff_key_gap_ms: 1000
   # Scheduled timer heal OFF; emergency vanish (1 + rclick center) + 250ms + x -> 1,2,3 -> z when self HP < 50%
   heal_enabled: false
   heal_interval_sec: 120.0
@@ -125,7 +126,7 @@ archer:
   under_attack_red_px_min: 100
   return_skillbar_key: "z"
   return_skillbar_delay_ms: 50
-  seq_key_hold_ms: 25
+  seq_key_hold_ms: 45
   # Combat lock (v7 ultra-simple Stand & Shoot: zero evade_kite, zero reclick spam, hands-off until dead)
   tracker_max_center_dist_px: 65.0
   click_y_ratio: 0.46
