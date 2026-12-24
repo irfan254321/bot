@@ -92,18 +92,21 @@ class ArcherHFSM(BotHFSM):
         now: float,
         stop_prefix: list[ActionIntent],
         allow_relock: bool,
+        release_walk_when_active: bool = False,
     ) -> list[ActionIntent] | None:
-        """2-step emergency vanish (1 + right-click center) -> 250ms -> x:250,1:250,2:250,3:250,z:20 when HP < 50%."""
+        """2-step emergency vanish (1 + right-click center) -> 250ms -> x:250,1:250,2:250,3:250,z:50 when HP < 50%."""
         a_cfg = self.cfg.archer
         if self._pending_emergency_heal_ts is not None:
+            walk_stop = self.nav.release_walk("archer_stop_w_emergency") if release_walk_when_active else []
+            full_prefix = stop_prefix + walk_stop
             if now < self._pending_emergency_heal_ts:
-                return stop_prefix
+                return full_prefix
             self._pending_emergency_heal_ts = None
             switch_key = str(a_cfg.get("heal_switch_key", "x")).strip().lower()
             switch_delay = int(a_cfg.get("heal_switch_delay_ms", 250))
             h_gap = int(a_cfg.get("heal_key_gap_ms", 250))
             ret_key = str(a_cfg.get("return_skillbar_key", "z")).strip().lower()
-            ret_delay = int(a_cfg.get("return_skillbar_delay_ms", 20))
+            ret_delay = int(a_cfg.get("return_skillbar_delay_ms", 50))
             hold_ms = int(a_cfg.get("seq_key_hold_ms", 25))
             steps: list[tuple[str, int]] = [(switch_key, switch_delay)]
             for k in a_cfg.get("heal_keys", ["1", "2", "3"]):
@@ -116,7 +119,7 @@ class ArcherHFSM(BotHFSM):
             self.total_heals += 1
             self.combat._release_lock(now, ignore_sec=0.0, clear_evade_pause=True)
             relock = self.combat._run_scan(frame) if (allow_relock and self.combat._all_mobs(frame)) else []
-            return stop_prefix + [KeySequenceIntent(steps=tuple(steps), hold_ms=hold_ms, reason="archer_emergency_heal")] + relock
+            return full_prefix + [KeySequenceIntent(steps=tuple(steps), hold_ms=hold_ms, reason="archer_emergency_heal")] + relock
 
         if bool(a_cfg.get("emergency_heal_enabled", True)) and frame.self_hp_ratio is not None:
             thr = float(a_cfg.get("emergency_heal_hp_threshold", 0.50))
@@ -132,7 +135,8 @@ class ArcherHFSM(BotHFSM):
                 vanish_delay = float(a_cfg.get("emergency_vanish_delay_sec", 0.25))
                 px, py = self.cfg.farming.get("player_center", [400, 312])
                 self.combat._release_lock(now, ignore_sec=0.0, clear_evade_pause=True)
-                acts_em: list[ActionIntent] = list(stop_prefix)
+                walk_stop = self.nav.release_walk("archer_stop_w_emergency") if release_walk_when_active else []
+                acts_em: list[ActionIntent] = list(stop_prefix) + walk_stop
                 # Only fire vanish (1 + right-click player center) when Mouse Mode cursor is active!
                 if vanish_key and self.nav.known_interface_mode == "mouse":
                     acts_em.append(TapKeyIntent(key=vanish_key, hold_ms=40, reason="archer_emergency_vanish_key"))
@@ -148,7 +152,7 @@ class ArcherHFSM(BotHFSM):
                     self._pending_emergency_heal_ts = now + vanish_delay
                     return acts_em
                 self._pending_emergency_heal_ts = now
-                return self._step_emergency_heal(frame, now, stop_prefix, allow_relock=allow_relock)
+                return self._step_emergency_heal(frame, now, stop_prefix, allow_relock=allow_relock, release_walk_when_active=release_walk_when_active)
         else:
             self._low_hp_streak = 0
         return None
@@ -196,6 +200,8 @@ class ArcherHFSM(BotHFSM):
             if is_real_coord and coords is not None and idx + 1 < len(wps) and coords.distance_to(wp.point) <= radius:
                 self.nav.travel_wp_index = idx + 1
                 wp = wps[self.nav.travel_wp_index]
+            if coords is None:
+                return stop_e + self.nav.release_walk("archer_pause_w_coords_lost")
             intents, arrived = self.nav.steer_toward(coords, wp.point, wp.name, now, radius, frame=frame)
             if arrived:
                 if self.nav.travel_wp_index + 1 < len(wps):
@@ -208,7 +214,8 @@ class ArcherHFSM(BotHFSM):
         # Drift return via Keyboard Mode WASD back to (880, 2671) whenever |dx| > 40 or |dy| > 40
         if self.state == BotState.LEASH_RETURN_WASD:
             stop_e = self._set_auto_loot_e(False, "archer_stop_e_return")
-            em_acts = self._step_emergency_heal(frame, now, stop_e + self.nav.release_walk("archer_stop_w_emergency"), allow_relock=False)
+            # NEVER call self.nav.release_walk() eagerly here — wiping _holding_w / _heading_anchor_pos blinds compass & makes W run straight forever!
+            em_acts = self._step_emergency_heal(frame, now, stop_e, allow_relock=False, release_walk_when_active=True)
             if em_acts is not None:
                 return em_acts
             arrival_r = float(self.cfg.navigation.get("drift_return_arrival_radius", 6.0))
@@ -222,6 +229,8 @@ class ArcherHFSM(BotHFSM):
             mode_intents = self.nav.ensure_mode("keyboard", now, frame)
             if mode_intents or not self.nav.is_mode_ready("keyboard", now, frame):
                 return stop_e + mode_intents
+            if coords is None:
+                return stop_e + self.nav.release_walk("archer_pause_w_coords_lost")
             intents, arrived = self.nav.steer_toward(coords, anchor, "archer_spot_anchor", now, arrival_r, frame=frame)
             if arrived:
                 self.transition(BotState.FARM_MOUSE, now, "archer_anchor_reached")
@@ -242,6 +251,8 @@ class ArcherHFSM(BotHFSM):
                         else []
                     )
                     self.transition(BotState.LEASH_RETURN_WASD, now, "archer_axis_drift_exceeded_40")
+                    # Camera was rotated by MMB_YAW / Mouse Mode clicks; always re-measure true heading when walking back!
+                    self.nav.heading_deg = None
                     return stop_e + brake
             else:
                 self._drift_streak = 0
@@ -265,12 +276,32 @@ class ArcherHFSM(BotHFSM):
             if em_acts is not None:
                 return em_acts
 
-            seq = self._build_buff_heal_intent(now)
-            if seq is not None:
-                # Immediately re-lock active monster on the SAME tick after x -> 6,7,8 -> z (zero delay!)
-                self.combat._release_lock(now, ignore_sec=0.0, clear_evade_pause=True)
-                relock = self.combat._run_scan(frame) if self.combat._all_mobs(frame) else []
-                return stop_e + [seq] + relock
+            # Defer scheduled 2m buff up to 12s if mid-kill on an active HP bar so buffs never interrupt & switch targets!
+            buff_cd = float(self.cfg.archer.get("buff_interval_sec", 120.0))
+            buff_overdue = self.last_buff_ts >= 0.0 and (now - self.last_buff_ts) >= (buff_cd + 12.0)
+            mid_kill = self.combat.phase == ArcherPhase.LOCKED_RANGED and self.combat.saw_hp_bar
+            if not mid_kill or self.last_buff_ts < 0.0 or buff_overdue:
+                seq = self._build_buff_heal_intent(now)
+                if seq is not None:
+                    prev_pos = self.combat.locked_last_pos
+                    self.combat._release_lock(now, ignore_sec=0.0, clear_evade_pause=True)
+                    relock: list[ActionIntent] = []
+                    if prev_pos is not None:
+                        mobs_now = self.combat._valid_mobs(frame)
+                        same = next((m for m in mobs_now if Point2D(m.bbox.cx, m.bbox.cy).distance_to(prev_pos) <= 45.0 * self.cfg.scale_x), None)
+                        if same is not None:
+                            click_same = self.combat._click_mob(same, f"archer_relock_same_mob#{same.track_id}")
+                            if click_same:
+                                self.combat.locked_mob_id = same.track_id
+                                self.combat.locked_is_orphan = same.track_id is not None and same.track_id < 0
+                                self.combat.locked_last_pos = Point2D(same.bbox.cx, same.bbox.cy)
+                                self.combat.phase = ArcherPhase.LOCKED_RANGED
+                                self.combat.lock_started_ts = now
+                                self.combat.last_hp_drop_ts = now
+                                relock = click_same
+                    if not relock and self.combat._all_mobs(frame):
+                        relock = self.combat._run_scan(frame)
+                    return stop_e + [seq] + relock
 
             return stop_e + self.combat.step(frame)
 

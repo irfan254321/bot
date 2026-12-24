@@ -48,6 +48,8 @@ navigation:
   require_teleport_from_city: false
   force_keyboard_wasd_on_boot: false
   lock_keyboard_mode: false
+  city_radius: 105.0
+  city_box: [960.0, 2450.0, 1260.0, 2840.0]
   spot_center: [880.0, 2671.0]
   max_axis_drift: 40.0
   drift_return_arrival_radius: 6.0
@@ -128,14 +130,15 @@ archer:
   max_acquire_dist_px: 280.0
   orphan_hp_bar_min_conf: 0.65
   missed_click_brake_units: 5.0
-  unengaged_reclick_sec: 2.2
-  unengaged_timeout_sec: 4.0
-  stall_reclick_sec: 8.0
-  no_damage_stall_sec: 13.0
+  unengaged_reclick_sec: 3.0
+  unengaged_timeout_sec: 5.5
+  stall_reclick_sec: 8.5
+  no_damage_stall_sec: 14.0
   combat_max_lock_sec: 22.0
   exp_kill_latch_sec: 1.5
-  hp_bar_gone_confirm_sec: 2.0
-  post_kill_wait_sec: 0.80
+  exp_kill_bar_grace_sec: 0.35
+  hp_bar_gone_confirm_sec: 3.8
+  post_kill_wait_sec: 2.2
   post_kill_ignore_sec: 2.0
   yaw_sweep_dx: 140
   yaw_sweep_interval_sec: 0.85

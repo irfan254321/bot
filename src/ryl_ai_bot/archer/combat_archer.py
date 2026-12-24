@@ -207,7 +207,8 @@ class ArcherCombatController:
             if self._is_orphan_ignored(d):
                 continue
             dist = Point2D(d.bbox.cx, d.bbox.cy).distance_to(self.locked_last_pos)
-            max_match = 68.0 * self.cfg.scale_x if self.locked_is_orphan else 55.0 * self.cfg.scale_x
+            # Tighter radius (36px) prevents silently hopping onto an adjacent monster in a close pack!
+            max_match = 68.0 * self.cfg.scale_x if self.locked_is_orphan else 36.0 * self.cfg.scale_x
             if dist > max_match:
                 continue
             key = (0 if self._find_locked_hp_bar(frame, d) is not None else 1, dist)
@@ -353,24 +354,31 @@ class ArcherCombatController:
             self.missing_since_ts = None
             self.locked_last_pos = Point2D(mob.bbox.cx, mob.bbox.cy)
 
-        # 1. Instant kill via latched EXP chat line (strictly gated by no active HP bar)
-        if exp_latched and not active_hp_bar and self.saw_hp_bar:
+        # 1. Instant kill via latched EXP chat line: require mob vanished OR HP bar missing >= 0.35s
+        # so a 1-frame damage-text flicker NEVER causes premature switching onto a neighbor!
+        exp_bar_grace = float(a_cfg.get("exp_kill_bar_grace_sec", 0.35))
+        bar_gone_for = (
+            (now - self.hp_bar_missing_since_ts)
+            if self.hp_bar_missing_since_ts is not None
+            else 0.0
+        )
+        if exp_latched and not active_hp_bar and self.saw_hp_bar and (mob is None or bar_gone_for >= exp_bar_grace):
             return self._confirm_kill_and_scan(frame, "exp_chat")
 
-        # 2. Backup kill: previously saw HP bar, now gone >= 2.2s
+        # 2. Backup kill: previously saw HP bar, now gone >= hp_bar_gone_confirm_sec (default 3.8s)
         if (
             self.saw_hp_bar
             and not active_hp_bar
             and self.hp_bar_missing_since_ts is not None
-            and (now - self.hp_bar_missing_since_ts) >= float(a_cfg.get("hp_bar_gone_confirm_sec", 2.2))
+            and bar_gone_for >= float(a_cfg.get("hp_bar_gone_confirm_sec", 3.8))
         ):
             return self._confirm_kill_and_scan(frame, "bar_gone")
 
-        # 3. Backup kill: both mob & HP bar vanished >= 0.90s
+        # 3. Backup kill: both mob & HP bar vanished >= post_kill_wait_sec (default 2.2s so 1-2 occluded frames never drop lock!)
         if mob is None and not active_hp_bar:
             if self.missing_since_ts is None:
                 self.missing_since_ts = now
-            if (now - self.missing_since_ts) >= float(a_cfg.get("post_kill_wait_sec", 0.90)):
+            if (now - self.missing_since_ts) >= float(a_cfg.get("post_kill_wait_sec", 2.2)):
                 if self.saw_hp_bar:
                     return self._confirm_kill_and_scan(frame, "mob_gone")
                 self._release_lock(now)
