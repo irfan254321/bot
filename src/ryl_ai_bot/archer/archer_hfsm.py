@@ -23,6 +23,7 @@ class ArcherHFSM(BotHFSM):
         self.last_heal_ts: float = -999.0
         self.last_emergency_heal_ts: float = -999.0
         self._pending_emergency_heal_ts: float | None = None
+        self._em_heal_retry_used: bool = False
         self._low_hp_streak: int = 0
         self._drift_streak: int = 0
         self.total_buffs: int = 0
@@ -86,6 +87,14 @@ class ArcherHFSM(BotHFSM):
             reason=f"archer_{'_'.join(parts)}",
         )
 
+    def notify_intent_failed(self, intent: ActionIntent, now: float) -> None:
+        """Allow 1 immediate retry if an emergency heal KEY_SEQ fails (e.g. momentary focus loss)."""
+        if intent.reason == "archer_emergency_heal" and not self._em_heal_retry_used:
+            self._em_heal_retry_used = True
+            self.total_heals = max(0, self.total_heals - 1)
+            self.last_emergency_heal_ts = -999.0
+            self._pending_emergency_heal_ts = now
+
     def _step_emergency_heal(
         self,
         frame: PerceptionFrame,
@@ -118,8 +127,9 @@ class ArcherHFSM(BotHFSM):
             self.last_heal_ts = now
             self.total_heals += 1
             self.combat._release_lock(now, ignore_sec=0.0, clear_evade_pause=True)
-            relock = self.combat._run_scan(frame) if (allow_relock and self.combat._all_mobs(frame)) else []
-            return full_prefix + [KeySequenceIntent(steps=tuple(steps), hold_ms=hold_ms, reason="archer_emergency_heal")] + relock
+            # Never append a stale ClickIntent captured BEFORE the ~1.2s heal KEY_SEQ finishes;
+            # the very next tick will re-acquire from a fresh post-heal frame!
+            return full_prefix + [KeySequenceIntent(steps=tuple(steps), hold_ms=hold_ms, reason="archer_emergency_heal")]
 
         if bool(a_cfg.get("emergency_heal_enabled", True)) and frame.self_hp_ratio is not None:
             thr = float(a_cfg.get("emergency_heal_hp_threshold", 0.50))
@@ -131,6 +141,7 @@ class ArcherHFSM(BotHFSM):
             if self._low_hp_streak >= 3 and (now - self.last_emergency_heal_ts) >= em_cd:
                 self._low_hp_streak = 0
                 self.last_emergency_heal_ts = now
+                self._em_heal_retry_used = False
                 vanish_key = str(a_cfg.get("emergency_vanish_key", "1")).strip().lower()
                 vanish_delay = float(a_cfg.get("emergency_vanish_delay_sec", 0.25))
                 px, py = self.cfg.farming.get("player_center", [400, 312])
@@ -243,7 +254,7 @@ class ArcherHFSM(BotHFSM):
                 self._drift_streak += 1
                 if self._drift_streak >= 2:
                     self._drift_streak = 0
-                    self._pending_emergency_heal_ts = None
+                    # Preserve _pending_emergency_heal_ts so LEASH_RETURN_WASD finishes healing right after vanish!
                     self.leash_recoveries += 1
                     brake = (
                         self.combat.brake_ground_walk("archer_brake_before_return")
@@ -285,26 +296,11 @@ class ArcherHFSM(BotHFSM):
             if not mid_kill or self.last_buff_ts < 0.0 or buff_overdue:
                 seq = self._build_buff_heal_intent(now)
                 if seq is not None:
-                    prev_pos = self.combat.locked_last_pos
                     self.combat._release_lock(now, ignore_sec=0.0, clear_evade_pause=True)
-                    relock: list[ActionIntent] = []
-                    if prev_pos is not None:
-                        mobs_now = self.combat._valid_mobs(frame)
-                        same = next((m for m in mobs_now if Point2D(m.bbox.cx, m.bbox.cy).distance_to(prev_pos) <= 45.0 * self.cfg.scale_x), None)
-                        if same is not None:
-                            click_same = self.combat._click_mob(same, f"archer_relock_same_mob#{same.track_id}")
-                            if click_same:
-                                self.combat.locked_mob_id = same.track_id
-                                self.combat.locked_is_orphan = same.track_id is not None and same.track_id < 0
-                                self.combat.locked_last_pos = Point2D(same.bbox.cx, same.bbox.cy)
-                                self.combat.phase = ArcherPhase.LOCKED_RANGED
-                                self.combat.lock_started_ts = now
-                                self.combat.last_hp_drop_ts = now
-                                relock = click_same
-                    if not relock and self.combat._all_mobs(frame):
-                        relock = self.combat._run_scan(frame)
+                    # Never append a stale ClickIntent captured BEFORE the ~4.3s 6-7-8 KEY_SEQ finishes;
+                    # the very next tick acquires a target from a fresh post-buff frame!
                     # AHK pauses AutoLootETick while gInCommand=true during KEY_SEQ and resumes cleanly after 'z'
-                    return [seq] + relock
+                    return [seq]
 
             e_prefix: list[ActionIntent] = []
             if auto_e_on and (now - self.last_weather_cmd_ts) >= 0.85:

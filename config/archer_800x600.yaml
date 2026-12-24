@@ -58,6 +58,7 @@ navigation:
   leash_return_radius: 6.0
   travel_route_dist_threshold: 80.0
   travel_arrival_radius: 8.0
+  walk_pov_fix_cooldown_sec: 0.45
   travel_waypoints:
     - name: caernarvon_west_1
       x: 1059.0
@@ -80,10 +81,13 @@ navigation:
 
 farming:
   player_center: [400, 312]
-  min_mob_click_y: 145.0
-  min_horizon_mob_height: 24.0
+  min_mob_click_y: 214.0
+  min_horizon_mob_height: 44.0
   full_hp_bar_width_px: 64.0
-  pov_pitch_step_dy: 40
+  pov_check_interval_sec: 0.15
+  pov_instant_confirm_confidence: 0.94
+  pov_pitch_step_dy: 72
+  pov_pitch_fast_step_dy: 95
   pov_pitch_min_confidence: 0.80
   weather_command: "/setweather 50"
   weather_mode: "night"
@@ -129,13 +133,15 @@ archer:
   seq_key_hold_ms: 45
   # Combat lock (v7 ultra-simple Stand & Shoot: zero evade_kite, zero reclick spam, hands-off until dead)
   tracker_max_center_dist_px: 85.0
-  click_y_ratio: 0.46
-  max_acquire_dist_px: 280.0
+  click_y_ratio: 0.52
+  click_hover_wobble: false
+  velocity_lead_sec: 0.18
+  max_acquire_dist_px: 230.0
   close_priority_dist_px: 130.0
   orphan_hp_bar_min_conf: 0.65
-  missed_click_brake_units: 14.0
-  unengaged_reclick_sec: 3.0
-  unengaged_timeout_sec: 5.5
+  missed_click_brake_units: 6.5
+  unengaged_reclick_sec: 1.8
+  unengaged_timeout_sec: 4.0
   stall_reclick_sec: 10.0
   no_damage_stall_sec: 17.0
   combat_max_lock_sec: 22.0
@@ -146,7 +152,7 @@ archer:
   post_kill_ignore_sec: 2.0
   yaw_sweep_dx: 140
   yaw_sweep_interval_sec: 0.85
-  pov_fix_cooldown_sec: 1.5
-  pov_scan_fix_cooldown_sec: 1.2
+  pov_fix_cooldown_sec: 0.55
+  pov_scan_fix_cooldown_sec: 0.45
   max_unengaged_retries_per_mob: 2
   mob_retry_ignore_sec: 3.0

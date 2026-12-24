@@ -343,17 +343,23 @@ class NavigationController:
         intents: list[ActionIntent] = []
 
         # Keep camera level at IDEAL_POV while walking in Keyboard Mode via pure relative vertical mouselook
-        if frame is not None and (now - self._last_pitch_fix_ts) >= 1.15:
-            pitch_step = int(self.cfg.farming.get("pov_pitch_step_dy", 42))
+        walk_pov_cd = float(self.cfg.navigation.get("walk_pov_fix_cooldown_sec", 1.15))
+        if frame is not None and (now - self._last_pitch_fix_ts) >= walk_pov_cd:
+            base_step = int(self.cfg.farming.get("pov_pitch_step_dy", 42))
+            fast_step = int(self.cfg.farming.get("pov_pitch_fast_step_dy", base_step))
+            instant_conf = float(self.cfg.farming.get("pov_instant_confirm_confidence", 1.1))
+            is_fast = frame.pov_confidence >= instant_conf
+            pitch_step = fast_step if is_fast else base_step
+            pitch_steps = 3 if is_fast else 4
             if frame.pov == POVClass.GROUND_TOO_HIGH:
                 self._last_pitch_fix_ts = now
                 intents.append(
-                    MouseLookIntent(dx=0, dy=-pitch_step, steps=4, reason="walk_fix_pov_up_from_ground")
+                    MouseLookIntent(dx=0, dy=-pitch_step, steps=pitch_steps, reason="walk_fix_pov_up_from_ground")
                 )
             elif frame.pov == POVClass.SKY_TOO_LOW:
                 self._last_pitch_fix_ts = now
                 intents.append(
-                    MouseLookIntent(dx=0, dy=pitch_step, steps=4, reason="walk_fix_pov_down_from_sky")
+                    MouseLookIntent(dx=0, dy=pitch_step, steps=pitch_steps, reason="walk_fix_pov_down_from_sky")
                 )
 
         # 4-Stage Anti-Stuck Escalation (ignores predicted Kalman drift so stuck timer never resets falsely!):

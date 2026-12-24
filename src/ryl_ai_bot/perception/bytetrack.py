@@ -46,6 +46,12 @@ class ByteTracker:
     def reset(self) -> None:
         self._tracks.clear()
 
+    def zero_velocities(self) -> None:
+        """Clear track velocity vectors after camera yaw/pitch drags without dropping active track IDs."""
+        for tr in self._tracks.values():
+            tr.vx = 0.0
+            tr.vy = 0.0
+
     def update(self, detections: list[Detection], timestamp: float) -> list[Detection]:
         # Evict time-stale tracks before matching (prevents stale farming vectors leaking after /kill or town repair)
         time_expired = [tid for tid, tr in self._tracks.items() if (timestamp - tr.last_ts) > 2.5 or timestamp < tr.last_ts]

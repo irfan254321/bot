@@ -180,16 +180,22 @@ class PerceptionPipeline:
         self._prev_exp_green_px: int | None = None
         self._prev_exp_bottom: np.ndarray | None = None
         self._prev_exp_upper: np.ndarray | None = None
+        self._exp_tpl: np.ndarray | None = None
+        self._exp_tpl_tried: bool = False
         self._prev_self_hp_ratio: float | None = None
         self._last_self_hp_drop_ts: float = -999.0
 
-    def reset_pov_cache(self) -> None:
-        """Clear cached POV classification across teleport / respawn transitions."""
+    def reset_pov_only(self) -> None:
+        """Invalidate only cached POV classification after a pitch drag (preserves EXP & self-HP state)."""
         self._last_pov_check_ts = -999.0
         self._cached_pov = (POVClass.UNKNOWN, 0.0)
         self._raw_pov_streak_cls = POVClass.UNKNOWN
         self._raw_pov_streak_cnt = 0
         self._stable_pov = (POVClass.UNKNOWN, 0.0)
+
+    def reset_pov_cache(self) -> None:
+        """Clear cached POV classification across teleport / respawn transitions."""
+        self.reset_pov_only()
         self._prev_exp_green_px = None
         self._prev_exp_bottom = None
         self._prev_exp_upper = None
@@ -309,9 +315,9 @@ class PerceptionPipeline:
         hud_boxes = self.cfg.hud_exclusion_boxes
         for i in range(1, num):
             x, y, w, h, _ = [int(v) for v in stats[i]]
-            min_w = 16 if is_archer else 12
+            min_w = 10 if is_archer else 12
             max_h = 6 if is_archer else 10
-            min_aspect = 3.2 if is_archer else 2.2
+            min_aspect = 2.2 if (is_archer and w < 16) else (3.2 if is_archer else 2.2)
             if not (min_w <= w <= 72 and 2 <= h <= max_h) or (w / max(1, h)) < min_aspect:
                 continue
             fx1 = float(rx1 + x)
@@ -327,25 +333,26 @@ class PerceptionPipeline:
             if any(m.contains(fcx, fcy) for m in hud_boxes):
                 continue
             if is_archer:
-                # Reject glowing poisoned-green monster arm/foot segments by requiring real RYL HP-bar framing
+                # Reject glowing poisoned-green monster arm/foot segments by requiring real RYL HP-bar framing.
+                # Low-HP stubs (10..15px) are accepted ONLY when the dark-navy unfilled right segment spans >= 12px.
                 iy1, iy2, ix1, ix2 = int(fy1), int(fy2), int(fx1), int(fx2)
                 framed = False
+                min_navy_px = 12 if w < 16 else 6
                 if ix2 + 6 <= fw:
-                    # Unfilled right bar segment is dark navy-blue (B > R + 15) spanning >= 6px
-                    rt_seg = bgr[iy1:iy2, ix2 : min(fw, ix2 + 8)]
+                    rt_seg = bgr[iy1:iy2, ix2 : min(fw, ix2 + (14 if w < 16 else 8))]
                     if rt_seg.size:
                         rt_b = rt_seg[:, :, 0].astype(np.int16)
                         rt_r = rt_seg[:, :, 2].astype(np.int16)
-                        if int(((rt_b - rt_r) >= 15).sum()) >= 6:
+                        if int(((rt_b - rt_r) >= 15).sum()) >= min_navy_px:
                             framed = True
-                if not framed and iy1 >= 1 and iy2 < fh:
+                if w >= 16 and not framed and iy1 >= 1 and iy2 < fh:
                     top_row = bgr[iy1 - 1, ix1:ix2]
                     bot_row = bgr[iy2, ix1:ix2]
                     dark_top = float((top_row.max(axis=1) <= 45).mean()) if top_row.size else 0.0
                     dark_bot = float((bot_row.max(axis=1) <= 45).mean()) if bot_row.size else 0.0
                     if dark_top >= 0.50 and dark_bot >= 0.50:
                         framed = True
-                if not framed and ix1 >= 4 and ix2 + 4 <= fw:
+                if w >= 16 and not framed and ix1 >= 4 and ix2 + 4 <= fw:
                     lt_seg = bgr[iy1:iy2, max(0, ix1 - 4) : ix1]
                     rt_cap = bgr[iy1:iy2, ix2 : min(fw, ix2 + 4)]
                     if lt_seg.size and rt_cap.size and int((lt_seg.max(axis=2) >= 175).sum()) >= 2 and int((rt_cap.max(axis=2) >= 175).sum()) >= 2:
@@ -387,7 +394,22 @@ class PerceptionPipeline:
             if cols.size >= 4 and int(cols.min()) <= 10:
                 red_w = float(cols.max() - cols.min() + 1)
                 red_full = max(40.0, float(self.cfg.archer.get("self_red_full_hp_width_px", 81.0)))
-                red_ratio = max(0.0, min(1.0, red_w / red_full))
+                cand_red = max(0.0, min(1.0, red_w / red_full))
+                # Guard against a red tooltip/icon covering the left part of the bar: require >=16 dark/empty cols
+                # across the actual red bar rows (not the black padding above/below the bar!).
+                if cand_red < 0.50:
+                    rows = np.where(red_px.sum(axis=1) >= 4)[0]
+                    ry_a = int(rows.min()) if rows.size else 4
+                    ry_b = int(rows.max()) + 1 if rows.size else rroi.shape[0] - 4
+                    rt_start = int(cols.max()) + 1
+                    rt_roi = rroi[ry_a:ry_b, rt_start:]
+                    min_empty_rows = max(2, int(round(rt_roi.shape[0] * 0.5)))
+                    if rt_roi.shape[1] >= 16 and rt_roi.shape[0] >= 2:
+                        empty_col = ((rt_roi.max(axis=2) <= 70).sum(axis=0) >= min_empty_rows)
+                        if int(empty_col.sum()) >= 16:
+                            red_ratio = cand_red
+                else:
+                    red_ratio = cand_red
         if red_ratio is not None:
             return red_ratio
 
@@ -559,18 +581,52 @@ class PerceptionPipeline:
                 return False
         return True
 
+    def _ensure_exp_template(self) -> np.ndarray | None:
+        if self._exp_tpl_tried:
+            return self._exp_tpl
+        self._exp_tpl_tried = True
+        from pathlib import Path
+        import cv2
+
+        tpl_path = Path("dataset/ui_seeds/exp_obtained_prefix.png")
+        if tpl_path.exists():
+            tpl = cv2.imread(str(tpl_path), cv2.IMREAD_GRAYSCALE)
+            if tpl is not None and tpl.size > 0:
+                self._exp_tpl = tpl
+        return self._exp_tpl
+
+    @staticmethod
+    def _green_excess_u8(bgr_crop: np.ndarray) -> np.ndarray:
+        b = bgr_crop[:, :, 0].astype(np.float32)
+        g = bgr_crop[:, :, 1].astype(np.float32)
+        r = bgr_crop[:, :, 2].astype(np.float32)
+        return np.clip(g - 0.5 * (r + b), 0.0, 255.0).astype(np.uint8)
+
+    def _band_matches_obtained_exp(self, ge_band: np.ndarray) -> bool:
+        tpl = self._ensure_exp_template()
+        if tpl is None:
+            return self._line_is_obtained_exp((ge_band >= 45).astype(np.uint8))
+        import cv2
+
+        prefix = ge_band[:, :72]
+        if prefix.shape[0] < tpl.shape[0] or prefix.shape[1] < tpl.shape[1] or int(prefix.max()) < 35:
+            return False
+        res = cv2.matchTemplate(prefix, tpl, cv2.TM_CCOEFF_NORMED)
+        _, mx, _, loc = cv2.minMaxLoc(res)
+        if not np.isfinite(mx) or float(mx) < 0.72:
+            return False
+        matched = prefix[:, loc[0] : loc[0] + tpl.shape[1]]
+        return int((matched >= 30).sum()) >= 120
+
     def detect_exp_gain_chat(self, bgr: np.ndarray) -> bool:
-        """Detect newly printed 'Obtained XXXX experience' on bottom 2 lines (handles shouts pushing EXP up 1 row)."""
+        """Detect newly printed 'Obtained XXXX experience' on bottom 2 lines (robust across PNG & compressed video)."""
         if bgr.ndim != 3 or bgr.shape[0] < 585 or bgr.shape[1] < 460 or int(bgr.max()) == 0:
             return False
         roi = bgr[510:585, 240:460]
-        b = roi[:, :, 0].astype(np.int16)
-        g = roi[:, :, 1].astype(np.int16)
-        r = roi[:, :, 2].astype(np.int16)
-        gm = ((g >= 145) & (r <= 115) & (b <= 115) & ((g - r) >= 55)).astype(np.uint8)
-        green_px = int(gm.sum())
-        upper = gm[41:55, :]   # y=551..565 (2nd newest chat line)
-        bottom = gm[58:72, :]  # y=568..582 (latest chat line)
+        ge = self._green_excess_u8(roi)
+        green_px = int((ge >= 45).sum())
+        upper = ge[40:56, :]   # y=550..566 (2nd newest chat line)
+        bottom = ge[57:73, :]  # y=567..583 (latest chat line)
 
         prev_px = self._prev_exp_green_px
         prev_bottom = self._prev_exp_bottom
@@ -578,17 +634,18 @@ class PerceptionPipeline:
         self._prev_exp_green_px = green_px
         self._prev_exp_bottom = bottom
         self._prev_exp_upper = upper
-        if prev_px is None or prev_bottom is None:
+        if prev_px is None or prev_bottom is None or prev_bottom.shape != bottom.shape:
             return False
 
-        if self._line_is_obtained_exp(bottom):
-            if (green_px - prev_px) >= 100 or int(np.count_nonzero(bottom != prev_bottom)) >= 25:
+        def _changed(cur: np.ndarray, old: np.ndarray) -> bool:
+            return int((np.abs(cur.astype(np.int16) - old.astype(np.int16)) >= 28).sum()) >= 22
+
+        if self._band_matches_obtained_exp(bottom):
+            if (green_px - prev_px) >= 85 or _changed(bottom, prev_bottom):
                 return True
-        # Catch EXP pushed up 1 line by a global shout arriving in the exact same tick (dedup vs prev_bottom & prev_upper!)
-        if self._line_is_obtained_exp(upper) and prev_upper is not None:
-            diff_vs_prev_bot = int(np.count_nonzero(upper != prev_bottom))
-            diff_vs_prev_up = int(np.count_nonzero(upper != prev_upper))
-            if diff_vs_prev_bot >= 25 and diff_vs_prev_up >= 25:
+        # Catch EXP pushed up 1 line by a global shout / pickup arriving in the exact same tick
+        if self._band_matches_obtained_exp(upper) and prev_upper is not None and prev_upper.shape == upper.shape:
+            if _changed(upper, prev_bottom) and _changed(upper, prev_upper):
                 return True
         return False
 
@@ -641,6 +698,7 @@ class PerceptionPipeline:
         if not fast_mode_probe and state in POV_ACTIVE_STATES:
             pov_interval = float(self.cfg.farming.get("pov_check_interval_sec", 0.45))
             pitch_min_conf = float(self.cfg.farming.get("pov_pitch_min_confidence", 0.78))
+            instant_conf = float(self.cfg.farming.get("pov_instant_confirm_confidence", 1.1))
             confirm_n = max(1, int(self.cfg.farming.get("pov_confirm_frames", 2)))
             if (now - self._last_pov_check_ts) >= pov_interval:
                 raw_pov, raw_conf = self.pov_classifier.classify(bgr)
@@ -651,7 +709,7 @@ class PerceptionPipeline:
                     else:
                         self._raw_pov_streak_cls = raw_pov
                         self._raw_pov_streak_cnt = 1
-                    if self._raw_pov_streak_cnt >= confirm_n:
+                    if self._raw_pov_streak_cnt >= confirm_n or raw_conf >= instant_conf:
                         self._stable_pov = (raw_pov, raw_conf)
                     else:
                         self._stable_pov = (POVClass.UNKNOWN, raw_conf)

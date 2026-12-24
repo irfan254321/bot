@@ -101,19 +101,33 @@ class ArcherCombatController:
         ]
 
     def _click_point(self, mob: Detection) -> tuple[int, int]:
-        y_ratio = float(self.cfg.archer.get("click_y_ratio", 0.46))
-        tx = int(round(mob.bbox.cx))
-        ty = int(round(mob.bbox.y1 + mob.bbox.height * y_ratio))
+        sx, sy = self.cfg.scale_x, self.cfg.scale_y
+        y_ratio = float(self.cfg.archer.get("click_y_ratio", 0.52))
+        fx = float(mob.bbox.cx)
+        fy = float(mob.bbox.y1 + mob.bbox.height * y_ratio)
+        lead_sec = float(self.cfg.archer.get("velocity_lead_sec", 0.0))
+        is_orphan = mob.track_id is not None and mob.track_id < 0
+        if lead_sec > 0.0 and not is_orphan:
+            speed = math.hypot(mob.vx, mob.vy)
+            if speed <= 180.0 * sx:
+                ldx = max(-20.0 * sx, min(20.0 * sx, mob.vx * lead_sec))
+                ldy = max(-10.0 * sy, min(10.0 * sy, mob.vy * lead_sec))
+                cand_x = max(mob.bbox.x1 - 12.0 * sx, min(mob.bbox.x2 + 12.0 * sx, fx + ldx))
+                cand_y = max(mob.bbox.y1 - 8.0 * sy, min(mob.bbox.y2 + 8.0 * sy, fy + ldy))
+                if self.cfg.is_point_clickable(cand_x, cand_y):
+                    fx, fy = cand_x, cand_y
+        tx = int(round(fx))
+        ty = int(round(fy))
         # Only raise click point when a tall point-blank body actually spans across the Archer's feet/loot pile
-        if mob.bbox.height >= 95.0 * self.cfg.scale_y:
+        if mob.bbox.height >= 95.0 * sy:
             p = self._player_center()
             if (
-                abs(tx - p.x) <= 65.0 * self.cfg.scale_x
-                and mob.bbox.y1 < p.y - 16.0 * self.cfg.scale_y
-                and mob.bbox.y2 > p.y + 8.0 * self.cfg.scale_y
-                and ty > p.y - 8.0 * self.cfg.scale_y
+                abs(tx - p.x) <= 65.0 * sx
+                and mob.bbox.y1 < p.y - 16.0 * sy
+                and mob.bbox.y2 > p.y + 8.0 * sy
+                and ty > p.y - 8.0 * sy
             ):
-                ty = int(round(max(mob.bbox.y1 + mob.bbox.height * 0.28, p.y - 12.0 * self.cfg.scale_y)))
+                ty = int(round(max(mob.bbox.y1 + mob.bbox.height * 0.28, p.y - 12.0 * sy)))
         return (tx, ty)
 
     def _click_mob(self, mob: Detection, reason: str) -> list[ActionIntent]:
@@ -126,10 +140,25 @@ class ArcherCombatController:
                 y=ty,
                 button="left",
                 hold_ms=int(self.cfg.ahk.get("mob_click_hold_ms", 80)),
-                hover_wobble=True,
+                hover_wobble=bool(self.cfg.archer.get("click_hover_wobble", False)),
                 reason=reason,
             )
         ]
+
+    def on_camera_shift(self, dx: float, dy: float) -> None:
+        """Shift cached screen anchors opposite a known camera drag while staying within frame bounds."""
+        w = float(self.cfg.screen_width)
+        h = float(self.cfg.screen_height)
+        if self.locked_last_pos is not None:
+            self.locked_last_pos = Point2D(
+                max(0.0, min(w, self.locked_last_pos.x - dx)),
+                max(0.0, min(h, self.locked_last_pos.y - dy)),
+            )
+        if self.locked_bar_last_pos is not None:
+            self.locked_bar_last_pos = Point2D(
+                max(0.0, min(w, self.locked_bar_last_pos.x - dx)),
+                max(0.0, min(h, self.locked_bar_last_pos.y - dy)),
+            )
 
     def _find_locked_hp_bar(self, frame: PerceptionFrame, mob: Detection | None) -> Detection | None:
         sx, sy = self.cfg.scale_x, self.cfg.scale_y
@@ -137,14 +166,16 @@ class ArcherCombatController:
         best_key: tuple[int, float] = (2, 9999.0)
         for bar in frame.find_world(WorldClass.MOB_HP_BAR):
             if mob is not None:
-                if abs(bar.bbox.cx - mob.bbox.cx) > max(62.0 * sx, mob.bbox.width * 1.15):
+                if abs(bar.bbox.cx - mob.bbox.cx) > min(62.0 * sx, max(44.0 * sx, mob.bbox.width * 0.85)):
                     continue
-                if not ((mob.bbox.y1 - 70.0 * sy) <= bar.bbox.cy <= (mob.bbox.y2 + 52.0 * sy)):
+                if not ((mob.bbox.y1 - 52.0 * sy) <= bar.bbox.cy <= (mob.bbox.y2 + 28.0 * sy)):
                     continue
                 mob_dist = math.hypot(bar.bbox.cx - mob.bbox.cx, bar.bbox.cy - mob.bbox.y1)
                 if self.locked_bar_last_pos is not None:
-                    # Prefer staying anchored to the SAME shrinking bar in a pack rather than jumping to a full neighbor bar!
+                    # Hard cap 52px around the anchored bar so a shrinking bar NEVER jumps 101px to a neighbor mob!
                     bar_dist = math.hypot(bar.bbox.cx - self.locked_bar_last_pos.x, bar.bbox.cy - self.locked_bar_last_pos.y)
+                    if bar_dist > 52.0 * sx:
+                        continue
                     w_ok = (
                         self.lowest_median_hp_w is None
                         or bar.bbox.width <= (self.lowest_median_hp_w + 8.0 * sx)
@@ -155,7 +186,8 @@ class ArcherCombatController:
             elif self.locked_last_pos is not None:
                 ref = self.locked_bar_last_pos if self.locked_bar_last_pos is not None else self.locked_last_pos
                 dist = math.hypot(bar.bbox.cx - ref.x, bar.bbox.cy - ref.y)
-                if dist > 85.0 * sx:
+                max_ref_d = 52.0 * sx if self.locked_bar_last_pos is not None else 70.0 * sx
+                if dist > max_ref_d:
                     continue
                 w_ok = self.lowest_median_hp_w is None or bar.bbox.width <= (self.lowest_median_hp_w + 8.0 * sx)
                 key = (0 if w_ok else 1, dist)
@@ -211,8 +243,16 @@ class ArcherCombatController:
 
         if self.locked_mob_id is not None and not self.locked_is_orphan:
             direct = next((d for d in all_mobs if d.track_id == self.locked_mob_id), None)
-            if direct is not None and Point2D(direct.bbox.cx, direct.bbox.cy).distance_to(self.locked_last_pos) <= 65.0 * self.cfg.scale_x:
-                return direct
+            if direct is not None:
+                d_dist = Point2D(direct.bbox.cx, direct.bbox.cy).distance_to(self.locked_last_pos)
+                if d_dist <= 65.0 * self.cfg.scale_x:
+                    return direct
+                if (
+                    d_dist <= 90.0 * self.cfg.scale_x
+                    and self.locked_bar_last_pos is not None
+                    and self._find_locked_hp_bar(frame, direct) is not None
+                ):
+                    return direct
 
         best: Detection | None = None
         best_key: tuple[int, float] = (2, 9999.0)
@@ -242,9 +282,9 @@ class ArcherCombatController:
         self.ignored_orphan_spots = [item for item in self.ignored_orphan_spots if now < item[2]]
 
         p = self._player_center()
-        min_click_y = float(self.cfg.farming.get("min_mob_click_y", 160.0 * self.cfg.scale_y))
-        min_horizon_h = float(self.cfg.farming.get("min_horizon_mob_height", 24.0 * self.cfg.scale_y))
-        max_acq_dist = float(self.cfg.archer.get("max_acquire_dist_px", 280.0)) * self.cfg.scale_x
+        min_click_y = float(self.cfg.farming.get("min_mob_click_y", 214.0 * self.cfg.scale_y))
+        min_horizon_h = float(self.cfg.farming.get("min_horizon_mob_height", 44.0 * self.cfg.scale_y))
+        max_acq_dist = float(self.cfg.archer.get("max_acquire_dist_px", 230.0)) * self.cfg.scale_x
         close_prio_dist = float(self.cfg.archer.get("close_priority_dist_px", 130.0)) * self.cfg.scale_x
 
         scored: list[tuple[int, int, int, int, float, Detection]] = []
@@ -253,6 +293,9 @@ class ArcherCombatController:
             if not is_orphan and mob.track_id is not None and mob.track_id in self.ignored_mob_until:
                 continue
             if is_orphan and self._is_orphan_ignored(mob):
+                continue
+            # Reject flat fallen corpses lying horizontally on the grass
+            if not is_orphan and mob.bbox.height <= 34.0 * self.cfg.scale_y and (mob.bbox.width / max(1.0, mob.bbox.height)) >= 1.95:
                 continue
             cx, cy = self._click_point(mob)
             if cy < min_click_y:
@@ -263,9 +306,9 @@ class ArcherCombatController:
                 continue
             dist = math.hypot(cx - p.x, cy - p.y)
             has_bar = (not is_orphan) and (mob.hp_ratio_est is not None or self._find_locked_hp_bar(frame, mob) is not None)
-            # Option B: within in-range (<= 280px), Dark Knight always beats Elepan.
+            # Option B: within in-range (<= max_acq_dist), Dark Knight always beats Elepan (no has_bar range bypass!).
             # Within same species, prefer close mobs (<= 130px) over distant chipped mobs!
-            in_range = 0 if (has_bar or dist <= max_acq_dist) else 1
+            in_range = 0 if dist <= max_acq_dist else 1
             species_prio = 0 if mob.label == "dark_knight" else (2 if is_orphan else 1)
             close_band = 0 if dist <= close_prio_dist else 1
             bar_prio = 0 if has_bar else 1
@@ -277,18 +320,21 @@ class ArcherCombatController:
         return bool(self._valid_mobs(frame))
 
     def _maybe_fix_pov(self, frame: PerceptionFrame, cooldown_sec: float) -> list[ActionIntent]:
-        """Smoothly level camera pitch via MMB drag (does not interrupt left-click auto-arrow)."""
+        """Smoothly level camera pitch via adaptive MMB drag (does not interrupt left-click auto-arrow)."""
         if frame.pov not in (POVClass.GROUND_TOO_HIGH, POVClass.SKY_TOO_LOW):
             return []
         now = frame.timestamp
         if (now - self.last_pitch_fix_ts) < cooldown_sec:
             return []
-        pitch_step = int(self.cfg.farming.get("pov_pitch_step_dy", 40))
+        base_step = int(self.cfg.farming.get("pov_pitch_step_dy", 72))
+        fast_step = int(self.cfg.farming.get("pov_pitch_fast_step_dy", base_step))
+        instant_conf = float(self.cfg.farming.get("pov_instant_confirm_confidence", 1.1))
+        pitch_step = fast_step if frame.pov_confidence >= instant_conf else base_step
         sx_mid, sy_mid = int(round(400.0 * self.cfg.scale_x)), int(round(230.0 * self.cfg.scale_y))
         self.last_pitch_fix_ts = now
         if frame.pov == POVClass.GROUND_TOO_HIGH:
-            return [MmbPitchIntent(dy=-pitch_step, sx=sx_mid, sy=sy_mid, steps=5, reason="archer_pov_up")]
-        return [MmbPitchIntent(dy=pitch_step, sx=sx_mid, sy=sy_mid, steps=5, reason="archer_pov_down")]
+            return [MmbPitchIntent(dy=-pitch_step, sx=sx_mid, sy=sy_mid, steps=3, reason="archer_pov_up")]
+        return [MmbPitchIntent(dy=pitch_step, sx=sx_mid, sy=sy_mid, steps=3, reason="archer_pov_down")]
 
     def _run_scan(self, frame: PerceptionFrame) -> list[ActionIntent]:
         now = frame.timestamp
@@ -317,10 +363,23 @@ class ArcherCombatController:
             self.last_hp_drop_ts = now
             self.hp_bar_missing_since_ts = None
             self.missing_since_ts = None
-            logger.info("Archer LOCK mob#%s at (%d,%d)", target.track_id, int(target.bbox.cx), int(target.bbox.cy))
+            p = self._player_center()
+            ck = click_acts[0]
+            dist_px = int(round(math.hypot(ck.x - p.x, ck.y - p.y))) if isinstance(ck, ClickIntent) else -1
+            logger.info(
+                "Archer LOCK mob#%s label=%s click=(%d,%d) dist=%d c=%.2f pov=%s(%.2f)",
+                target.track_id,
+                target.label,
+                ck.x if isinstance(ck, ClickIntent) else int(target.bbox.cx),
+                ck.y if isinstance(ck, ClickIntent) else int(target.bbox.cy),
+                dist_px,
+                target.confidence,
+                frame.pov.value,
+                frame.pov_confidence,
+            )
             return click_acts
 
-        pitch_acts = self._maybe_fix_pov(frame, float(self.cfg.archer.get("pov_scan_fix_cooldown_sec", 1.2)))
+        pitch_acts = self._maybe_fix_pov(frame, float(self.cfg.archer.get("pov_scan_fix_cooldown_sec", 0.45)))
         if pitch_acts:
             return pitch_acts
 
@@ -410,7 +469,7 @@ class ArcherCombatController:
                     return self._confirm_kill_and_scan(frame, "mob_gone")
                 self._release_lock(now)
                 return self._run_scan(frame)
-            return []
+            return self._maybe_fix_pov(frame, float(a_cfg.get("pov_fix_cooldown_sec", 0.55)))
 
         # 4. Hard safety cap (22.0s)
         if elapsed >= float(a_cfg.get("combat_max_lock_sec", 22.0)):
@@ -441,37 +500,37 @@ class ArcherCombatController:
             self._release_lock(now, ignore_sec=ignore)
             return self.brake_ground_walk("archer_brake_missed_ground_walk")
 
-        # 6. First click missed (never saw HP bar): 1x re-click at 3.0s, release at 5.5s
+        # 6. First click missed (never saw HP bar): 1x re-click at 1.8s, release at 4.0s
         if not self.saw_hp_bar and mob is not None:
-            if not self.unengaged_reclick_sent and elapsed >= float(a_cfg.get("unengaged_reclick_sec", 2.8)):
+            if not self.unengaged_reclick_sent and elapsed >= float(a_cfg.get("unengaged_reclick_sec", 1.8)):
                 self.unengaged_reclick_sent = True
                 logger.info("Archer RECLICK unengaged mob#%s (%.1fs)", mob.track_id, elapsed)
                 return self._click_mob(mob, f"archer_reclick_unengaged_mob#{mob.track_id}")
-            if elapsed >= float(a_cfg.get("unengaged_timeout_sec", 4.8)):
+            if elapsed >= float(a_cfg.get("unengaged_timeout_sec", 4.0)):
                 logger.info("Archer RELEASE unengaged mob#%s (%.1fs)", mob.track_id, elapsed)
                 self._release_lock(now, ignore_sec=retry_ignore)
                 return self._run_scan(frame)
-            if elapsed >= 0.55:
-                pitch_acts = self._maybe_fix_pov(frame, float(a_cfg.get("pov_fix_cooldown_sec", 1.5)))
+            if elapsed >= 0.25:
+                pitch_acts = self._maybe_fix_pov(frame, float(a_cfg.get("pov_fix_cooldown_sec", 0.55)))
                 if pitch_acts:
                     return pitch_acts
             return []
 
-        # 7. Extreme frozen HP bar only (8.5s re-click 1x, 14.0s release) — ZERO interference with normal fights!
+        # 7. Extreme frozen HP bar only (10.0s re-click 1x, 17.0s release) — ZERO interference with normal fights!
         if self.saw_hp_bar and active_hp_bar and mob is not None:
             no_drop = now - self.last_hp_drop_ts
             if not self.stall_reclick_sent and no_drop >= float(a_cfg.get("stall_reclick_sec", 10.0)):
                 self.stall_reclick_sent = True
                 logger.info("Archer RECLICK frozen-bar mob#%s (%.1fs)", mob.track_id, no_drop)
                 return self._click_mob(mob, f"archer_reclick_stall_mob#{mob.track_id}")
-            if no_drop >= float(a_cfg.get("no_damage_stall_sec", 16.0)):
+            if no_drop >= float(a_cfg.get("no_damage_stall_sec", 17.0)):
                 logger.info("Archer RELEASE frozen-bar mob#%s (%.1fs)", mob.track_id, no_drop)
                 self._release_lock(now, ignore_sec=retry_ignore)
                 return self._run_scan(frame)
 
         # Hands-off auto-arrow until dead: gently level tilted camera via MMB drag without breaking lock!
-        if elapsed >= 0.55:
-            pitch_acts = self._maybe_fix_pov(frame, float(a_cfg.get("pov_fix_cooldown_sec", 1.5)))
+        if elapsed >= 0.25:
+            pitch_acts = self._maybe_fix_pov(frame, float(a_cfg.get("pov_fix_cooldown_sec", 0.55)))
             if pitch_acts:
                 return pitch_acts
         return []

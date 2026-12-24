@@ -18,6 +18,7 @@ from ryl_ai_bot.db.database import BotDatabase
 from ryl_ai_bot.drill.combat_drill import DrillPhase
 from ryl_ai_bot.drill.drill_hfsm import DrillHFSM
 from ryl_ai_bot.input.ahk_client import AhkBridgeClient, InputDriver, MockInputDriver
+from ryl_ai_bot.input.intents import MmbPitchIntent, MmbYawIntent, MouseLookIntent
 from ryl_ai_bot.input.win32_direct import Win32DirectInputDriver
 from ryl_ai_bot.models import BotState, PerceptionFrame, Point2D, WorldClass
 from ryl_ai_bot.perception.capture import FrameCapture, WindowGuard
@@ -274,7 +275,6 @@ class BotRuntimeEngine:
                 FarmPhase.LOOT_E,
                 DrillPhase.DRILL_ENGAGE,
                 DrillPhase.AIM_AND_CLOSE_IN,
-                ArcherPhase.LOCKED_RANGED,
             )
         )
         if (
@@ -341,7 +341,7 @@ class BotRuntimeEngine:
         prev_state = self.hfsm.state
         intents = self.hfsm.step(frame)
         if self.hfsm.state != prev_state:
-            logger.info("State: %s -> %s", prev_state.value, self.hfsm.state.value)
+            logger.info("State: %s -> %s (origin=%s)", prev_state.value, self.hfsm.state.value, client_origin)
             if self.hfsm.state in (
                 BotState.TOWN_DECIDER,
                 BotState.TRAVEL_WASD_TO_SPOT,
@@ -359,6 +359,22 @@ class BotRuntimeEngine:
             if self._is_killed() or self.hfsm.paused:
                 return []
             logger.info("Intent (%s): %s [%s]", "OK" if executed else "BLOCKED", type(intent).__name__, intent.reason)
+            if not executed:
+                fail_fn = getattr(self.hfsm, "notify_intent_failed", None)
+                if callable(fail_fn):
+                    fail_fn(intent, now)
+            if executed and (
+                isinstance(intent, (MmbPitchIntent, MmbYawIntent))
+                or (isinstance(intent, MouseLookIntent) and (intent.dx != 0 or intent.dy != 0))
+            ):
+                # Camera drags shift the whole screen — clear fake ByteTracker velocities so lead never overshoots!
+                self.perception.tracker.zero_velocities()
+            if executed and (
+                isinstance(intent, MmbPitchIntent)
+                or (isinstance(intent, MouseLookIntent) and intent.dy != 0)
+            ):
+                # Re-evaluate camera pitch immediately on the next tick instead of reading a stale pre-drag cache
+                self.perception.reset_pov_only()
             if executed and intent.reason in (
                 "click_addon_keep_dest",
                 "3h_maintenance_recall_kill",

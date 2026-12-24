@@ -232,7 +232,7 @@ DoRelativeDrag(sx, sy, dx, dy, steps) {
         if (stepX != 0 || stepY != 0) {
             DllCall("mouse_event", "UInt", 0x0001, "Int", stepX, "Int", stepY, "UInt", 0, "UPtr", 0)
         }
-        Sleep 12
+        Sleep (dx = 0 ? 8 : 12)
     }
     Sleep 18
     Click("Middle Up")

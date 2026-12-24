@@ -43,19 +43,28 @@ def test_ahk_key_seq_wire_format_and_bridge_handler():
     assert cfg.farming["weather_command"] == "/setweather 50"
     assert cfg.models["yolo_world"]["threads"] == 2
     assert cfg.models["yolo_world"]["backend"] == "onnxruntime"
-    assert cfg.farming["min_mob_click_y"] == 145.0
-    assert cfg.farming["pov_pitch_step_dy"] == 40
+    assert cfg.farming["min_mob_click_y"] == 214.0
+    assert cfg.farming["min_horizon_mob_height"] == 44.0
+    assert cfg.farming["pov_check_interval_sec"] == 0.15
+    assert cfg.farming["pov_instant_confirm_confidence"] == 0.94
+    assert cfg.farming["pov_pitch_step_dy"] == 72
+    assert cfg.farming["pov_pitch_fast_step_dy"] == 95
     assert cfg.farming["pov_pitch_min_confidence"] == 0.80
-    assert cfg.archer["pov_fix_cooldown_sec"] == 1.5
+    assert cfg.archer["pov_fix_cooldown_sec"] == 0.55
+    assert cfg.archer["pov_scan_fix_cooldown_sec"] == 0.45
+    assert cfg.navigation["walk_pov_fix_cooldown_sec"] == 0.45
     assert cfg.archer["tracker_max_center_dist_px"] == 85.0
+    assert cfg.archer["max_acquire_dist_px"] == 230.0
     assert cfg.archer["close_priority_dist_px"] == 130.0
-    assert cfg.archer["missed_click_brake_units"] == 14.0
+    assert cfg.archer["missed_click_brake_units"] == 6.5
     assert cfg.archer["stall_reclick_sec"] == 10.0
     assert cfg.archer["no_damage_stall_sec"] == 17.0
-    assert cfg.archer["click_y_ratio"] == 0.46
+    assert cfg.archer["click_y_ratio"] == 0.52
+    assert cfg.archer["click_hover_wobble"] is False
+    assert cfg.archer["velocity_lead_sec"] == 0.18
     assert cfg.archer["orphan_hp_bar_min_conf"] == 0.65
-    assert cfg.archer["unengaged_reclick_sec"] == 3.0
-    assert cfg.archer["unengaged_timeout_sec"] == 5.5
+    assert cfg.archer["unengaged_reclick_sec"] == 1.8
+    assert cfg.archer["unengaged_timeout_sec"] == 4.0
     assert cfg.archer["hp_bar_gone_confirm_sec"] == 3.8
     assert cfg.archer["post_kill_wait_sec"] == 2.2
     assert cfg.archer["yaw_sweep_interval_sec"] == 0.85
@@ -102,7 +111,7 @@ def test_archer_v7_stand_and_shoot_zero_kite_zero_half_hp_switch_and_watchdogs()
     cfg = load_config("config/archer_800x600.yaml")
     ctrl = ArcherCombatController(cfg)
 
-    # 1. Zero Anti-KS + 1x lock click on upper body (hover_wobble=True, zero loot E)
+    # 1. Zero Anti-KS + 1x lock click at 0.52 ratio (hover_wobble=False like GOLD 800, zero loot E)
     other_pl = _player(510, 260, tid=88)
     wounded_mob = _mob(520, 260, tid=11, hp=0.45)
     bag = Detection(WorldClass.GOLD_BAG.value, 0.95, BBox(390, 315, 410, 335))
@@ -116,7 +125,7 @@ def test_archer_v7_stand_and_shoot_zero_kite_zero_half_hp_switch_and_watchdogs()
     )
     assert ctrl.phase == ArcherPhase.LOCKED_RANGED and ctrl.locked_mob_id == 11
     assert not any(isinstance(a, AutoLootEIntent) for a in acts_lock)
-    assert any(isinstance(a, ClickIntent) and a.hover_wobble and "mob#11" in a.reason for a in acts_lock)
+    assert any(isinstance(a, ClickIntent) and (not a.hover_wobble) and "mob#11" in a.reason for a in acts_lock)
 
     # 2. Half-HP flat bar for 4.5s + closer neighbor + stray exp_kill_event -> ZERO switch, ZERO spam re-click!
     flat_bar = Detection(WorldClass.MOB_HP_BAR.value, 0.88, BBox(495, 225, 527, 230))  # 32px
@@ -138,13 +147,22 @@ def test_archer_v7_stand_and_shoot_zero_kite_zero_half_hp_switch_and_watchdogs()
     real_here = _mob(522, 262, tid=99, hp=0.40)
     ctrl.step(PerceptionFrame(timestamp=14.9, coords=CoordReading(1839, 3432, 0.99), world_detections=[hijack_far, real_here, flat_bar]))
     assert ctrl.locked_mob_id == 99
+    # ID hijack at 77px WITHOUT bar match MUST be rejected (direct <= 65px)!
+    hijack_77 = _mob(445, 262, tid=99, hp=None)
+    assert ctrl._resolve_locked_mob(PerceptionFrame(timestamp=14.95, world_detections=[hijack_77])) is None
+    # Meanwhile 77px WITH anchored HP bar still matching <=52px stays locked (restore position after check)!
+    ctrl.locked_bar_last_pos = Point2D(460.0, 228.0)
+    bar_77 = Detection(WorldClass.MOB_HP_BAR.value, 0.88, BBox(442, 225, 474, 230))
+    assert ctrl._resolve_locked_mob(PerceptionFrame(timestamp=14.96, world_detections=[hijack_77, bar_77])) is hijack_77
+    ctrl.locked_bar_last_pos = Point2D(flat_bar.bbox.cx, flat_bar.bbox.cy)
+    ctrl.step(PerceptionFrame(timestamp=14.98, coords=CoordReading(1839, 3432, 0.99), world_detections=[real_here, flat_bar]))
 
     # 4. Latched EXP kill (1.5s window): wait >=0.35s bar-missing grace (no 1-frame flicker switch!), then kills & clicks #22!
     assert ctrl.step(PerceptionFrame(timestamp=15.0, coords=CoordReading(1839, 3432, 0.99), world_detections=[real_here, closer_mob])) == []
     assert ctrl.phase == ArcherPhase.LOCKED_RANGED and ctrl.locked_mob_id == 99
     acts_latched = ctrl.step(PerceptionFrame(timestamp=15.4, coords=CoordReading(1839, 3432, 0.99), world_detections=[real_here, closer_mob]))
     assert ctrl.total_kills == 1 and 99 in ctrl.ignored_mob_until
-    assert any(isinstance(a, ClickIntent) and "mob#22" in a.reason and a.hover_wobble for a in acts_latched)
+    assert any(isinstance(a, ClickIntent) and "mob#22" in a.reason and (not a.hover_wobble) for a in acts_latched)
     ctrl.reset()
 
     # 4b. Pack anti-hijack: locked #10 at (400,260) vanishes 1 frame -> neighbor #11 at (448,260) (48px away) MUST NOT steal lock!
@@ -157,15 +175,20 @@ def test_archer_v7_stand_and_shoot_zero_kite_zero_half_hp_switch_and_watchdogs()
     assert ctrl.locked_mob_id == 10
     ctrl.reset()
 
-    # 4c. Overlapping pack HP-bar anchor: MUST stay glued to shrinking w=16 bar instead of jumping to neighbor w=54 bar!
+    # 4c. Overlapping pack HP-bar anchor: MUST stay glued to shrinking w=16 bar & reject neighbor bar 101px away even if w<=lowest+8!
     m_pk = Detection("dark_knight", 0.90, BBox(330, 260, 390, 330), track_id=30)
     b_shr1 = Detection(WorldClass.MOB_HP_BAR.value, 0.88, BBox(335, 240, 375, 246))   # 40px
     b_shr2 = Detection(WorldClass.MOB_HP_BAR.value, 0.88, BBox(335, 240, 351, 246))   # 16px
     b_nbr = Detection(WorldClass.MOB_HP_BAR.value, 0.88, BBox(365, 242, 419, 248))    # 54px neighbor!
+    b_101 = Detection(WorldClass.MOB_HP_BAR.value, 0.88, BBox(435, 242, 455, 248))    # 20px bar 101px away!
     ctrl.step(PerceptionFrame(timestamp=17.0, coords=CoordReading(880, 2671, 0.99), world_detections=[m_pk, b_shr1]))
     ctrl.step(PerceptionFrame(timestamp=17.3, coords=CoordReading(880, 2671, 0.99), world_detections=[m_pk, b_shr1]))
     ctrl.step(PerceptionFrame(timestamp=17.6, coords=CoordReading(880, 2671, 0.99), world_detections=[m_pk, b_shr2, b_nbr]))
     assert ctrl.locked_bar_last_pos is not None and abs(ctrl.locked_bar_last_pos.x - b_shr2.bbox.cx) <= 2.0
+    assert ctrl._find_locked_hp_bar(PerceptionFrame(timestamp=17.9, world_detections=[m_pk, b_101]), m_pk) is None
+    ctrl.on_camera_shift(20.0, -30.0)
+    assert abs(ctrl.locked_bar_last_pos.x - (b_shr2.bbox.cx - 20.0)) <= 1.0
+    assert abs(ctrl.locked_bar_last_pos.y - (b_shr2.bbox.cy + 30.0)) <= 1.0
     ctrl.reset()
 
     # 5. Zero random running: point-blank mob + under_attack=True + red_marked_mob_ids -> ZERO evade_kite ever!
@@ -187,11 +210,11 @@ def test_archer_v7_stand_and_shoot_zero_kite_zero_half_hp_switch_and_watchdogs()
     assert not any(isinstance(a, ClickIntent) and "point_blank_reclick" in a.reason for a in all_pb_acts)
     ctrl.reset()
 
-    # 6. Ground-walk brake: 6u walk into bow range does NOT false-brake; >=14.0u missed ground walk brakes cleanly!
+    # 6. Ground-walk brake: 4u walk into bow range does NOT false-brake; >=6.5u missed ground walk brakes cleanly!
     far_walk = _mob(540, 270, tid=41, hp=None)
     ctrl.step(PerceptionFrame(timestamp=30.0, coords=CoordReading(1823, 3442, 0.99), world_detections=[far_walk]))
-    assert ctrl.step(PerceptionFrame(timestamp=30.3, coords=CoordReading(1829, 3442, 0.99), world_detections=[far_walk])) == []
-    acts_br = ctrl.step(PerceptionFrame(timestamp=30.6, coords=CoordReading(1839, 3442, 0.99), world_detections=[far_walk]))
+    assert ctrl.step(PerceptionFrame(timestamp=30.3, coords=CoordReading(1827, 3442, 0.99), world_detections=[far_walk])) == []
+    acts_br = ctrl.step(PerceptionFrame(timestamp=30.6, coords=CoordReading(1830, 3442, 0.99), world_detections=[far_walk]))
     assert any(isinstance(a, ClickIntent) and a.reason == "archer_brake_missed_ground_walk" for a in acts_br)
     ctrl.reset()
 
@@ -220,14 +243,14 @@ def test_archer_v7_stand_and_shoot_zero_kite_zero_half_hp_switch_and_watchdogs()
     assert ctrl.total_kills == 3 and 51 in ctrl.ignored_mob_until
     ctrl.reset()
 
-    # 8. Unengaged mob: 1x re-click at 3.0s, release & ignore at 5.5s
+    # 8. Unengaged mob: 1x re-click at 1.8s, release & ignore at 4.0s
     far_mob = _mob(610, 250, tid=33, hp=None)
     ctrl.step(PerceptionFrame(timestamp=60.0, coords=CoordReading(1839, 3432, 0.99), world_detections=[far_mob]))
-    assert ctrl.step(PerceptionFrame(timestamp=62.5, coords=CoordReading(1839, 3432, 0.99), world_detections=[far_mob])) == []
-    acts_rc = ctrl.step(PerceptionFrame(timestamp=63.1, coords=CoordReading(1839, 3432, 0.99), world_detections=[far_mob]))
+    assert ctrl.step(PerceptionFrame(timestamp=61.5, coords=CoordReading(1839, 3432, 0.99), world_detections=[far_mob])) == []
+    acts_rc = ctrl.step(PerceptionFrame(timestamp=61.9, coords=CoordReading(1839, 3432, 0.99), world_detections=[far_mob]))
     assert any(isinstance(a, ClickIntent) and "reclick_unengaged_mob#33" in a.reason for a in acts_rc)
-    assert ctrl.step(PerceptionFrame(timestamp=65.0, coords=CoordReading(1839, 3432, 0.99), world_detections=[far_mob])) == []
-    ctrl.step(PerceptionFrame(timestamp=65.6, coords=CoordReading(1839, 3432, 0.99), world_detections=[far_mob]))
+    assert ctrl.step(PerceptionFrame(timestamp=63.8, coords=CoordReading(1839, 3432, 0.99), world_detections=[far_mob])) == []
+    ctrl.step(PerceptionFrame(timestamp=64.1, coords=CoordReading(1839, 3432, 0.99), world_detections=[far_mob]))
     assert ctrl.phase == ArcherPhase.SCAN and 33 in ctrl.ignored_mob_until
     ctrl.reset()
 
@@ -318,17 +341,17 @@ def test_archer_qa_orphan_bar_cross_nms_tracker_range_split_hp_and_2line_exp():
     assert any(isinstance(a, ClickIntent) and a.x == 568 for a in acts_o2)
     ctrl.reset()
 
-    # 1b. Attack visible mob immediately even if camera POV reports GROUND_TOO_HIGH, then level POV smoothly on next LOCKED_RANGED tick!
+    # 1b. Attack visible mob immediately even if camera POV reports GROUND_TOO_HIGH, then level POV adaptively (72px / 95px, 0.55s cd)!
     from ryl_ai_bot.input.intents import MmbPitchIntent
     ground_mob = Detection("elepan", 0.90, BBox(410, 240, 450, 290), track_id=77)
-    acts_g = ctrl.step(PerceptionFrame(timestamp=1.8, coords=CoordReading(880, 2671, 0.99), pov=POVClass.GROUND_TOO_HIGH, world_detections=[ground_mob]))
+    acts_g = ctrl.step(PerceptionFrame(timestamp=1.8, coords=CoordReading(880, 2671, 0.99), pov=POVClass.GROUND_TOO_HIGH, pov_confidence=0.88, world_detections=[ground_mob]))
     assert any(isinstance(a, ClickIntent) and "mob#77" in a.reason for a in acts_g)
-    acts_p = ctrl.step(PerceptionFrame(timestamp=2.5, coords=CoordReading(880, 2671, 0.99), pov=POVClass.GROUND_TOO_HIGH, world_detections=[ground_mob]))
-    assert any(isinstance(a, MmbPitchIntent) and a.dy == -40 and a.reason == "archer_pov_up" for a in acts_p)
+    acts_p = ctrl.step(PerceptionFrame(timestamp=2.1, coords=CoordReading(880, 2671, 0.99), pov=POVClass.GROUND_TOO_HIGH, pov_confidence=0.88, world_detections=[ground_mob]))
+    assert any(isinstance(a, MmbPitchIntent) and a.dy == -72 and a.steps == 3 and a.reason == "archer_pov_up" for a in acts_p)
     assert ctrl.locked_mob_id == 77
-    assert ctrl.step(PerceptionFrame(timestamp=3.1, coords=CoordReading(880, 2671, 0.99), pov=POVClass.SKY_TOO_LOW, world_detections=[ground_mob])) == []  # cooldown 1.5s
-    acts_pd = ctrl.step(PerceptionFrame(timestamp=4.1, coords=CoordReading(880, 2671, 0.99), pov=POVClass.SKY_TOO_LOW, world_detections=[ground_mob]))
-    assert any(isinstance(a, MmbPitchIntent) and a.dy == 40 and a.reason == "archer_pov_down" for a in acts_pd)
+    assert ctrl.step(PerceptionFrame(timestamp=2.5, coords=CoordReading(880, 2671, 0.99), pov=POVClass.SKY_TOO_LOW, pov_confidence=0.97, world_detections=[ground_mob])) == []  # cooldown 0.55s
+    acts_pd = ctrl.step(PerceptionFrame(timestamp=2.7, coords=CoordReading(880, 2671, 0.99), pov=POVClass.SKY_TOO_LOW, pov_confidence=0.97, world_detections=[ground_mob]))
+    assert any(isinstance(a, MmbPitchIntent) and a.dy == 95 and a.steps == 3 and a.reason == "archer_pov_down" for a in acts_pd)
     ctrl.reset()
 
     # 1c. Real close Elepan beats orphan HP bar even when orphan has high confidence
@@ -337,11 +360,13 @@ def test_archer_qa_orphan_bar_cross_nms_tracker_range_split_hp_and_2line_exp():
     assert ctrl.locked_mob_id == 5 and any(isinstance(a, ClickIntent) and "mob#5" in a.reason for a in acts_prio)
     ctrl.reset()
 
-    # 2. Range-first priority: close Elepan (<=280px) beats out-of-range Dark Knight (>280px),
-    # and close Dark Knight (<=130px) beats distant chipped Dark Knight (>130px)!
+    # 2. Range-first priority: close Elepan (<=230px) beats out-of-range Dark Knight (>230px) EVEN if DK has HP bar!
+    # Also rejects flat corpse boxes & horizon mobs above y=214 (matching GOLD 800)!
     near_ele = Detection("elepan", 0.90, BBox(410, 240, 450, 290), track_id=1)
-    edge_dk = Detection("dark_knight", 0.90, BBox(740, 200, 790, 260), track_id=2)
-    acts_r = ctrl.step(PerceptionFrame(timestamp=2.0, coords=CoordReading(880, 2671, 0.99), world_detections=[near_ele, edge_dk]))
+    edge_dk = Detection("dark_knight", 0.90, BBox(740, 200, 790, 260), track_id=2, hp_ratio_est=0.6)
+    horizon_dk = Detection("dark_knight", 0.95, BBox(390, 160, 430, 210), track_id=98)  # click_y=186 < 214
+    corpse_dk = Detection("dark_knight", 0.95, BBox(340, 260, 405, 290), track_id=97)   # 65x30 flat corpse (2.17x)
+    acts_r = ctrl.step(PerceptionFrame(timestamp=2.0, coords=CoordReading(880, 2671, 0.99), world_detections=[horizon_dk, corpse_dk, edge_dk, near_ele]))
     assert ctrl.locked_mob_id == 1 and any(isinstance(a, ClickIntent) and "mob#1" in a.reason for a in acts_r)
     ctrl.reset()
     close_dk = Detection("dark_knight", 0.88, BBox(440, 250, 490, 300), track_id=3)
@@ -358,11 +383,14 @@ def test_archer_qa_orphan_bar_cross_nms_tracker_range_split_hp_and_2line_exp():
     dedup = pipe._cross_class_mob_nms(dup, iou_thr=0.45)
     assert len(dedup) == 2 and {d.label for d in dedup} == {"elepan", "dark_knight"}
 
-    # 4. ByteTracker keeps track_id across dark_knight <-> elepan flicker
+    # 4. ByteTracker keeps track_id across dark_knight <-> elepan flicker & zero_velocities keeps ID while clearing vx/vy
     trk = ByteTracker(max_center_dist_px=65.0, screen_scale=1.0)
     t1 = trk.update([Detection("dark_knight", 0.90, BBox(300, 220, 350, 280))], timestamp=1.0)
-    t2 = trk.update([Detection("elepan", 0.85, BBox(302, 222, 352, 282))], timestamp=1.3)
-    assert t1[0].track_id == t2[0].track_id and t2[0].label == "elepan"
+    t2 = trk.update([Detection("elepan", 0.85, BBox(318, 222, 368, 282))], timestamp=1.3)
+    assert t1[0].track_id == t2[0].track_id and t2[0].label == "elepan" and abs(t2[0].vx) > 5.0
+    trk.zero_velocities()
+    t3 = trk.update([Detection("elepan", 0.85, BBox(318, 222, 368, 282))], timestamp=1.6)
+    assert t3[0].track_id == t1[0].track_id and abs(t3[0].vx) < 1e-6 and abs(t3[0].vy) < 1e-6
 
     # 5. Split floating cyan bar (e.g. damage text covering middle of 68px bar) stays full (~1.0), NOT false <0.50!
     split_im = np.zeros((600, 800, 3), dtype=np.uint8)
@@ -377,7 +405,47 @@ def test_archer_qa_orphan_bar_cross_nms_tracker_range_split_hp_and_2line_exp():
     assert ty <= 304
     fg_mob = Detection("dark_knight", 0.95, BBox(350, 335, 420, 472), track_id=10)
     _, ty_fg = ctrl._click_point(fg_mob)
-    assert ty_fg == round(335 + (472 - 335) * 0.46)
+    assert ty_fg == round(335 + (472 - 335) * 0.52)
+    moving_mob = Detection("dark_knight", 0.95, BBox(350, 260, 420, 340), track_id=12, vx=100.0, vy=-50.0)
+    mx, my = ctrl._click_point(moving_mob)
+    assert mx == round(385 + 18.0) and my == round(260 + 80 * 0.52 - 9.0)
+    spike_mob = Detection("dark_knight", 0.95, BBox(350, 260, 420, 340), track_id=13, vx=300.0, vy=0.0)
+    sx_p, _ = ctrl._click_point(spike_mob)
+    assert sx_p == 385  # outlier velocity > 180 px/s ignored
+
+    # 7. Fast POV instant-confirm (0.95 -> 1 frame, 0.85 -> 2 frames, 0.70 -> UNKNOWN) & reset_pov_only preserves _prev_exp_green_px
+    pipe.reset_pov_cache()
+    pipe._prev_exp_green_px = 123
+    seq_pov = iter([
+        (POVClass.GROUND_TOO_HIGH, 0.70),
+        (POVClass.GROUND_TOO_HIGH, 0.85),
+        (POVClass.GROUND_TOO_HIGH, 0.85),
+        (POVClass.SKY_TOO_LOW, 0.95),
+    ])
+    pipe.pov_classifier.classify = lambda _bgr: next(seq_pov)  # type: ignore[method-assign]
+    pipe.yolo_world.detect = lambda _bgr: []  # type: ignore[method-assign]
+    pipe.hud_ocr.read_coords = lambda _bgr, _now: CoordReading(880, 2671, 0.99)  # type: ignore[method-assign]
+    blank = np.zeros((600, 800, 3), dtype=np.uint8)
+    assert pipe.process(blank, now=1.0, state=BotState.FARM_MOUSE, skip_ui=True).pov == POVClass.UNKNOWN
+    assert pipe.process(blank, now=1.2, state=BotState.FARM_MOUSE, skip_ui=True).pov == POVClass.UNKNOWN
+    assert pipe.process(blank, now=1.4, state=BotState.FARM_MOUSE, skip_ui=True).pov == POVClass.GROUND_TOO_HIGH
+    pipe.reset_pov_only()
+    assert pipe._prev_exp_green_px == 123
+    f_fast = pipe.process(blank, now=1.5, state=BotState.FARM_MOUSE, skip_ui=True)
+    assert f_fast.pov == POVClass.SKY_TOO_LOW and f_fast.pov_confidence == 0.95
+
+    # 8. Low-HP stub (12px) kept ONLY with dark-navy right segment >=12px; occluded red self-HP panel without dark right rejected!
+    low_bar_im = np.zeros((600, 800, 3), dtype=np.uint8)
+    low_bar_im[260:264, 420:432] = (30, 220, 30)   # 12px green HP stub
+    low_bar_im[260:264, 432:444] = (95, 45, 25)    # 12px dark-navy unfilled right segment
+    assert any(d.label == WorldClass.MOB_HP_BAR.value for d in pipe._supplement_native_hp_bars(low_bar_im, []))
+    poison_stub_im = np.zeros((600, 800, 3), dtype=np.uint8)
+    poison_stub_im[260:264, 420:432] = (30, 220, 30)  # 12px green without navy framing
+    assert not any(d.label == WorldClass.MOB_HP_BAR.value for d in pipe._supplement_native_hp_bars(poison_stub_im, []))
+    occluded_red = np.zeros((600, 800, 3), dtype=np.uint8)
+    occluded_red[568:580, 18:36] = (40, 40, 200)   # 18px red fragment
+    occluded_red[568:580, 36:98] = (140, 140, 140) # bright popup covering bar right side (NOT dark/empty!)
+    assert pipe.read_archer_self_hp_ratio(occluded_red) is None
 
 
 def test_archer_hfsm_walk_from_town_2m_buff_and_vanish_heal_123(tmp_path: Path):
@@ -463,7 +531,10 @@ def test_archer_hfsm_walk_from_town_2m_buff_and_vanish_heal_123(tmp_path: Path):
         heals = [a for a in acts_heal if isinstance(a, KeySequenceIntent)]
         assert len(heals) == 1 and heals[0].reason == "archer_emergency_heal"
         assert heals[0].steps == (("x", 250), ("1", 250), ("2", 250), ("3", 250), ("z", 50))
-        assert any(isinstance(a, ClickIntent) and "mob#91" in a.reason for a in acts_heal)
+        # No stale ClickIntent on the same tick as KEY_SEQ; fresh next tick acquires DK #91!
+        assert not any(isinstance(a, ClickIntent) for a in acts_heal)
+        acts_post_heal = hfsm.step(PerceptionFrame(timestamp=120.7, coords=CoordReading(880, 2671, 0.99), mean_luma=32.0, world_detections=[ele_m, dk_m], self_hp_ratio=0.90))
+        assert any(isinstance(a, ClickIntent) and "mob#91" in a.reason for a in acts_post_heal)
         assert hfsm.total_heals == 1
         # Cooldown 18s prevents spam
         hfsm.step(PerceptionFrame(timestamp=125.0, coords=CoordReading(880, 2671, 0.99), mean_luma=32.0, self_hp_ratio=0.40))
@@ -479,8 +550,20 @@ def test_archer_hfsm_walk_from_town_2m_buff_and_vanish_heal_123(tmp_path: Path):
         hfsm.step(PerceptionFrame(timestamp=140.2, coords=CoordReading(930, 2671, 0.99), mean_luma=32.0, self_hp_ratio=0.40))
         acts_kb_em = hfsm.step(PerceptionFrame(timestamp=140.3, coords=CoordReading(930, 2671, 0.99), mean_luma=32.0, self_hp_ratio=0.40))
         assert not any(isinstance(a, ClickIntent) for a in acts_kb_em)
-        assert any(isinstance(a, KeySequenceIntent) and a.reason == "archer_emergency_heal" for a in acts_kb_em)
+        em_seq = next(a for a in acts_kb_em if isinstance(a, KeySequenceIntent) and a.reason == "archer_emergency_heal")
+        # 4c. Failed emergency heal KEY_SEQ triggers 1x immediate retry via notify_intent_failed()
+        hfsm.notify_intent_failed(em_seq, 140.4)
+        acts_retry = hfsm.step(PerceptionFrame(timestamp=140.5, coords=CoordReading(930, 2671, 0.99), mean_luma=32.0, self_hp_ratio=0.40))
+        assert any(isinstance(a, KeySequenceIntent) and a.reason == "archer_emergency_heal" for a in acts_retry)
         hfsm.transition(BotState.FARM_MOUSE, 141.0, "test_back_farm")
+        hfsm.nav.known_interface_mode = "mouse"
+        # 4d. Pending heal after vanish survives drift transition into LEASH_RETURN_WASD!
+        hfsm._pending_emergency_heal_ts = 142.0
+        hfsm._drift_streak = 1
+        hfsm.step(PerceptionFrame(timestamp=141.5, coords=CoordReading(930, 2671, 0.99), mean_luma=32.0))
+        assert hfsm.state == BotState.LEASH_RETURN_WASD and hfsm._pending_emergency_heal_ts == 142.0
+        hfsm._pending_emergency_heal_ts = None
+        hfsm.transition(BotState.FARM_MOUSE, 142.5, "test_back_farm_2")
         hfsm.nav.known_interface_mode = "mouse"
 
         # 5. Scheduled 120s (2 min) buff 6,7,8 is deferred while mid-kill (saw_hp_bar=True), then fires cleanly after kill!
@@ -490,9 +573,10 @@ def test_archer_hfsm_walk_from_town_2m_buff_and_vanish_heal_123(tmp_path: Path):
         assert not any(isinstance(a, KeySequenceIntent) for a in hfsm.step(PerceptionFrame(timestamp=221.0, coords=CoordReading(880, 2671, 0.99), mean_luma=32.0)))
         hfsm.combat.phase = ArcherPhase.SCAN
         hfsm.combat.saw_hp_bar = False
-        acts_b2 = hfsm.step(PerceptionFrame(timestamp=222.0, coords=CoordReading(880, 2671, 0.99), mean_luma=32.0))
+        acts_b2 = hfsm.step(PerceptionFrame(timestamp=222.0, coords=CoordReading(880, 2671, 0.99), mean_luma=32.0, world_detections=[dk_m]))
         seqs2 = [a for a in acts_b2 if isinstance(a, KeySequenceIntent)]
         assert len(seqs2) == 1 and seqs2[0].steps == (("x", 1000), ("6", 1000), ("7", 1000), ("8", 1000), ("z", 50))
+        assert not any(isinstance(a, ClickIntent) for a in acts_b2)
         assert hfsm.total_buffs == 2 and hfsm.total_heals == 2
     finally:
         db.close()
@@ -627,3 +711,19 @@ def test_archer_onnx_models_real_captures_and_night_pov():
     old_w2 = sorted(Path("dataset/raw_archer_800x600/W2_combat_drop").glob("*.png"))
     exp_kills = [f.name[-10:] for f in old_w2 if pipe.detect_exp_gain_chat(cv2.imread(str(f)))]
     assert exp_kills == ["622798.png", "629583.png", "637219.png"]
+
+    # 6. Video EXP detection catches compressed 'Obtained 4000/20000 experience' lines on elephant_darknight.mp4!
+    if vid_path.exists():
+        pipe._prev_exp_green_px = None
+        pipe._prev_exp_bottom = None
+        pipe._prev_exp_upper = None
+        cap = cv2.VideoCapture(str(vid_path))
+        vid_exp_hits = []
+        for ts in (24.0, 44.0, 46.0, 50.0, 54.0, 58.0, 59.0):
+            cap.set(cv2.CAP_PROP_POS_MSEC, ts * 1000.0)
+            ok, frm = cap.read()
+            assert ok
+            if pipe.detect_exp_gain_chat(cv2.resize(frm, (800, 600), interpolation=cv2.INTER_AREA)):
+                vid_exp_hits.append(ts)
+        cap.release()
+        assert 46.0 in vid_exp_hits and 54.0 in vid_exp_hits and len(vid_exp_hits) >= 2
