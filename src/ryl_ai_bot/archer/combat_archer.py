@@ -259,9 +259,23 @@ class ArcherCombatController:
     def has_engageable_target(self, frame: PerceptionFrame) -> bool:
         return bool(self._valid_mobs(frame))
 
+    def _maybe_fix_pov(self, frame: PerceptionFrame, cooldown_sec: float) -> list[ActionIntent]:
+        """Smoothly level camera pitch via MMB drag (does not interrupt left-click auto-arrow)."""
+        if frame.pov not in (POVClass.GROUND_TOO_HIGH, POVClass.SKY_TOO_LOW):
+            return []
+        now = frame.timestamp
+        if (now - self.last_pitch_fix_ts) < cooldown_sec:
+            return []
+        pitch_step = int(self.cfg.farming.get("pov_pitch_step_dy", 40))
+        sx_mid, sy_mid = int(round(400.0 * self.cfg.scale_x)), int(round(230.0 * self.cfg.scale_y))
+        self.last_pitch_fix_ts = now
+        if frame.pov == POVClass.GROUND_TOO_HIGH:
+            return [MmbPitchIntent(dy=-pitch_step, sx=sx_mid, sy=sy_mid, steps=5, reason="archer_pov_up")]
+        return [MmbPitchIntent(dy=pitch_step, sx=sx_mid, sy=sy_mid, steps=5, reason="archer_pov_down")]
+
     def _run_scan(self, frame: PerceptionFrame) -> list[ActionIntent]:
         now = frame.timestamp
-        # Attack visible engageable mobs FIRST; never stall combat to adjust camera pitch!
+        # Attack visible engageable mobs FIRST; camera pitch levels smoothly on the next LOCKED_RANGED tick!
         mobs = self._valid_mobs(frame)
         if mobs:
             target = mobs[0]
@@ -288,15 +302,9 @@ class ArcherCombatController:
             logger.info("Archer LOCK mob#%s at (%d,%d)", target.track_id, int(target.bbox.cx), int(target.bbox.cy))
             return click_acts
 
-        if (now - self.last_pitch_fix_ts) >= 1.8:
-            pitch_step = int(self.cfg.farming.get("pov_pitch_step_dy", 52))
-            sx_mid, sy_mid = int(round(400.0 * self.cfg.scale_x)), int(round(230.0 * self.cfg.scale_y))
-            if frame.pov == POVClass.GROUND_TOO_HIGH:
-                self.last_pitch_fix_ts = now
-                return [MmbPitchIntent(dy=-pitch_step, sx=sx_mid, sy=sy_mid, steps=5, reason="archer_pov_up")]
-            if frame.pov == POVClass.SKY_TOO_LOW:
-                self.last_pitch_fix_ts = now
-                return [MmbPitchIntent(dy=pitch_step, sx=sx_mid, sy=sy_mid, steps=5, reason="archer_pov_down")]
+        pitch_acts = self._maybe_fix_pov(frame, float(self.cfg.archer.get("pov_scan_fix_cooldown_sec", 1.2)))
+        if pitch_acts:
+            return pitch_acts
 
         if (now - self.last_yaw_sweep_ts) >= float(self.cfg.archer.get("yaw_sweep_interval_sec", 0.85)):
             self.last_yaw_sweep_ts = now
@@ -414,7 +422,7 @@ class ArcherCombatController:
             self._release_lock(now, ignore_sec=ignore)
             return self.brake_ground_walk("archer_brake_missed_ground_walk")
 
-        # 6. First click missed (never saw HP bar): 1x re-click at 2.8s, release at 4.8s
+        # 6. First click missed (never saw HP bar): 1x re-click at 3.0s, release at 5.5s
         if not self.saw_hp_bar and mob is not None:
             if not self.unengaged_reclick_sent and elapsed >= float(a_cfg.get("unengaged_reclick_sec", 2.8)):
                 self.unengaged_reclick_sent = True
@@ -424,9 +432,13 @@ class ArcherCombatController:
                 logger.info("Archer RELEASE unengaged mob#%s (%.1fs)", mob.track_id, elapsed)
                 self._release_lock(now, ignore_sec=retry_ignore)
                 return self._run_scan(frame)
+            if elapsed >= 0.55:
+                pitch_acts = self._maybe_fix_pov(frame, float(a_cfg.get("pov_fix_cooldown_sec", 1.5)))
+                if pitch_acts:
+                    return pitch_acts
             return []
 
-        # 7. Extreme frozen HP bar only (10s re-click 1x, 16s release) — ZERO interference with normal fights!
+        # 7. Extreme frozen HP bar only (8.5s re-click 1x, 14.0s release) — ZERO interference with normal fights!
         if self.saw_hp_bar and active_hp_bar and mob is not None:
             no_drop = now - self.last_hp_drop_ts
             if not self.stall_reclick_sent and no_drop >= float(a_cfg.get("stall_reclick_sec", 10.0)):
@@ -438,5 +450,9 @@ class ArcherCombatController:
                 self._release_lock(now, ignore_sec=retry_ignore)
                 return self._run_scan(frame)
 
-        # Hands-off auto-arrow until dead (zero random running, zero spam, zero half-HP switching!)
+        # Hands-off auto-arrow until dead: gently level tilted camera via MMB drag without breaking lock!
+        if elapsed >= 0.55:
+            pitch_acts = self._maybe_fix_pov(frame, float(a_cfg.get("pov_fix_cooldown_sec", 1.5)))
+            if pitch_acts:
+                return pitch_acts
         return []

@@ -350,7 +350,7 @@ class BotRuntimeEngine:
                 self.perception.hud_ocr.kalman.arm_teleport_jump()
                 self.perception.tracker.reset()
                 self.perception.reset_pov_cache()
-            elif self.hfsm.state == BotState.FARM_MOUSE:
+            elif self.hfsm.state in (BotState.FARM_MOUSE, BotState.LEASH_RETURN_WASD):
                 self.perception.reset_pov_cache()
         for intent in intents:
             if self._is_killed() or self.hfsm.paused:

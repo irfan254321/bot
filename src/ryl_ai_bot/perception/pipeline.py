@@ -658,7 +658,11 @@ class PerceptionPipeline:
                 else:
                     self._raw_pov_streak_cls = POVClass.UNKNOWN
                     self._raw_pov_streak_cnt = 0
-                    self._stable_pov = (raw_pov, raw_conf)
+                    # Never let sub-threshold SKY/GROUND bypass pitch_min_conf & confirm_frames!
+                    if raw_pov in (POVClass.SKY_TOO_LOW, POVClass.GROUND_TOO_HIGH):
+                        self._stable_pov = (POVClass.UNKNOWN, raw_conf)
+                    else:
+                        self._stable_pov = (raw_pov, raw_conf)
                 self._cached_pov = self._stable_pov
             pov, pov_conf = self._cached_pov
 

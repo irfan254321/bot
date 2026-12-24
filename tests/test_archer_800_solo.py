@@ -44,6 +44,9 @@ def test_ahk_key_seq_wire_format_and_bridge_handler():
     assert cfg.models["yolo_world"]["threads"] == 2
     assert cfg.models["yolo_world"]["backend"] == "onnxruntime"
     assert cfg.farming["min_mob_click_y"] == 145.0
+    assert cfg.farming["pov_pitch_step_dy"] == 40
+    assert cfg.farming["pov_pitch_min_confidence"] == 0.80
+    assert cfg.archer["pov_fix_cooldown_sec"] == 1.5
     assert cfg.archer["tracker_max_center_dist_px"] == 65.0
     assert cfg.archer["click_y_ratio"] == 0.46
     assert cfg.archer["orphan_hp_bar_min_conf"] == 0.65
@@ -293,10 +296,17 @@ def test_archer_qa_orphan_bar_cross_nms_tracker_range_split_hp_and_2line_exp():
     assert any(isinstance(a, ClickIntent) and a.x == 568 for a in acts_o2)
     ctrl.reset()
 
-    # 1b. Attack visible mob immediately even if camera POV reports GROUND_TOO_HIGH (never stall fighting for pitch!)
+    # 1b. Attack visible mob immediately even if camera POV reports GROUND_TOO_HIGH, then level POV smoothly on next LOCKED_RANGED tick!
+    from ryl_ai_bot.input.intents import MmbPitchIntent
     ground_mob = Detection("elepan", 0.90, BBox(410, 240, 450, 290), track_id=77)
     acts_g = ctrl.step(PerceptionFrame(timestamp=1.8, coords=CoordReading(880, 2671, 0.99), pov=POVClass.GROUND_TOO_HIGH, world_detections=[ground_mob]))
     assert any(isinstance(a, ClickIntent) and "mob#77" in a.reason for a in acts_g)
+    acts_p = ctrl.step(PerceptionFrame(timestamp=2.5, coords=CoordReading(880, 2671, 0.99), pov=POVClass.GROUND_TOO_HIGH, world_detections=[ground_mob]))
+    assert any(isinstance(a, MmbPitchIntent) and a.dy == -40 and a.reason == "archer_pov_up" for a in acts_p)
+    assert ctrl.locked_mob_id == 77
+    assert ctrl.step(PerceptionFrame(timestamp=3.1, coords=CoordReading(880, 2671, 0.99), pov=POVClass.SKY_TOO_LOW, world_detections=[ground_mob])) == []  # cooldown 1.5s
+    acts_pd = ctrl.step(PerceptionFrame(timestamp=4.1, coords=CoordReading(880, 2671, 0.99), pov=POVClass.SKY_TOO_LOW, world_detections=[ground_mob]))
+    assert any(isinstance(a, MmbPitchIntent) and a.dy == 40 and a.reason == "archer_pov_down" for a in acts_pd)
     ctrl.reset()
 
     # 1c. Real close Elepan beats orphan HP bar even when orphan has high confidence

@@ -83,6 +83,8 @@ farming:
   min_mob_click_y: 145.0
   min_horizon_mob_height: 24.0
   full_hp_bar_width_px: 64.0
+  pov_pitch_step_dy: 40
+  pov_pitch_min_confidence: 0.80
   weather_command: "/setweather 50"
   weather_mode: "night"
   weather_day_luma_threshold: 46.0
@@ -142,5 +144,7 @@ archer:
   post_kill_ignore_sec: 2.0
   yaw_sweep_dx: 140
   yaw_sweep_interval_sec: 0.85
+  pov_fix_cooldown_sec: 1.5
+  pov_scan_fix_cooldown_sec: 1.2
   max_unengaged_retries_per_mob: 2
   mob_retry_ignore_sec: 3.0
