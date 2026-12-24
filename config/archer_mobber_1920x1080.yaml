@@ -4,6 +4,12 @@ extends: "drill_1920x1080.yaml"
 
 bot_mode: "archer_mobber"
 
+models:
+  yolo_world:
+    path: "models/onnx_mobber_1080/yolo_world_mobber_1080.onnx"
+  pov_pitch_cnn:
+    path: "models/onnx_mobber_1080/pov_pitch_mobber_1080.onnx"
+
 database:
   path: "data/mobber_state.sqlite3"
   hard_negative_dir: "dataset/hard_negatives_mobber"

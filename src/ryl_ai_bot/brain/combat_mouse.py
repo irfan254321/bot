@@ -147,12 +147,31 @@ class MouseFarmController:
         scale_y = self.cfg.scale_y
         self_ignore_r = float(self.cfg.farming.get("self_ignore_radius_px", 58.0 * scale_x))
         min_player_h = float(self.cfg.farming.get("min_other_player_height_px", 26.0 * scale_y))
+        min_player_conf = float(self.cfg.models.get("yolo_world", {}).get("player_conf", 0.35))
         return [
             pl
             for pl in frame.find_world(WorldClass.PLAYER)
-            if (pl.bbox.height >= min_player_h or pl.confidence >= 0.50)
+            if pl.confidence >= min_player_conf
+            and (pl.bbox.height >= min_player_h or pl.confidence >= 0.50)
             and math.hypot(pl.bbox.cx - p_center.x, pl.bbox.cy - p_center.y) > self_ignore_r
         ]
+
+    def _stamp_foreign_mob_zones(self, frame: PerceptionFrame, now: float) -> None:
+        """Stamp already-flagged KS mobs & visibly wounded foreign mobs into foreign_loot_zones BEFORE loot scans."""
+        loot_ttl = float(self.cfg.farming.get("foreign_loot_memory_sec", 18.0))
+        clearly_wounded = float(self.cfg.farming.get("anti_ks_clearly_wounded_hp", 0.86))
+        for mob in frame.find_world(WorldClass.MOB_TARGET):
+            mid = mob.track_id
+            is_ks_mem = mid is not None and mid in self.ks_flagged_until and now < self.ks_flagged_until[mid]
+            is_ours = mid is not None and mid in self.engaged_mob_until and now < self.engaged_mob_until[mid]
+            is_wounded_foreign = (not is_ours) and (mob.hp_ratio_est is not None and mob.hp_ratio_est < clearly_wounded)
+            if is_ks_mem or is_wounded_foreign:
+                self._stamp_point(
+                    self.foreign_loot_zones,
+                    Point2D(mob.bbox.cx, mob.bbox.y2),
+                    now + loot_ttl,
+                    merge_r=45.0 * self.cfg.scale_x,
+                )
 
     def _update_foreign_presence(self, frame: PerceptionFrame, now: float) -> list[Detection]:
         """Track recently spotted other players and stamp ForeignLootZone around them so we never loot their kills."""
@@ -165,6 +184,7 @@ class MouseFarmController:
             self._stamp_point(self.recent_other_players, Point2D(pl.bbox.cx, pl.bbox.cy), now + player_ttl, merge_r=28.0 * self.cfg.scale_x)
             # Cover both player's body and feet drop zone around them
             self._stamp_point(self.foreign_loot_zones, Point2D(pl.bbox.cx, pl.bbox.y2), now + loot_ttl, merge_r=45.0 * self.cfg.scale_x)
+        self._stamp_foreign_mob_zones(frame, now)
         return others
 
     @staticmethod
@@ -176,11 +196,19 @@ class MouseFarmController:
         store.append((pt, until))
 
     def _clear_screen_foreign_memory_on_camera_turn(self, yaw_dx: float = 0.0, pitch_dy: float = 0.0) -> None:
-        """Shift or prune short-lived screen caches across yaw/pitch camera rotations."""
-        self.recent_other_players.clear()
+        """Shift screen-space foreign-player & loot caches across yaw/pitch camera rotations."""
+        w = float(self.cfg.screen_width)
+        h = float(self.cfg.screen_height)
         if yaw_dx != 0.0 or pitch_dy != 0.0:
-            w = float(self.cfg.screen_width)
-            h = float(self.cfg.screen_height)
+            shifted_players: list[tuple[Point2D, float]] = []
+            if yaw_dx == 0.0:
+                # Pitch drag keeps recent_other_players aligned vertically instead of wiping them
+                for pt, until in self.recent_other_players:
+                    ny = pt.y - pitch_dy
+                    if -60.0 <= ny <= (h + 60.0):
+                        shifted_players.append((Point2D(pt.x, ny), until))
+            self.recent_other_players = shifted_players
+
             shifted: list[tuple[Point2D, float]] = []
             for pt, until in self.foreign_loot_zones:
                 nx = pt.x - yaw_dx
@@ -189,6 +217,7 @@ class MouseFarmController:
                     shifted.append((Point2D(nx, ny), until))
             self.foreign_loot_zones = shifted
         else:
+            self.recent_other_players.clear()
             self.foreign_loot_zones.clear()
 
     def _valid_mobs(self, frame: PerceptionFrame) -> list[Detection]:
@@ -317,14 +346,44 @@ class MouseFarmController:
                 accepted.append(bag)
         return accepted
 
+    def _bag_blocked_by_foreign(
+        self,
+        b_pt: Point2D,
+        dist_feet: float,
+        other_players: list[Detection],
+        is_our_kill_pile: bool = False,
+    ) -> bool:
+        """Strict foreign-loot guard shared by SCAN, LOOT_E, and _count_new_gold_bags."""
+        scale_x = self.cfg.scale_x
+        foreign_r = float(self.cfg.farming.get("foreign_loot_radius_px", 185.0 * scale_x))
+        # Direct feet exception ONLY for a confirmed pile from our own kill when we are clearly closer than any passerby
+        nearest_other_dist = min(
+            [
+                min(
+                    math.hypot(b_pt.x - pl.bbox.cx, b_pt.y - pl.bbox.cy),
+                    math.hypot(b_pt.x - pl.bbox.cx, b_pt.y - pl.bbox.y2),
+                )
+                for pl in other_players
+            ]
+            + [b_pt.distance_to(pt) for pt, _ in self.recent_other_players],
+            default=9999.0,
+        )
+        if is_our_kill_pile and dist_feet <= (55.0 * scale_x) and dist_feet < nearest_other_dist * 0.65:
+            return False
+        if any(b_pt.distance_to(zp) <= foreign_r for zp, _ in self.foreign_loot_zones):
+            return True
+        if nearest_other_dist <= foreign_r:
+            return True
+        return False
+
     def _find_lootable_bags(self, frame: PerceptionFrame) -> list[tuple[float, Detection]]:
         """Return visible gold_bag detections sorted by distance to player's feet, excluding other players' piles."""
         now = frame.timestamp
         feet = self._player_feet()
         scale_x = self.cfg.scale_x
         scan_r = float(self.cfg.farming.get("loot_scan_radius_px", 440.0 * scale_x))
-        foreign_r = float(self.cfg.farming.get("foreign_loot_radius_px", 185.0 * scale_x))
         other_players = self._update_foreign_presence(frame, now)
+        is_our_kill_pile = self.phase == FarmPhase.LOOT_E and self.kill_origin_coords is not None
 
         bags: list[tuple[float, Detection]] = []
         for bag in self._candidate_gold_bags(frame):
@@ -332,19 +391,8 @@ class MouseFarmController:
             if dist_feet > scan_r:
                 continue
             b_pt = Point2D(bag.bbox.cx, bag.bbox.cy)
-            # In SCAN/LOOT_E (except right at our feet <=52px), reject gold near other players or inside ForeignLootZone!
-            if dist_feet > (52.0 * scale_x):
-                if any(b_pt.distance_to(zp) <= foreign_r for zp, _ in self.foreign_loot_zones):
-                    continue
-                if any(
-                    min(
-                        math.hypot(bag.bbox.cx - pl.bbox.cx, bag.bbox.cy - pl.bbox.cy),
-                        math.hypot(bag.bbox.cx - pl.bbox.cx, bag.bbox.cy - pl.bbox.y2),
-                    )
-                    < min(foreign_r, dist_feet * 0.95)
-                    for pl in other_players
-                ):
-                    continue
+            if self._bag_blocked_by_foreign(b_pt, dist_feet, other_players, is_our_kill_pile=is_our_kill_pile):
+                continue
             bags.append((dist_feet, bag))
         bags.sort(key=lambda item: item[0])
         return bags
@@ -399,23 +447,18 @@ class MouseFarmController:
         return False
 
     def _count_new_gold_bags(self, frame: PerceptionFrame) -> int:
-        """Count fresh gold_bag drops near the player or last mob position, ignoring other players' piles."""
+        """Count fresh gold_bag drops near the player or last mob position, strictly ignoring other players' piles."""
         p_center = self._player_center()
-        self_ignore_r = float(self.cfg.farming.get("self_ignore_radius_px", 58.0))
-        other_players = [
-            pl
-            for pl in frame.find_world(WorldClass.PLAYER)
-            if math.hypot(pl.bbox.cx - p_center.x, pl.bbox.cy - p_center.y) > self_ignore_r
-        ]
+        feet = self._player_feet()
+        other_players = self._update_foreign_presence(frame, frame.timestamp)
         count = 0
         for bag in self._candidate_gold_bags(frame):
             b_pt = Point2D(bag.bbox.cx, bag.bbox.cy)
             was_preexisting = any(b_pt.distance_to(old) <= 24.0 for old in self.initial_bag_positions)
             if was_preexisting:
                 continue
-            if b_pt.distance_to(p_center) > 95.0 and any(
-                math.hypot(b_pt.x - pl.bbox.cx, b_pt.y - pl.bbox.cy) < 65.0 for pl in other_players
-            ):
+            dist_feet = math.hypot(b_pt.x - feet.x, b_pt.y - feet.y)
+            if self._bag_blocked_by_foreign(b_pt, dist_feet, other_players, is_our_kill_pile=self.combat_engaged):
                 continue
             near_lock = self.locked_last_pos is not None and b_pt.distance_to(self.locked_last_pos) <= 280.0
             near_self = b_pt.distance_to(p_center) <= 320.0
@@ -531,6 +574,7 @@ class MouseFarmController:
                                     self.return_heading_deg = None
                                     self.return_unverified_yaws = 0
                                 self.return_anchor_coords = cur_coords
+                                self._clear_screen_foreign_memory_on_camera_turn(yaw_dx=float(dx))
                                 return [MmbYawIntent(dx=dx, sx=400, sy=220, steps=5, reason=f"mouse_return_yaw err={err:.1f}")]
                         # Strict yaw-gate: NEVER click forward (400, 215) while still facing >25 deg away from spot!
                         return []
@@ -553,17 +597,13 @@ class MouseFarmController:
             other_players = self._update_foreign_presence(frame, now)
             player_moving = self._update_player_motion(frame)
             active_hp_bar = self._has_active_combat_hp_bar(frame)
-            if active_hp_bar:
-                self.combat_engaged = True
 
             locked_det = self._resolve_locked_mob(frame, active_hp_bar)
             if locked_det is not None:
                 self.locked_last_pos = Point2D(locked_det.bbox.cx, locked_det.bbox.cy)
                 dist_mob_self = self.locked_last_pos.distance_to(p_center)
-                if dist_mob_self <= (95.0 * self.cfg.scale_x) and elapsed_lock >= 1.8:
-                    self.combat_engaged = True
 
-                # In-Flight Anti-KS Guard (before our character reaches melee & lands the 1st blow):
+                # In-Flight Anti-KS Guard (RUN BEFORE promoting combat_engaged so bystander HP bars cannot bypass it!):
                 # 1) If another player is closer to the mob than we are (within KS radius), abort & foot-brake!
                 # 2) If mob HP drops noticeably while our character is still far away (> 115px), someone else hit it!
                 if not self.combat_engaged:
@@ -601,11 +641,27 @@ class MouseFarmController:
                         self.combat_engaged = False
                         return self.brake_ground_walk("abort_ks_mid_chase")
 
+                if active_hp_bar and dist_mob_self <= (115.0 * self.cfg.scale_x):
+                    self.combat_engaged = True
+                if dist_mob_self <= (95.0 * self.cfg.scale_x) and elapsed_lock >= 1.8:
+                    self.combat_engaged = True
+
                 if locked_det.hp_ratio_est is not None:
                     if self.lock_initial_hp_ratio is None:
                         self.lock_initial_hp_ratio = locked_det.hp_ratio_est
                     elif dist_mob_self <= (115.0 * self.cfg.scale_x) and (self.lock_initial_hp_ratio - locked_det.hp_ratio_est) >= 0.06:
                         self.combat_engaged = True
+            elif active_hp_bar:
+                # Only promote from orphan HP bar when no foreign player is right inside our melee zone
+                if any(
+                    abs(bar.bbox.cx - p_center.x) <= (95.0 * self.cfg.scale_x)
+                    and abs(bar.bbox.cy - p_center.y) <= (90.0 * self.cfg.scale_y)
+                    for bar in frame.find_world(WorldClass.MOB_HP_BAR)
+                ) and not any(
+                    math.hypot(pl.bbox.cx - p_center.x, pl.bbox.cy - p_center.y) <= (120.0 * self.cfg.scale_x)
+                    for pl in other_players
+                ):
+                    self.combat_engaged = True
 
             new_bags = self._count_new_gold_bags(frame)
             # Gold Rustler drops 10 bags immediately while its dying ragdoll animation is still falling;

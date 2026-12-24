@@ -138,6 +138,53 @@ def test_foreign_loot_zone_blocks_other_player_gold_and_in_flight_ks_abort(tmp_p
         tracked = tr.update([mob_x, raised_hp], timestamp=40.0)
         assert tracked[0].hp_ratio_est is not None and tracked[0].hp_ratio_est < 0.80
         assert filter_valid_mobs(PerceptionFrame(timestamp=40.0, world_detections=tracked), cfg, set(), own_mob_ids=set()) == []
+
+        # 4. Stricter GOLD 800 foreign-loot guards:
+        #    (a) Equal-distance bag (~100px from us, ~105px from other player) MUST be rejected in SCAN (no *0.95 loophole!)
+        hfsm.farm.reset()
+        other_eq = _player(605, 328, tid=90, conf=0.42)
+        bag_eq = Detection(WorldClass.GOLD_BAG.value, 0.78, BBox(493, 321, 507, 335))  # 100px from feet (400,328), 105px from player
+        acts_eq = hfsm.step(
+            PerceptionFrame(
+                timestamp=50.0,
+                coords=CoordReading(596, 1845, 0.99),
+                pov=POVClass.IDEAL_POV,
+                world_detections=[other_eq, bag_eq],
+            )
+        )
+        assert not any(isinstance(a, ClickIntent) and a.reason == "walk_to_gold_bag" for a in acts_eq)
+
+        #    (b) Wounded foreign mob standing next to newly dropped bag stamps ForeignLootZone BEFORE SCAN checks gold!
+        hfsm.farm.reset()
+        wounded_foreign = _mob(560, 310, tid=301, hp=0.50)
+        bag_under_wounded = Detection(WorldClass.GOLD_BAG.value, 0.78, BBox(553, 325, 567, 339))
+        acts_wf = hfsm.step(
+            PerceptionFrame(
+                timestamp=60.0,
+                coords=CoordReading(596, 1845, 0.99),
+                pov=POVClass.IDEAL_POV,
+                world_detections=[wounded_foreign, bag_under_wounded],
+            )
+        )
+        assert not any(isinstance(a, ClickIntent) and a.reason == "walk_to_gold_bag" for a in acts_wf)
+
+        #    (c) Distant bystander HP bar during chase must NOT disable In-Flight Anti-KS abort!
+        hfsm.farm.reset()
+        mob_chase = _mob(660, 260, tid=401, hp=1.0)
+        hfsm.step(PerceptionFrame(timestamp=70.0, coords=CoordReading(596, 1845, 0.99), pov=POVClass.IDEAL_POV, world_detections=[mob_chase]))
+        assert hfsm.farm.phase == FarmPhase.LOCKED_ATTACK
+        bystander_hp = Detection(WorldClass.MOB_HP_BAR.value, 0.85, BBox(628, 220, 692, 225))
+        other_steal = _player(640, 262, tid=91, conf=0.45)
+        acts_byst = hfsm.step(
+            PerceptionFrame(
+                timestamp=70.6,
+                coords=CoordReading(602, 1845, 0.99),
+                pov=POVClass.IDEAL_POV,
+                world_detections=[mob_chase, bystander_hp, other_steal],
+            )
+        )
+        assert hfsm.farm.phase == FarmPhase.SCAN
+        assert any(isinstance(a, ClickIntent) and a.reason == "abort_ks_mid_chase" for a in acts_byst)
     finally:
         db.close()
 
