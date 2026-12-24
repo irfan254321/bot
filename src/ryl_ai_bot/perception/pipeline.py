@@ -360,12 +360,18 @@ class PerceptionPipeline:
                 if not framed:
                     continue
             cand_box = BBox(fx1, fy1, fx2, fy2)
-            is_dup = any(
-                ex.label == WorldClass.MOB_HP_BAR.value
-                and (ex.bbox.iou(cand_box) >= 0.15 or (abs(ex.bbox.cx - fcx) <= 26.0 and abs(ex.bbox.cy - fcy) <= 14.0))
-                for ex in merged
-            )
-            if not is_dup:
+            matched_dup: Detection | None = None
+            for ex in merged:
+                if ex.label == WorldClass.MOB_HP_BAR.value and (
+                    ex.bbox.iou(cand_box) >= 0.15
+                    or (abs(ex.bbox.cx - fcx) <= 26.0 and abs(ex.bbox.cy - fcy) <= 14.0)
+                ):
+                    matched_dup = ex
+                    break
+            if matched_dup is not None:
+                # Never discard pixel-frame verification behind a weak YOLO bar (0.32-0.64)!
+                matched_dup.confidence = max(matched_dup.confidence, 0.82)
+            else:
                 merged.append(Detection(label=WorldClass.MOB_HP_BAR.value, confidence=0.82, bbox=cand_box))
         return merged
 

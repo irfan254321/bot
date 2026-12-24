@@ -210,7 +210,8 @@ class ArcherCombatController:
         min_conf = float(self.cfg.archer.get("orphan_hp_bar_min_conf", 0.65))
         mobs = [d for d in frame.world_detections if d.label in ARCHER_MOB_LABELS]
         for idx, bar in enumerate(frame.find_world(WorldClass.MOB_HP_BAR)):
-            if bar.confidence < min_conf or bar.bbox.width < 18.0 * sx:
+            min_w = 10.0 * sx if bar.confidence >= 0.80 else 18.0 * sx
+            if bar.confidence < min_conf or bar.bbox.width < min_w:
                 continue
             has_owner = any(
                 abs(bar.bbox.cx - m.bbox.cx) <= max(62.0 * sx, m.bbox.width * 1.15)
@@ -516,15 +517,31 @@ class ArcherCombatController:
                     return pitch_acts
             return []
 
-        # 7. Extreme frozen HP bar only (10.0s re-click 1x, 17.0s release) — ZERO interference with normal fights!
-        if self.saw_hp_bar and active_hp_bar and mob is not None:
+        # 7. Extreme frozen HP bar only (10.0s re-click 1x, 17.0s release) — also works when mob body is occluded (mob is None)!
+        if self.saw_hp_bar and active_hp_bar and (mob is not None or locked_bar is not None):
             no_drop = now - self.last_hp_drop_ts
             if not self.stall_reclick_sent and no_drop >= float(a_cfg.get("stall_reclick_sec", 10.0)):
                 self.stall_reclick_sent = True
-                logger.info("Archer RECLICK frozen-bar mob#%s (%.1fs)", mob.track_id, no_drop)
-                return self._click_mob(mob, f"archer_reclick_stall_mob#{mob.track_id}")
+                if mob is not None:
+                    logger.info("Archer RECLICK frozen-bar mob#%s (%.1fs)", mob.track_id, no_drop)
+                    return self._click_mob(mob, f"archer_reclick_stall_mob#{mob.track_id}")
+                assert locked_bar is not None
+                tx = int(round(locked_bar.bbox.cx))
+                ty = int(round(locked_bar.bbox.y2 + 36.0 * self.cfg.scale_y))
+                if self.cfg.is_point_clickable(float(tx), float(ty)):
+                    logger.info("Archer RECLICK frozen-bar occluded mob#%s (%.1fs)", self.locked_mob_id, no_drop)
+                    return [
+                        ClickIntent(
+                            x=tx,
+                            y=ty,
+                            button="left",
+                            hold_ms=int(self.cfg.ahk.get("mob_click_hold_ms", 80)),
+                            hover_wobble=bool(self.cfg.archer.get("click_hover_wobble", False)),
+                            reason=f"archer_reclick_stall_bar_mob#{self.locked_mob_id}",
+                        )
+                    ]
             if no_drop >= float(a_cfg.get("no_damage_stall_sec", 17.0)):
-                logger.info("Archer RELEASE frozen-bar mob#%s (%.1fs)", mob.track_id, no_drop)
+                logger.info("Archer RELEASE frozen-bar mob#%s (%.1fs)", self.locked_mob_id, no_drop)
                 self._release_lock(now, ignore_sec=retry_ignore)
                 return self._run_scan(frame)
 

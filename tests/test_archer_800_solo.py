@@ -267,6 +267,17 @@ def test_archer_v7_stand_and_shoot_zero_kite_zero_half_hp_switch_and_watchdogs()
     assert ctrl.phase == ArcherPhase.SCAN and 61 in ctrl.ignored_mob_until
     ctrl.reset()
 
+    # 9b. Frozen HP bar with occluded mob body (mob is None, low-conf bar 0.55 not orphan-synth) still triggers reclick (10s) & release (17s)!
+    m_occ = _mob(405, 305, tid=63, hp=0.7)
+    b_occ = Detection(WorldClass.MOB_HP_BAR.value, 0.55, BBox(378, 285, 430, 293))
+    ctrl.step(PerceptionFrame(timestamp=90.0, coords=CoordReading(880, 2671, 0.99), world_detections=[m_occ, b_occ]))
+    assert ctrl.step(PerceptionFrame(timestamp=90.3, coords=CoordReading(880, 2671, 0.99), world_detections=[b_occ])) == []
+    acts_occ_rc = ctrl.step(PerceptionFrame(timestamp=100.4, coords=CoordReading(880, 2671, 0.99), world_detections=[b_occ]))
+    assert any(isinstance(a, ClickIntent) and "reclick_stall_bar_mob#63" in a.reason for a in acts_occ_rc)
+    ctrl.step(PerceptionFrame(timestamp=107.4, coords=CoordReading(880, 2671, 0.99), world_detections=[b_occ]))
+    assert ctrl.phase == ArcherPhase.SCAN and 63 in ctrl.ignored_mob_until
+    ctrl.reset()
+
     # 10. Hard max lock cap at 22.0s even while HP bar keeps shrinking
     m_cap = _mob(520, 260, tid=62, hp=0.9)
     ctrl.step(PerceptionFrame(timestamp=100.0, coords=CoordReading(1839, 3432, 0.99), world_detections=[m_cap, Detection(WorldClass.MOB_HP_BAR.value, 0.88, BBox(495, 225, 560, 230))]))
@@ -439,6 +450,14 @@ def test_archer_qa_orphan_bar_cross_nms_tracker_range_split_hp_and_2line_exp():
     low_bar_im[260:264, 420:432] = (30, 220, 30)   # 12px green HP stub
     low_bar_im[260:264, 432:444] = (95, 45, 25)    # 12px dark-navy unfilled right segment
     assert any(d.label == WorldClass.MOB_HP_BAR.value for d in pipe._supplement_native_hp_bars(low_bar_im, []))
+    # Existing weak YOLO bar (0.37) overlapping a pixel-verified green+navy bar is PROMOTED to 0.82 (no duplicate added)!
+    weak_dup = Detection(WorldClass.MOB_HP_BAR.value, 0.37, BBox(418, 258, 444, 266))
+    promoted = pipe._supplement_native_hp_bars(low_bar_im, [weak_dup])
+    assert len(promoted) == 1 and promoted[0].confidence >= 0.82
+    # _all_mobs accepts 12px verified orphan (0.82) while still rejecting 12px unverified orphan (0.48)
+    assert len(ctrl._all_mobs(PerceptionFrame(timestamp=1.0, world_detections=promoted))) == 1
+    weak_12 = Detection(WorldClass.MOB_HP_BAR.value, 0.48, BBox(418, 258, 430, 264))
+    assert len(ctrl._all_mobs(PerceptionFrame(timestamp=1.0, world_detections=[weak_12]))) == 0
     poison_stub_im = np.zeros((600, 800, 3), dtype=np.uint8)
     poison_stub_im[260:264, 420:432] = (30, 220, 30)  # 12px green without navy framing
     assert not any(d.label == WorldClass.MOB_HP_BAR.value for d in pipe._supplement_native_hp_bars(poison_stub_im, []))
