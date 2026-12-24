@@ -391,8 +391,12 @@ class BotRuntimeEngine:
             w_cnt = len(frame.world_detections)
             u_cnt = len(frame.ui_detections)
             maint_min = int(round(self.hfsm.maintenance_remaining_minutes(now)))
+            extra = ""
+            if self.cfg.is_archer_mode:
+                hp_s = f"{frame.self_hp_ratio:.2f}" if frame.self_hp_ratio is not None else "-"
+                extra = f" phase={self.hfsm.farm.phase.value} hp={hp_s}"
             logger.info(
-                "Tick state=%s mode=%s coords=%s pov=%s world=%d ui=%d kills=%d maint_in=%dm",
+                "Tick state=%s mode=%s coords=%s pov=%s world=%d ui=%d kills=%d maint_in=%dm%s",
                 self.hfsm.state.value,
                 self.hfsm.nav.known_interface_mode or "unknown",
                 c_str,
@@ -401,6 +405,7 @@ class BotRuntimeEngine:
                 u_cnt,
                 self.hfsm.farm.total_kills,
                 maint_min,
+                extra,
             )
         return intents
 

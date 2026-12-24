@@ -117,26 +117,27 @@ archer:
   emergency_heal_hp_threshold: 0.50
   emergency_heal_cooldown_sec: 18.0
   self_full_hp_width_px: 68.0
-  self_red_full_hp_width_px: 72.0
+  self_red_full_hp_width_px: 81.0
   under_attack_red_px_min: 100
   return_skillbar_key: "z"
-  return_skillbar_delay_ms: 20
+  return_skillbar_delay_ms: 50
   seq_key_hold_ms: 25
   # Combat lock (v7 ultra-simple Stand & Shoot: zero evade_kite, zero reclick spam, hands-off until dead)
   tracker_max_center_dist_px: 65.0
-  click_y_ratio: 0.36
+  click_y_ratio: 0.46
   max_acquire_dist_px: 280.0
+  orphan_hp_bar_min_conf: 0.65
   missed_click_brake_units: 5.0
-  unengaged_reclick_sec: 1.4
-  unengaged_timeout_sec: 2.8
-  stall_reclick_sec: 6.5
-  no_damage_stall_sec: 11.0
+  unengaged_reclick_sec: 2.2
+  unengaged_timeout_sec: 4.0
+  stall_reclick_sec: 8.0
+  no_damage_stall_sec: 13.0
   combat_max_lock_sec: 22.0
   exp_kill_latch_sec: 1.5
-  hp_bar_gone_confirm_sec: 1.6
-  post_kill_wait_sec: 0.65
+  hp_bar_gone_confirm_sec: 2.0
+  post_kill_wait_sec: 0.80
   post_kill_ignore_sec: 2.0
-  yaw_sweep_dx: 165
-  yaw_sweep_interval_sec: 0.55
+  yaw_sweep_dx: 140
+  yaw_sweep_interval_sec: 0.85
   max_unengaged_retries_per_mob: 2
   mob_retry_ignore_sec: 3.0

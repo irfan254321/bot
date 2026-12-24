@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 import queue
 import shutil
@@ -10,6 +11,8 @@ import threading
 from typing import Protocol
 
 from ryl_ai_bot.config import BotConfig
+
+logger = logging.getLogger(__name__)
 from ryl_ai_bot.input.intents import (
     ActionIntent,
     AutoLootEIntent,
@@ -288,7 +291,10 @@ class AhkBridgeClient:
         if wire is None:
             return False
         resp = self._send_line(wire)
-        return resp.startswith("OK|") or resp == "PONG"
+        ok = resp.startswith("OK|") or resp == "PONG"
+        if not ok:
+            logger.warning("AHK bridge rejected %r -> %r", wire, resp)
+        return ok
 
     def release_all(self) -> None:
         if self._check_ahk_hotkey_exit():

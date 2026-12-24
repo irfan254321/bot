@@ -125,7 +125,7 @@ class ArcherHFSM(BotHFSM):
             else:
                 self._low_hp_streak = 0
             em_cd = float(a_cfg.get("emergency_heal_cooldown_sec", 18.0))
-            if self._low_hp_streak >= 2 and (now - self.last_emergency_heal_ts) >= em_cd:
+            if self._low_hp_streak >= 3 and (now - self.last_emergency_heal_ts) >= em_cd:
                 self._low_hp_streak = 0
                 self.last_emergency_heal_ts = now
                 vanish_key = str(a_cfg.get("emergency_vanish_key", "1")).strip().lower()
@@ -133,7 +133,8 @@ class ArcherHFSM(BotHFSM):
                 px, py = self.cfg.farming.get("player_center", [400, 312])
                 self.combat._release_lock(now, ignore_sec=0.0, clear_evade_pause=True)
                 acts_em: list[ActionIntent] = list(stop_prefix)
-                if vanish_key:
+                # Only fire vanish (1 + right-click player center) when Mouse Mode cursor is active!
+                if vanish_key and self.nav.known_interface_mode == "mouse":
                     acts_em.append(TapKeyIntent(key=vanish_key, hold_ms=40, reason="archer_emergency_vanish_key"))
                     acts_em.append(
                         ClickIntent(
@@ -147,6 +148,7 @@ class ArcherHFSM(BotHFSM):
                     self._pending_emergency_heal_ts = now + vanish_delay
                     return acts_em
                 self._pending_emergency_heal_ts = now
+                return self._step_emergency_heal(frame, now, stop_prefix, allow_relock=allow_relock)
         else:
             self._low_hp_streak = 0
         return None

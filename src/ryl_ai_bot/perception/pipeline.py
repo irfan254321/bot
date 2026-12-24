@@ -375,52 +375,69 @@ class PerceptionPipeline:
         )
         px_f, py_f = float(px), float(py)
         full_self_w = max(24.0, float(self.cfg.archer.get("self_full_hp_width_px", 68.0 * self.cfg.scale_x)))
-        # 1. Bottom-left red HP bar (preferred when panel is expanded: never occluded by giant red damage text!)
+        # 1. Bottom-left red HP bar (preferred when panel is expanded: x=18..98 => full_w=81px, immune to damage text!)
         red_ratio: float | None = None
         if fh >= 588 and fw >= 110:
-            rroi = bgr[562:586, 20:104]
+            rroi = bgr[564:584, 16:104]
             rb = rroi[:, :, 0].astype(np.int16)
             rg = rroi[:, :, 1].astype(np.int16)
             rr = rroi[:, :, 2].astype(np.int16)
             red_px = (rr > 130) & (rg < 80) & (rb < 80)
             cols = np.where(red_px.sum(axis=0) >= 4)[0]
-            if cols.size >= 4:
+            if cols.size >= 4 and int(cols.min()) <= 10:
                 red_w = float(cols.max() - cols.min() + 1)
-                red_full = max(40.0, float(self.cfg.archer.get("self_red_full_hp_width_px", 72.0)))
+                red_full = max(40.0, float(self.cfg.archer.get("self_red_full_hp_width_px", 81.0)))
                 red_ratio = max(0.0, min(1.0, red_w / red_full))
         if red_ratio is not None:
             return red_ratio
 
         # 2. Fallback: floating cyan HP bar under name (merge horizontal fragments split by red damage numbers!)
         cyan_ratio: float | None = None
-        sx1, sx2 = max(0, int(px_f - 40)), min(fw, int(px_f + 40))
+        sx1, sx2 = max(0, int(px_f - 42)), min(fw, int(px_f + 42))
         sy1, sy2 = max(0, int(py_f - 4)), min(fh, int(py_f + 16))
         if sx2 > sx1 and sy2 > sy1:
             sroi = bgr[sy1:sy2, sx1:sx2]
             sb = sroi[:, :, 0].astype(np.int16)
             sg = sroi[:, :, 1].astype(np.int16)
             sr = sroi[:, :, 2].astype(np.int16)
-            cyan = ((sb > 170) & (sg > 180) & (sr > 130) & (sr < 225)).astype(np.uint8) * 255
+            cyan = ((sb > 160) & (sg > 170) & (sr > 115) & (sr < 245) & ((sb - sr) >= 5)).astype(np.uint8) * 255
             if int(cyan.max()) > 0:
                 num_c, _, st_c, _ = cv2.connectedComponentsWithStats(cyan)
                 row_spans: list[tuple[int, int, int]] = []  # (cy_row, x1, x2)
                 for i in range(1, num_c):
                     cx, cy, cw, ch, _ = [int(v) for v in st_c[i]]
-                    if 4 <= cw <= int(full_self_w + 10) and 2 <= ch <= 8:
+                    if 4 <= cw <= int(full_self_w + 18) and 2 <= ch <= 8:
                         row_spans.append((cy + ch // 2, cx, cx + cw))
                 if row_spans:
-                    # Group fragments lying on the same horizontal bar line (+-2px) and take widest span
+                    # Group fragments lying on the same horizontal bar line (+-3px) and take widest span
                     best_w = 0
+                    best_y = 0
+                    best_x2 = 0
                     for r_y, rx1, rx2 in row_spans:
                         xs = [rx1, rx2]
                         for oy, ox1, ox2 in row_spans:
-                            if abs(oy - r_y) <= 2:
+                            if abs(oy - r_y) <= 3:
                                 xs.extend((ox1, ox2))
                         span = max(xs) - min(xs)
-                        if 6 <= span <= int(full_self_w + 10) and span > best_w:
+                        if 6 <= span <= int(full_self_w + 18) and span > best_w:
                             best_w = span
+                            best_y = r_y
+                            best_x2 = max(xs)
                     if best_w > 0:
-                        cyan_ratio = max(0.0, min(1.0, best_w / full_self_w))
+                        cand = max(0.0, min(1.0, best_w / full_self_w))
+                        # Guard against damage numbers / overlapping mobs slicing the floating cyan bar:
+                        # never report <0.50 from cyan alone unless dark-navy unfilled right segment spans >= 24px!
+                        if cand < 0.50:
+                            ny1, ny2 = max(0, best_y - 2), min(sroi.shape[0], best_y + 3)
+                            n_seg = sroi[ny1:ny2, best_x2 : min(sroi.shape[1], best_x2 + int(full_self_w))]
+                            if n_seg.size:
+                                nb = n_seg[:, :, 0].astype(np.int16)
+                                ng = n_seg[:, :, 1].astype(np.int16)
+                                nr = n_seg[:, :, 2].astype(np.int16)
+                                navy = (nb > 60) & (nb < 155) & (ng > 35) & (ng < 115) & (nr > 30) & (nr < 100) & ((nb - nr) >= 12)
+                                if int((navy.sum(axis=0) >= 1).sum()) < 24:
+                                    return None
+                        cyan_ratio = cand
         return cyan_ratio
 
     def analyze_archer_signals(
