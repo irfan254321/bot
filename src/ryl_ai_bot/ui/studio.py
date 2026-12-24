@@ -703,7 +703,7 @@ class StudioApp:
         if self.is_drill:
             steps = ("Recall /kill", "Walk Merchant", "Repair All", "Teleport", "Drill Spot")
         elif self.is_archer:
-            steps = ("Weather 50", "Buff+Heal 5m", "Drift +-20", "Auto-Hit", "Archer Kill")
+            steps = ("Weather 50", "Buff 2m 678", "Drift +-40", "DK > Elepan", "<50% Heal")
         else:
             steps = PIPELINE_STEPS
         n = len(steps)

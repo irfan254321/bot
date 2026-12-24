@@ -7,6 +7,9 @@ from dataclasses import dataclass
 from ryl_ai_bot.models import BBox, Detection, WorldClass
 
 
+MOB_LABELS: tuple[str, ...] = (WorldClass.MOB_TARGET.value, "dark_knight", "elepan")
+
+
 @dataclass(slots=True)
 class _Track:
     track_id: int
@@ -52,7 +55,7 @@ class ByteTracker:
         trackable = [
             d
             for d in detections
-            if d.label in (WorldClass.MOB_TARGET.value, WorldClass.PLAYER.value, WorldClass.GOLD_BAG.value)
+            if d.label in (*MOB_LABELS, WorldClass.PLAYER.value, WorldClass.GOLD_BAG.value)
         ]
         passthrough = [d for d in detections if d not in trackable]
 
@@ -111,7 +114,7 @@ class ByteTracker:
                 hp_bars,
                 full_bar_w=self.full_hp_bar_width_px,
                 scale=self.screen_scale,
-            ) if det.label == WorldClass.MOB_TARGET.value else None
+            ) if det.label in MOB_LABELS else None
             updated.append(
                 Detection(
                     label=det.label,

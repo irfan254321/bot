@@ -107,16 +107,20 @@ class PerceptionPipeline:
         self.cfg = cfg
         m = cfg.models
         yw = m["yolo_world"]
+        yw_classes = list(yw.get("classes", WORLD_CLASSES))
+        mob_thr = float(yw.get("mob_target_conf", yw["conf_threshold"]))
         self.yolo_world = OpenVinoYoloDetector(
             model_path=yw["path"],
-            class_names=WORLD_CLASSES,
+            class_names=yw_classes,
             imgsz_hw=tuple(yw["imgsz"]),
             conf_threshold=float(yw["conf_threshold"]),
             iou_threshold=float(yw["iou_threshold"]),
             threads=int(yw["threads"]),
             backend=str(yw.get("backend", "auto")),
             class_thresholds={
-                WorldClass.MOB_TARGET.value: float(yw.get("mob_target_conf", yw["conf_threshold"])),
+                WorldClass.MOB_TARGET.value: mob_thr,
+                "dark_knight": float(yw.get("dark_knight_conf", mob_thr)),
+                "elepan": float(yw.get("elepan_conf", mob_thr)),
                 WorldClass.GOLD_BAG.value: float(yw.get("gold_bag_conf", 0.25)),
                 WorldClass.MOB_HP_BAR.value: float(yw.get("mob_hp_bar_conf", 0.30)),
                 WorldClass.PLAYER.value: float(yw.get("player_conf", 0.50)),
@@ -145,6 +149,7 @@ class PerceptionPipeline:
             imgsz_hw=tuple(pov_cfg["imgsz"]),
             conf_threshold=float(pov_cfg["conf_threshold"]),
             threads=int(pov_cfg["threads"]),
+            enable_daytime_sky_veto=bool(pov_cfg.get("daytime_sky_veto", True)),
         )
         ocr_cfg = m["hud_ocr_ai"]
         self.hud_ocr = OpenVinoHudOcr(
@@ -314,7 +319,7 @@ class PerceptionPipeline:
         return merged
 
     def read_archer_self_hp_ratio(self, bgr: np.ndarray) -> float | None:
-        """Ultra-lightweight probe for Archer's floating cyan HP bar (emergency heal < 60%)."""
+        """Probe Archer's floating cyan HP bar + bottom-left red HP bar (fallback when damage text covers center)."""
         if bgr.ndim != 3 or int(bgr.max()) == 0:
             return None
         import cv2
@@ -326,25 +331,43 @@ class PerceptionPipeline:
         )
         px_f, py_f = float(px), float(py)
         full_self_w = max(24.0, float(self.cfg.archer.get("self_full_hp_width_px", 68.0 * self.cfg.scale_x)))
+        cyan_ratio: float | None = None
         sx1, sx2 = max(0, int(px_f - 46)), min(fw, int(px_f + 46))
         sy1, sy2 = max(0, int(py_f - 4)), min(fh, int(py_f + 16))
-        if sx2 <= sx1 or sy2 <= sy1:
-            return None
-        sroi = bgr[sy1:sy2, sx1:sx2]
-        sb = sroi[:, :, 0].astype(np.int16)
-        sg = sroi[:, :, 1].astype(np.int16)
-        sr = sroi[:, :, 2].astype(np.int16)
-        cyan = ((sb > 170) & (sg > 180) & (sr > 130) & (sr < 225)).astype(np.uint8) * 255
-        if int(cyan.max()) == 0:
-            return None
-        num_c, _, st_c, _ = cv2.connectedComponentsWithStats(cyan)
-        best_w = 0
-        for i in range(1, num_c):
-            _, _, cw, ch, _ = [int(v) for v in st_c[i]]
-            if 6 <= cw <= int(full_self_w + 10) and 2 <= ch <= 8 and (cw / max(1, ch)) >= 2.2:
-                if cw > best_w:
-                    best_w = cw
-        return max(0.0, min(1.0, best_w / full_self_w)) if best_w > 0 else None
+        if sx2 > sx1 and sy2 > sy1:
+            sroi = bgr[sy1:sy2, sx1:sx2]
+            sb = sroi[:, :, 0].astype(np.int16)
+            sg = sroi[:, :, 1].astype(np.int16)
+            sr = sroi[:, :, 2].astype(np.int16)
+            cyan = ((sb > 170) & (sg > 180) & (sr > 130) & (sr < 225)).astype(np.uint8) * 255
+            if int(cyan.max()) > 0:
+                num_c, _, st_c, _ = cv2.connectedComponentsWithStats(cyan)
+                best_w = 0
+                for i in range(1, num_c):
+                    _, _, cw, ch, _ = [int(v) for v in st_c[i]]
+                    if 6 <= cw <= int(full_self_w + 10) and 2 <= ch <= 8 and (cw / max(1, ch)) >= 2.2:
+                        if cw > best_w:
+                            best_w = cw
+                if best_w > 0:
+                    cyan_ratio = max(0.0, min(1.0, best_w / full_self_w))
+
+        # Backup: bottom-left HP bar (open only when user keeps stats bar expanded: x=20..100, y=562..586 on 800x600)
+        red_ratio: float | None = None
+        if fh >= 588 and fw >= 110:
+            rroi = bgr[562:586, 20:104]
+            rb = rroi[:, :, 0].astype(np.int16)
+            rg = rroi[:, :, 1].astype(np.int16)
+            rr = rroi[:, :, 2].astype(np.int16)
+            red_px = (rr > 130) & (rg < 80) & (rb < 80)
+            cols = np.where(red_px.sum(axis=0) >= 4)[0]
+            if cols.size >= 4:
+                red_w = float(cols.max() - cols.min() + 1)
+                red_full = max(40.0, float(self.cfg.archer.get("self_red_full_hp_width_px", 72.0)))
+                red_ratio = max(0.0, min(1.0, red_w / red_full))
+
+        if cyan_ratio is not None and red_ratio is not None:
+            return min(cyan_ratio, red_ratio)
+        return cyan_ratio if cyan_ratio is not None else red_ratio
 
     def analyze_archer_signals(
         self,
@@ -465,9 +488,24 @@ class PerceptionPipeline:
         self._prev_exp_bottom = bottom
         if prev_px is None or prev_bottom is None:
             return False
-        # Require bright green text on the newest line (white guild messages push green up & leave bottom_px near 0)
+        # Require bright green text on the newest line AND match 'Obtained XXXX experience' span/prefix
+        # (rejects 'Press ESC key to play in Mouse Mode.' width ~180px & 'Picked up ...' width ~92px)
         if bottom_px < 90:
             return False
+        cols = np.where(bottom.sum(axis=0) > 0)[0]
+        if cols.size < 20:
+            return False
+        x_span = int(cols.max() - cols.min() + 1)
+        if not (102 <= x_span <= 156):
+            return False
+        # Verify distinctive 'O' / 'b' / 'd' vertical stroke peaks at start of 'Obtained '
+        col_sums = bottom[:, int(cols.min()) : min(bottom.shape[1], int(cols.min()) + 45)].sum(axis=0)
+        if col_sums.size >= 42:
+            left_peak = int(col_sums[0:3].max())
+            b_stroke = int(col_sums[7:10].max())
+            d_stroke = int(col_sums[40:43].max())
+            if left_peak >= 5 or b_stroke < 4 or d_stroke < 4:
+                return False
         # Hamming pixel diff >= 25 ignores 1-2px shimmer/compression jitter while catching new EXP text on full chat
         return (green_px - prev_px) >= 100 or int(np.count_nonzero(bottom != prev_bottom)) >= 25
 

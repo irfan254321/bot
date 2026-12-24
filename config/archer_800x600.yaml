@@ -21,8 +21,11 @@ database:
 models:
   yolo_world:
     path: "models/onnx_archer/yolo_world_archer.onnx"
+    classes: ["dark_knight", "elepan", "mob_hp_bar", "player"]
     imgsz: [608, 800]
     conf_threshold: 0.35
+    dark_knight_conf: 0.28
+    elepan_conf: 0.28
     mob_target_conf: 0.30
     mob_hp_bar_conf: 0.28
     player_conf: 0.55
@@ -35,6 +38,7 @@ models:
     imgsz: [120, 160]
     conf_threshold: 0.60
     threads: 1
+    daytime_sky_veto: false
 
 maintenance:
   # Stage A focuses purely on solo kill loop; town repair route will be added in Stage 2
@@ -44,17 +48,33 @@ navigation:
   require_teleport_from_city: false
   force_keyboard_wasd_on_boot: false
   lock_keyboard_mode: false
-  spot_center: [1839.0, 3432.0]
-  max_axis_drift: 20.0
+  spot_center: [880.0, 2671.0]
+  max_axis_drift: 40.0
   drift_return_arrival_radius: 6.0
-  leash_radius: 28.0
-  hard_leash_radius: 40.0
+  leash_radius: 40.0
+  hard_leash_radius: 60.0
   leash_return_radius: 6.0
-  travel_arrival_radius: 6.0
+  travel_route_dist_threshold: 80.0
+  travel_arrival_radius: 8.0
   travel_waypoints:
+    - name: caernarvon_west_1
+      x: 1059.0
+      y: 2632.0
+    - name: caernarvon_meadow
+      x: 1021.0
+      y: 2644.0
+    - name: merchant_north_pass
+      x: 982.0
+      y: 2651.0
+    - name: fence_gap_entry
+      x: 947.0
+      y: 2668.0
+    - name: dirt_road_west
+      x: 910.0
+      y: 2673.0
     - name: archer_spot_anchor
-      x: 1839.0
-      y: 3432.0
+      x: 880.0
+      y: 2671.0
 
 farming:
   player_center: [400, 312]
@@ -77,24 +97,27 @@ archer:
   skill_after_lock_delay_sec: 0.25
   skill_key_hold_ms: 40
   skill_right_click_hold_ms: 65
-  # Auto-buff on X bar after /setweather 50 and every 5 min (300s): x -> 250ms -> 6,7,8 -> 3 -> z
+  # Auto-buff on X bar after arriving at spot & /setweather 50, then every 2 min (120s): x -> 250ms -> 6,7,8 -> z
   buff_enabled: true
-  buff_interval_sec: 300.0
+  buff_interval_sec: 120.0
   buff_switch_key: "x"
   buff_switch_delay_ms: 250
   buff_keys: ["6", "7", "8"]
   buff_key_gap_ms: 50
-  # Auto-heal on X bar every 5 min (300s) + emergency heal when self HP < 60%
-  heal_enabled: true
-  heal_interval_sec: 300.0
+  # Scheduled timer heal OFF; emergency vanish (1 + rclick center) + 250ms + x -> 1,2,3 -> z when self HP < 50%
+  heal_enabled: false
+  heal_interval_sec: 120.0
   heal_switch_key: "x"
   heal_switch_delay_ms: 250
-  heal_keys: ["3"]
-  heal_key_gap_ms: 50
+  heal_keys: ["1", "2", "3"]
+  heal_key_gap_ms: 250
   emergency_heal_enabled: true
-  emergency_heal_hp_threshold: 0.60
+  emergency_vanish_key: "1"
+  emergency_vanish_delay_sec: 0.25
+  emergency_heal_hp_threshold: 0.50
   emergency_heal_cooldown_sec: 18.0
   self_full_hp_width_px: 68.0
+  self_red_full_hp_width_px: 72.0
   under_attack_red_px_min: 100
   return_skillbar_key: "z"
   return_skillbar_delay_ms: 20

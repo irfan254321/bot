@@ -14,6 +14,8 @@ from ryl_ai_bot.models import Detection, PerceptionFrame, Point2D, POVClass, Wor
 
 logger = logging.getLogger(__name__)
 
+ARCHER_MOB_LABELS: tuple[str, ...] = ("dark_knight", "elepan", WorldClass.MOB_TARGET.value)
+
 
 class ArcherPhase(str, Enum):
     SCAN = "SCAN"
@@ -130,9 +132,13 @@ class ArcherCombatController:
                 best_bar = bar
         return best_bar
 
+    @staticmethod
+    def _all_mobs(frame: PerceptionFrame) -> list[Detection]:
+        return [d for d in frame.world_detections if d.label in ARCHER_MOB_LABELS]
+
     def _resolve_locked_mob(self, frame: PerceptionFrame) -> Detection | None:
         """Anchor-first lookup: reject track_ids that ByteTracker swapped >65px onto a neighbor."""
-        all_mobs = frame.find_world(WorldClass.MOB_TARGET)
+        all_mobs = self._all_mobs(frame)
         if self.locked_last_pos is None:
             return next((d for d in all_mobs if d.track_id == self.locked_mob_id), None)
 
@@ -167,8 +173,8 @@ class ArcherCombatController:
         min_horizon_h = float(self.cfg.farming.get("min_horizon_mob_height", 24.0 * self.cfg.scale_y))
         max_acq_dist = float(self.cfg.archer.get("max_acquire_dist_px", 280.0)) * self.cfg.scale_x
 
-        scored: list[tuple[int, float, Detection]] = []
-        for mob in frame.find_world(WorldClass.MOB_TARGET):
+        scored: list[tuple[int, int, float, Detection]] = []
+        for mob in self._all_mobs(frame):
             if mob.track_id is not None and mob.track_id in self.ignored_mob_until:
                 continue
             cx, cy = self._click_point(mob)
@@ -180,10 +186,12 @@ class ArcherCombatController:
                 continue
             dist = math.hypot(cx - p.x, cy - p.y)
             has_bar = mob.hp_ratio_est is not None or self._find_locked_hp_bar(frame, mob) is not None
+            # Priority: Dark Knight Robber ALWAYS first when choosing next target (finish current Elepan first!)
+            species_prio = 0 if mob.label == "dark_knight" else 1
             group = 0 if has_bar else (1 if dist <= max_acq_dist else 2)
-            scored.append((group, dist - mob.confidence * 18.0, mob))
-        scored.sort(key=lambda item: (item[0], item[1]))
-        return [m for _, _, m in scored]
+            scored.append((species_prio, group, dist - mob.confidence * 18.0, mob))
+        scored.sort(key=lambda item: (item[0], item[1], item[2]))
+        return [m for _, _, _, m in scored]
 
     def has_engageable_target(self, frame: PerceptionFrame) -> bool:
         return bool(self._valid_mobs(frame))

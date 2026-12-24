@@ -6,22 +6,23 @@ from ryl_ai_bot.archer.combat_archer import ArcherCombatController, ArcherPhase
 from ryl_ai_bot.brain.hfsm import BotHFSM
 from ryl_ai_bot.config import BotConfig
 from ryl_ai_bot.db.database import BotDatabase
-from ryl_ai_bot.input.intents import ActionIntent, ChatCommandIntent, KeySequenceIntent
-from ryl_ai_bot.models import BotState, PerceptionFrame, Point2D, WorldClass
+from ryl_ai_bot.input.intents import ActionIntent, ChatCommandIntent, ClickIntent, KeySequenceIntent, TapKeyIntent
+from ryl_ai_bot.models import BotState, PerceptionFrame, Point2D
 
 
 class ArcherHFSM(BotHFSM):
-    """Solo Archer loop at (1839, 3432): kill all mobs ranged, 3m buff/heal on X->Z, return if |dx|>20 or |dy|>20."""
+    """Solo Archer loop at (880, 2671): walk from town (no teleport), prioritize Dark Knight > Elepan, 2m buff 678, <50% vanish+heal 123."""
 
     def __init__(self, cfg: BotConfig, db: BotDatabase, session_id: str | None = None) -> None:
         super().__init__(cfg, db, session_id=session_id)
         self.combat = ArcherCombatController(cfg)
         self.farm = self.combat  # type: ignore[assignment]
-        # Always enforce /setweather 50 on boot before firing initial 6,7,8 + 3 buff/heal sequence
+        # Always enforce /setweather 50 on arrival at spot before firing initial 6,7,8 buff sequence
         self._weather_pending_after_travel = True
         self.last_buff_ts: float = -999.0
         self.last_heal_ts: float = -999.0
         self.last_emergency_heal_ts: float = -999.0
+        self._pending_emergency_heal_ts: float | None = None
         self._low_hp_streak: int = 0
         self._drift_streak: int = 0
         self.total_buffs: int = 0
@@ -97,11 +98,45 @@ class ArcherHFSM(BotHFSM):
         if self.state == BotState.BOOT_CALIBRATE:
             if coords is None or not is_real_coord:
                 return []
-            if self._is_drifted(coords):
+            anchor = self._spot_center()
+            route_thr = float(self.cfg.navigation.get("travel_route_dist_threshold", 80.0))
+            if self.cfg.travel_waypoints and coords.distance_to(anchor) > route_thr:
+                self.transition(BotState.TRAVEL_WASD_TO_SPOT, now, "archer_boot_walk_waypoints_from_town")
+                self.nav.travel_wp_index = self.nav.select_forward_travel_wp_index(coords, self.cfg.travel_waypoints)
+            elif self._is_drifted(coords):
                 self.transition(BotState.LEASH_RETURN_WASD, now, "archer_boot_return_to_anchor")
             else:
                 self.transition(BotState.FARM_MOUSE, now, "archer_boot_at_anchor")
             return []
+
+        if self.state == BotState.TRAVEL_WASD_TO_SPOT:
+            stop_e = self._set_auto_loot_e(False, "archer_stop_e_travel")
+            radius = float(self.cfg.navigation.get("travel_arrival_radius", 8.0))
+            if is_real_coord and coords is not None and coords.distance_to(self._spot_center()) <= radius:
+                stop_w = self.nav.release_walk("archer_arrived_spot_center")
+                self._weather_pending_after_travel = True
+                self.transition(BotState.FARM_MOUSE, now, "archer_arrived_spot_waypoints")
+                return stop_e + stop_w
+            mode_intents = self.nav.ensure_mode("keyboard", now, frame)
+            if mode_intents or not self.nav.is_mode_ready("keyboard", now, frame):
+                return stop_e + mode_intents
+            wps = self.cfg.travel_waypoints
+            if not wps:
+                self.transition(BotState.FARM_MOUSE, now, "archer_no_waypoints")
+                return stop_e
+            idx = min(self.nav.travel_wp_index, len(wps) - 1)
+            wp = wps[idx]
+            if is_real_coord and coords is not None and idx + 1 < len(wps) and coords.distance_to(wp.point) <= radius:
+                self.nav.travel_wp_index = idx + 1
+                wp = wps[self.nav.travel_wp_index]
+            intents, arrived = self.nav.steer_toward(coords, wp.point, wp.name, now, radius, frame=frame)
+            if arrived:
+                if self.nav.travel_wp_index + 1 < len(wps):
+                    self.nav.travel_wp_index += 1
+                else:
+                    self._weather_pending_after_travel = True
+                    self.transition(BotState.FARM_MOUSE, now, "archer_arrived_spot_waypoints")
+            return stop_e + intents
 
         # Drift return via Keyboard Mode WASD back to (1839, 3432) whenever |dx| > 20 or |dy| > 20
         if self.state == BotState.LEASH_RETURN_WASD:
@@ -128,13 +163,14 @@ class ArcherHFSM(BotHFSM):
                 self._drift_streak += 1
                 if self._drift_streak >= 2:
                     self._drift_streak = 0
+                    self._pending_emergency_heal_ts = None
                     self.leash_recoveries += 1
                     brake = (
                         self.combat.brake_ground_walk("archer_brake_before_return")
                         if self.nav.known_interface_mode == "mouse"
                         else []
                     )
-                    self.transition(BotState.LEASH_RETURN_WASD, now, "archer_axis_drift_exceeded_20")
+                    self.transition(BotState.LEASH_RETURN_WASD, now, "archer_axis_drift_exceeded_40")
                     return stop_e + brake
             else:
                 self._drift_streak = 0
@@ -154,10 +190,34 @@ class ArcherHFSM(BotHFSM):
             if self.last_weather_cmd_ts >= 0.0 and (now - self.last_weather_cmd_ts) < 0.75:
                 return stop_e
 
-            # Emergency heal 3 when self cyan HP bar drops below threshold (e.g. < 60%) for 2 consecutive frames
+            # Emergency step 2: execute x -> 1 -> 2 -> 3 -> z 250ms after vanish (1 + right-click center)
             a_cfg = self.cfg.archer
+            if self._pending_emergency_heal_ts is not None:
+                if now < self._pending_emergency_heal_ts:
+                    return stop_e
+                self._pending_emergency_heal_ts = None
+                switch_key = str(a_cfg.get("heal_switch_key", "x")).strip().lower()
+                switch_delay = int(a_cfg.get("heal_switch_delay_ms", 250))
+                h_gap = int(a_cfg.get("heal_key_gap_ms", 250))
+                ret_key = str(a_cfg.get("return_skillbar_key", "z")).strip().lower()
+                ret_delay = int(a_cfg.get("return_skillbar_delay_ms", 20))
+                hold_ms = int(a_cfg.get("seq_key_hold_ms", 25))
+                steps: list[tuple[str, int]] = [(switch_key, switch_delay)]
+                for k in a_cfg.get("heal_keys", ["1", "2", "3"]):
+                    ks = str(k).strip().lower()
+                    if ks:
+                        steps.append((ks, h_gap))
+                if ret_key:
+                    steps.append((ret_key, ret_delay))
+                self.last_heal_ts = now
+                self.total_heals += 1
+                self.combat._release_lock(now, ignore_sec=0.0, clear_evade_pause=True)
+                relock = self.combat._run_scan(frame) if self.combat._all_mobs(frame) else []
+                return stop_e + [KeySequenceIntent(steps=tuple(steps), hold_ms=hold_ms, reason="archer_emergency_heal")] + relock
+
+            # Emergency trigger: HP < 50% for 2 consecutive frames -> vanish (1 + right-click center) then wait 250ms
             if bool(a_cfg.get("emergency_heal_enabled", True)) and frame.self_hp_ratio is not None:
-                thr = float(a_cfg.get("emergency_heal_hp_threshold", 0.60))
+                thr = float(a_cfg.get("emergency_heal_hp_threshold", 0.50))
                 if frame.self_hp_ratio < thr:
                     self._low_hp_streak += 1
                 else:
@@ -166,33 +226,33 @@ class ArcherHFSM(BotHFSM):
                 if self._low_hp_streak >= 2 and (now - self.last_emergency_heal_ts) >= em_cd:
                     self._low_hp_streak = 0
                     self.last_emergency_heal_ts = now
-                    self.last_heal_ts = now
-                    self.total_heals += 1
-                    switch_key = str(a_cfg.get("heal_switch_key", "x")).strip().lower()
-                    switch_delay = int(a_cfg.get("heal_switch_delay_ms", 250))
-                    h_gap = int(a_cfg.get("heal_key_gap_ms", 50))
-                    ret_key = str(a_cfg.get("return_skillbar_key", "z")).strip().lower()
-                    ret_delay = int(a_cfg.get("return_skillbar_delay_ms", 40))
-                    hold_ms = int(a_cfg.get("seq_key_hold_ms", 35))
-                    steps: list[tuple[str, int]] = [(switch_key, switch_delay)]
-                    for k in a_cfg.get("heal_keys", ["3"]):
-                        ks = str(k).strip().lower()
-                        if ks:
-                            steps.append((ks, h_gap))
-                    if ret_key:
-                        steps.append((ret_key, ret_delay))
-                    # Immediately re-lock active monster on the SAME tick after x -> 3 -> z (zero post-heal tick delay!)
+                    vanish_key = str(a_cfg.get("emergency_vanish_key", "1")).strip().lower()
+                    vanish_delay = float(a_cfg.get("emergency_vanish_delay_sec", 0.25))
+                    px, py = self.cfg.farming.get("player_center", [400, 312])
                     self.combat._release_lock(now, ignore_sec=0.0, clear_evade_pause=True)
-                    relock = self.combat._run_scan(frame) if frame.find_world(WorldClass.MOB_TARGET) else []
-                    return stop_e + [KeySequenceIntent(steps=tuple(steps), hold_ms=hold_ms, reason="archer_emergency_heal")] + relock
+                    acts_em: list[ActionIntent] = list(stop_e)
+                    if vanish_key:
+                        acts_em.append(TapKeyIntent(key=vanish_key, hold_ms=40, reason="archer_emergency_vanish_key"))
+                        acts_em.append(
+                            ClickIntent(
+                                x=int(round(px)),
+                                y=int(round(py)),
+                                button="right",
+                                hold_ms=int(self.cfg.ahk.get("right_click_hold_ms", 65)),
+                                reason="archer_emergency_vanish_rclick",
+                            )
+                        )
+                        self._pending_emergency_heal_ts = now + vanish_delay
+                        return acts_em
+                    self._pending_emergency_heal_ts = now
             else:
                 self._low_hp_streak = 0
 
             seq = self._build_buff_heal_intent(now)
             if seq is not None:
-                # Immediately re-lock active monster on the SAME tick after x -> 6,7,8 -> 3 -> z (zero delay!)
+                # Immediately re-lock active monster on the SAME tick after x -> 6,7,8 -> z (zero delay!)
                 self.combat._release_lock(now, ignore_sec=0.0, clear_evade_pause=True)
-                relock = self.combat._run_scan(frame) if frame.find_world(WorldClass.MOB_TARGET) else []
+                relock = self.combat._run_scan(frame) if self.combat._all_mobs(frame) else []
                 return stop_e + [seq] + relock
 
             return stop_e + self.combat.step(frame)
