@@ -72,6 +72,10 @@ class BotConfig:
         return self.raw.get("archer", {})
 
     @property
+    def mobber(self) -> dict[str, Any]:
+        return self.raw.get("mobber", {})
+
+    @property
     def ahk(self) -> dict[str, Any]:
         return self.raw["ahk"]
 
@@ -90,6 +94,10 @@ class BotConfig:
     @property
     def is_archer_mode(self) -> bool:
         return self.bot_mode == "archer_solo"
+
+    @property
+    def is_mobber_mode(self) -> bool:
+        return self.bot_mode == "archer_mobber"
 
     @property
     def screen_width(self) -> int:

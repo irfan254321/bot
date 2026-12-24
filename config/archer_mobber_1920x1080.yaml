@@ -1,0 +1,70 @@
+# Main Windows 1920x1080 Archer Mobber Profile (Pull outer Giant Minotaur -> bring to stationary Killer at 1240,3300)
+# Ultra-minimal: pure 1x left-click pull, NO buffs, NO heals, NO auto E, NO loot walking, NO town repair.
+extends: "drill_1920x1080.yaml"
+
+bot_mode: "archer_mobber"
+
+database:
+  path: "data/mobber_state.sqlite3"
+  hard_negative_dir: "dataset/hard_negatives_mobber"
+  dataset_capture_dir: "dataset/raw_mobber_1920x1080"
+
+maintenance:
+  enabled: false
+
+navigation:
+  require_teleport_from_city: false
+  force_keyboard_wasd_on_boot: false
+  lock_keyboard_mode: false
+  spot_center: [1240.0, 3300.0]
+  max_axis_drift: 38.0
+  leash_radius: 38.0
+  hard_leash_radius: 65.0
+  leash_return_radius: 10.0
+  leash_monster_resume_radius: 0.0
+  travel_route_dist_threshold: 80.0
+  travel_arrival_radius: 12.0
+  walk_pov_fix_cooldown_sec: 0.50
+
+farming:
+  player_center: [960, 540]
+  min_mob_click_y: 235.0
+  min_horizon_mob_height: 48.0
+  weather_command: "/setweather 50"
+  weather_mode: "night"
+  weather_day_luma_threshold: 46.0
+  weather_refresh_cooldown_sec: 45.0
+  pov_check_interval_sec: 0.25
+  pov_instant_confirm_confidence: 0.94
+  pov_pitch_step_dy: 68
+  pov_pitch_fast_step_dy: 95
+  pov_pitch_min_confidence: 0.80
+  zoom_before_loot: false
+  gold_sweep_interval_sec: 999999.0
+
+mobber:
+  enabled: true
+  click_y_ratio: 0.54
+  click_hover_wobble: false
+  mob_click_hold_ms: 55
+  max_acquire_dist_px: 880.0
+  pile_pad_x_px: 110.0
+  pile_pad_y_px: 125.0
+  pile_white_min_area_px: 2600
+  pile_white_box_reject_ratio: 0.15
+  partner_exclude_radius_px: 180.0
+  park_offset_px: 135.0
+  park_stop_dist_units: 9.0
+  tagged_memory_sec: 9.0
+  tagged_spot_radius_px: 95.0
+  tag_wait_sec: 0.85
+  max_pull_batch: 3
+  batch_max_pull_sec: 5.5
+  return_click_cooldown_sec: 0.65
+  return_timeout_sec: 6.5
+  wait_transfer_sec: 1.6
+  yaw_sweep_dx: 185
+  yaw_sweep_interval_sec: 0.65
+  pov_fix_cooldown_sec: 0.65
+  outdoor_ui_check_interval_sec: 4.0
+  minimap_roi: [4, 16, 105, 114]

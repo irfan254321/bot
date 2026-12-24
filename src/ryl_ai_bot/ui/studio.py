@@ -27,6 +27,7 @@ PANEL = "#1b1d25"
 GOLD = "#d4af37"
 COPPER = "#e0703c"
 TEAL = "#2ecc9a"
+BLUE = "#4fa3ff"
 TEXT = "#e8e6df"
 MUTED = "#8a8d98"
 GREEN = "#3fbf6f"
@@ -40,9 +41,18 @@ MINI_W, MINI_H = 296, 26
 PROFILES: list[tuple[str, str, str, str]] = [
     ("gold", "GOLD 800", "config/bot_800x600.yaml", GOLD),
     ("archer", "ARCHER 800", "config/archer_800x600.yaml", TEAL),
+    ("mobber", "MOBBER 1080", "config/archer_mobber_1920x1080.yaml", BLUE),
     ("drill", "DRILL 1080", "config/drill_1920x1080.yaml", COPPER),
 ]
 PROFILE_MAP: dict[str, tuple[str, str, str]] = {k: (lbl, path, col) for k, lbl, path, col in PROFILES}
+
+MOBBER_CAPTURE_CATEGORIES: list[tuple[str, str]] = [
+    ("W1_mobs", "Giant Minotaur normal/hijau/merah (luar & tengah)"),
+    ("W2_pile_and_partner", "Tumpukan loot putih + LIYANG-TAI + mob di atas pile"),
+    ("W6_ideal_pov", "Kamera datar ideal (horison sepertiga atas)"),
+    ("W6_sky_too_low", "Kamera terlalu mendongak (langit dominan)"),
+    ("W6_ground_too_high", "Kamera terlalu menunduk (tanah dominan)"),
+]
 
 ARCHER_CAPTURE_CATEGORIES: list[tuple[str, str]] = [
     ("W1_mobs", "Elepan & Dark Knight Robber (depan/samping/jauh/dekat)"),
@@ -62,7 +72,11 @@ DEFAULT_CAPTURE_CATEGORIES: list[tuple[str, str]] = [
 
 
 def capture_categories_for_mode(bot_mode: str) -> list[tuple[str, str]]:
-    return ARCHER_CAPTURE_CATEGORIES if bot_mode == "archer_solo" else DEFAULT_CAPTURE_CATEGORIES
+    if bot_mode == "archer_solo":
+        return ARCHER_CAPTURE_CATEGORIES
+    if bot_mode == "archer_mobber":
+        return MOBBER_CAPTURE_CATEGORIES
+    return DEFAULT_CAPTURE_CATEGORIES
 
 
 def profile_key_for_config(cfg: BotConfig) -> str:
@@ -70,6 +84,8 @@ def profile_key_for_config(cfg: BotConfig) -> str:
         return "drill"
     if cfg.bot_mode == "archer_solo":
         return "archer"
+    if cfg.bot_mode == "archer_mobber":
+        return "mobber"
     return "gold"
 
 
@@ -96,6 +112,7 @@ class StudioApp:
         self.profile_key = profile_key_for_config(cfg)
         self.is_drill = cfg.bot_mode == "drill"
         self.is_archer = cfg.bot_mode == "archer_solo"
+        self.is_mobber = cfg.bot_mode == "archer_mobber"
         self.accent = PROFILE_MAP[self.profile_key][2]
         self.bus = TelemetryBus()
         self.engine = None
@@ -169,6 +186,8 @@ class StudioApp:
     def _profile_title(self) -> str:
         if self.is_drill:
             return f"VIKINGS AI STUDIO — DRILL {self.cfg.screen_height}p"
+        if self.is_mobber:
+            return f"VIKINGS AI STUDIO — MOBBER {self.cfg.screen_height}p"
         if self.is_archer:
             return f"VIKINGS AI STUDIO — ARCHER ({self.cfg.screen_width}x{self.cfg.screen_height})"
         return f"VIKINGS AI STUDIO — GOLD ({self.cfg.screen_width}x{self.cfg.screen_height})"
@@ -176,6 +195,8 @@ class StudioApp:
     def _profile_badge(self) -> str:
         if self.is_drill:
             return "DRILL 0% LOOT"
+        if self.is_mobber:
+            return "PULLER 0% BUFF"
         if self.is_archer:
             return "ARCHER 0% LOOT"
         return "FARM + LOOT"
@@ -203,6 +224,7 @@ class StudioApp:
         self.profile_key = key
         self.is_drill = new_cfg.bot_mode == "drill"
         self.is_archer = new_cfg.bot_mode == "archer_solo"
+        self.is_mobber = new_cfg.bot_mode == "archer_mobber"
         self.accent = PROFILE_MAP[key][2]
         self.capture_categories = capture_categories_for_mode(new_cfg.bot_mode)
         self._cat_idx = 0

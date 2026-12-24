@@ -17,6 +17,8 @@ from ryl_ai_bot.config import BotConfig
 from ryl_ai_bot.db.database import BotDatabase
 from ryl_ai_bot.drill.combat_drill import DrillPhase
 from ryl_ai_bot.drill.drill_hfsm import DrillHFSM
+from ryl_ai_bot.mobber.combat_mobber import MobberPhase
+from ryl_ai_bot.mobber.mobber_hfsm import ArcherMobberHFSM
 from ryl_ai_bot.input.ahk_client import AhkBridgeClient, InputDriver, MockInputDriver
 from ryl_ai_bot.input.intents import MmbPitchIntent, MmbYawIntent, MouseLookIntent
 from ryl_ai_bot.input.win32_direct import Win32DirectInputDriver
@@ -63,6 +65,8 @@ class BotRuntimeEngine:
             self.hfsm: BotHFSM = DrillHFSM(cfg, self.db)
         elif cfg.bot_mode == "archer_solo":
             self.hfsm = ArcherHFSM(cfg, self.db)
+        elif cfg.bot_mode == "archer_mobber":
+            self.hfsm = ArcherMobberHFSM(cfg, self.db)
         else:
             self.hfsm = BotHFSM(cfg, self.db)
         self._running = False
@@ -235,6 +239,9 @@ class BotRuntimeEngine:
             DrillPhase.AIM_AND_CLOSE_IN,
             DrillPhase.DRILL_ENGAGE,
             ArcherPhase.LOCKED_RANGED,
+            MobberPhase.TAG_PULL,
+            MobberPhase.RETURN_PASS_CENTER,
+            MobberPhase.WAIT_TRANSFER,
         ):
             return
         if frame.coords is None and self.hfsm.state in (
@@ -264,7 +271,7 @@ class BotRuntimeEngine:
         client_origin: tuple[int, int] = (0, 0),
     ) -> list:
         want_zoom = (
-            self.cfg.bot_mode not in ("drill", "archer_solo")
+            self.cfg.bot_mode not in ("drill", "archer_solo", "archer_mobber")
             and self.hfsm.state == BotState.FARM_MOUSE
             and self.hfsm.farm.phase in (FarmPhase.SCAN, FarmPhase.LOOT_E)
         )
@@ -279,19 +286,21 @@ class BotRuntimeEngine:
         )
         if (
             not skip_mid_combat_ui
-            and self.cfg.bot_mode in ("drill", "archer_solo")
+            and self.cfg.bot_mode in ("drill", "archer_solo", "archer_mobber")
             and not self.hfsm.nav.is_awaiting_mode_banner
             and (
                 (self.cfg.bot_mode == "drill" and bool(self.cfg.navigation.get("lock_keyboard_mode", False)))
-                or self.cfg.bot_mode == "archer_solo"
+                or self.cfg.bot_mode in ("archer_solo", "archer_mobber")
             )
             and self.hfsm.state in (BotState.FARM_MOUSE, BotState.TRAVEL_WASD_TO_SPOT, BotState.LEASH_RETURN_WASD)
         ):
-            ui_interval = float(
-                (self.cfg.archer if self.cfg.bot_mode == "archer_solo" else self.cfg.drill).get(
-                    "outdoor_ui_check_interval_sec", 1.5
-                )
-            )
+            if self.cfg.bot_mode == "archer_solo":
+                ui_cfg = self.cfg.archer
+            elif self.cfg.bot_mode == "archer_mobber":
+                ui_cfg = self.cfg.mobber
+            else:
+                ui_cfg = self.cfg.drill
+            ui_interval = float(ui_cfg.get("outdoor_ui_check_interval_sec", 1.5))
             if (now - self._last_drill_ui_check_ts) < ui_interval:
                 skip_mid_combat_ui = True
             else:
@@ -339,6 +348,9 @@ class BotRuntimeEngine:
                 self.perception.hud_ocr.debug_coords_read(bgr),
             )
         prev_state = self.hfsm.state
+        observe_bgr_fn = getattr(self.hfsm.farm, "observe_bgr", None)
+        if callable(observe_bgr_fn):
+            observe_bgr_fn(bgr)
         intents = self.hfsm.step(frame)
         if self.hfsm.state != prev_state:
             logger.info("State: %s -> %s (origin=%s)", prev_state.value, self.hfsm.state.value, client_origin)

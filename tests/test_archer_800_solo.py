@@ -620,7 +620,7 @@ def test_ui_archer_profile_teal_accent_and_capture_dir(tmp_path: Path):
         assert app.accent == studio.TEAL
         assert "ARCHER" in app.root.title()
         assert list(app.tab_labels.keys()) == ["deck", "capture", "history"]
-        assert list(app.profile_btns.keys()) == ["gold", "archer", "drill"]
+        assert list(app.profile_btns.keys()) == ["gold", "archer", "mobber", "drill"]
         cat_names = [c for c, _ in app.capture_categories]
         assert "W1_mobs" in cat_names and "W2_combat_drop" in cat_names
         assert not any("gold" in c or "npc" in c or "loot" in c for c in cat_names)
