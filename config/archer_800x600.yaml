@@ -128,15 +128,16 @@ archer:
   return_skillbar_delay_ms: 50
   seq_key_hold_ms: 45
   # Combat lock (v7 ultra-simple Stand & Shoot: zero evade_kite, zero reclick spam, hands-off until dead)
-  tracker_max_center_dist_px: 65.0
+  tracker_max_center_dist_px: 85.0
   click_y_ratio: 0.46
   max_acquire_dist_px: 280.0
+  close_priority_dist_px: 130.0
   orphan_hp_bar_min_conf: 0.65
-  missed_click_brake_units: 5.0
+  missed_click_brake_units: 14.0
   unengaged_reclick_sec: 3.0
   unengaged_timeout_sec: 5.5
-  stall_reclick_sec: 8.5
-  no_damage_stall_sec: 14.0
+  stall_reclick_sec: 10.0
+  no_damage_stall_sec: 17.0
   combat_max_lock_sec: 22.0
   exp_kill_latch_sec: 1.5
   exp_kill_bar_grace_sec: 0.35

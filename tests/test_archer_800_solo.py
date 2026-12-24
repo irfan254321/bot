@@ -47,7 +47,11 @@ def test_ahk_key_seq_wire_format_and_bridge_handler():
     assert cfg.farming["pov_pitch_step_dy"] == 40
     assert cfg.farming["pov_pitch_min_confidence"] == 0.80
     assert cfg.archer["pov_fix_cooldown_sec"] == 1.5
-    assert cfg.archer["tracker_max_center_dist_px"] == 65.0
+    assert cfg.archer["tracker_max_center_dist_px"] == 85.0
+    assert cfg.archer["close_priority_dist_px"] == 130.0
+    assert cfg.archer["missed_click_brake_units"] == 14.0
+    assert cfg.archer["stall_reclick_sec"] == 10.0
+    assert cfg.archer["no_damage_stall_sec"] == 17.0
     assert cfg.archer["click_y_ratio"] == 0.46
     assert cfg.archer["orphan_hp_bar_min_conf"] == 0.65
     assert cfg.archer["unengaged_reclick_sec"] == 3.0
@@ -153,6 +157,17 @@ def test_archer_v7_stand_and_shoot_zero_kite_zero_half_hp_switch_and_watchdogs()
     assert ctrl.locked_mob_id == 10
     ctrl.reset()
 
+    # 4c. Overlapping pack HP-bar anchor: MUST stay glued to shrinking w=16 bar instead of jumping to neighbor w=54 bar!
+    m_pk = Detection("dark_knight", 0.90, BBox(330, 260, 390, 330), track_id=30)
+    b_shr1 = Detection(WorldClass.MOB_HP_BAR.value, 0.88, BBox(335, 240, 375, 246))   # 40px
+    b_shr2 = Detection(WorldClass.MOB_HP_BAR.value, 0.88, BBox(335, 240, 351, 246))   # 16px
+    b_nbr = Detection(WorldClass.MOB_HP_BAR.value, 0.88, BBox(365, 242, 419, 248))    # 54px neighbor!
+    ctrl.step(PerceptionFrame(timestamp=17.0, coords=CoordReading(880, 2671, 0.99), world_detections=[m_pk, b_shr1]))
+    ctrl.step(PerceptionFrame(timestamp=17.3, coords=CoordReading(880, 2671, 0.99), world_detections=[m_pk, b_shr1]))
+    ctrl.step(PerceptionFrame(timestamp=17.6, coords=CoordReading(880, 2671, 0.99), world_detections=[m_pk, b_shr2, b_nbr]))
+    assert ctrl.locked_bar_last_pos is not None and abs(ctrl.locked_bar_last_pos.x - b_shr2.bbox.cx) <= 2.0
+    ctrl.reset()
+
     # 5. Zero random running: point-blank mob + under_attack=True + red_marked_mob_ids -> ZERO evade_kite ever!
     pb_bare = _mob(405, 300, tid=70, hp=None, h=110.0)
     all_pb_acts = []
@@ -172,16 +187,17 @@ def test_archer_v7_stand_and_shoot_zero_kite_zero_half_hp_switch_and_watchdogs()
     assert not any(isinstance(a, ClickIntent) and "point_blank_reclick" in a.reason for a in all_pb_acts)
     ctrl.reset()
 
-    # 6. Ground-walk brake: >=5.0u when NO HP bar appeared brakes immediately; with HP bar does NOT false-brake
+    # 6. Ground-walk brake: 6u walk into bow range does NOT false-brake; >=14.0u missed ground walk brakes cleanly!
     far_walk = _mob(540, 270, tid=41, hp=None)
     ctrl.step(PerceptionFrame(timestamp=30.0, coords=CoordReading(1823, 3442, 0.99), world_detections=[far_walk]))
-    acts_br = ctrl.step(PerceptionFrame(timestamp=30.3, coords=CoordReading(1829, 3442, 0.99), world_detections=[far_walk]))
+    assert ctrl.step(PerceptionFrame(timestamp=30.3, coords=CoordReading(1829, 3442, 0.99), world_detections=[far_walk])) == []
+    acts_br = ctrl.step(PerceptionFrame(timestamp=30.6, coords=CoordReading(1839, 3442, 0.99), world_detections=[far_walk]))
     assert any(isinstance(a, ClickIntent) and a.reason == "archer_brake_missed_ground_walk" for a in acts_br)
     ctrl.reset()
 
     bar_ok = Detection(WorldClass.MOB_HP_BAR.value, 0.88, BBox(510, 225, 570, 230))
     ctrl.step(PerceptionFrame(timestamp=32.0, coords=CoordReading(1823, 3442, 0.99), world_detections=[far_walk, bar_ok]))
-    acts_no_br = ctrl.step(PerceptionFrame(timestamp=32.3, coords=CoordReading(1829, 3442, 0.99), world_detections=[far_walk, bar_ok]))
+    acts_no_br = ctrl.step(PerceptionFrame(timestamp=32.3, coords=CoordReading(1839, 3442, 0.99), world_detections=[far_walk, bar_ok]))
     assert acts_no_br == []
     ctrl.reset()
 
@@ -215,16 +231,16 @@ def test_archer_v7_stand_and_shoot_zero_kite_zero_half_hp_switch_and_watchdogs()
     assert ctrl.phase == ArcherPhase.SCAN and 33 in ctrl.ignored_mob_until
     ctrl.reset()
 
-    # 9. Extreme frozen HP bar: 1x re-click at 8.5s, release at 14.0s
+    # 9. Extreme frozen HP bar: 1x re-click at 10.0s, release at 17.0s
     m_frz = _mob(520, 260, tid=61, hp=0.9)
     b_frz = Detection(WorldClass.MOB_HP_BAR.value, 0.88, BBox(495, 225, 555, 230))
     ctrl.step(PerceptionFrame(timestamp=70.0, coords=CoordReading(1839, 3432, 0.99), world_detections=[m_frz, b_frz]))
     assert ctrl.step(PerceptionFrame(timestamp=70.3, coords=CoordReading(1839, 3432, 0.99), world_detections=[m_frz, b_frz])) == []
-    assert ctrl.step(PerceptionFrame(timestamp=78.5, coords=CoordReading(1839, 3432, 0.99), world_detections=[m_frz, b_frz])) == []
-    acts_frz = ctrl.step(PerceptionFrame(timestamp=78.9, coords=CoordReading(1839, 3432, 0.99), world_detections=[m_frz, b_frz]))
+    assert ctrl.step(PerceptionFrame(timestamp=80.0, coords=CoordReading(1839, 3432, 0.99), world_detections=[m_frz, b_frz])) == []
+    acts_frz = ctrl.step(PerceptionFrame(timestamp=80.4, coords=CoordReading(1839, 3432, 0.99), world_detections=[m_frz, b_frz]))
     assert any(isinstance(a, ClickIntent) and "reclick_stall_mob#61" in a.reason for a in acts_frz)
-    assert ctrl.step(PerceptionFrame(timestamp=84.0, coords=CoordReading(1839, 3432, 0.99), world_detections=[m_frz, b_frz])) == []
-    ctrl.step(PerceptionFrame(timestamp=84.5, coords=CoordReading(1839, 3432, 0.99), world_detections=[m_frz, b_frz]))
+    assert ctrl.step(PerceptionFrame(timestamp=86.9, coords=CoordReading(1839, 3432, 0.99), world_detections=[m_frz, b_frz])) == []
+    ctrl.step(PerceptionFrame(timestamp=87.4, coords=CoordReading(1839, 3432, 0.99), world_detections=[m_frz, b_frz]))
     assert ctrl.phase == ArcherPhase.SCAN and 61 in ctrl.ignored_mob_until
     ctrl.reset()
 
@@ -321,11 +337,17 @@ def test_archer_qa_orphan_bar_cross_nms_tracker_range_split_hp_and_2line_exp():
     assert ctrl.locked_mob_id == 5 and any(isinstance(a, ClickIntent) and "mob#5" in a.reason for a in acts_prio)
     ctrl.reset()
 
-    # 2. Range-first priority: close Elepan (<=280px) beats out-of-range Dark Knight (>280px)!
+    # 2. Range-first priority: close Elepan (<=280px) beats out-of-range Dark Knight (>280px),
+    # and close Dark Knight (<=130px) beats distant chipped Dark Knight (>130px)!
     near_ele = Detection("elepan", 0.90, BBox(410, 240, 450, 290), track_id=1)
     edge_dk = Detection("dark_knight", 0.90, BBox(740, 200, 790, 260), track_id=2)
     acts_r = ctrl.step(PerceptionFrame(timestamp=2.0, coords=CoordReading(880, 2671, 0.99), world_detections=[near_ele, edge_dk]))
     assert ctrl.locked_mob_id == 1 and any(isinstance(a, ClickIntent) and "mob#1" in a.reason for a in acts_r)
+    ctrl.reset()
+    close_dk = Detection("dark_knight", 0.88, BBox(440, 250, 490, 300), track_id=3)
+    far_chipped_dk = Detection("dark_knight", 0.92, BBox(620, 240, 670, 290), track_id=4, hp_ratio_est=0.8)
+    acts_dk = ctrl.step(PerceptionFrame(timestamp=2.5, coords=CoordReading(880, 2671, 0.99), world_detections=[close_dk, far_chipped_dk]))
+    assert ctrl.locked_mob_id == 3 and any(isinstance(a, ClickIntent) and "mob#3" in a.reason for a in acts_dk)
 
     # 3. Cross-class NMS merges overlapping dark_knight + elepan on same mob
     dup = [

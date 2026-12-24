@@ -31,6 +31,7 @@ class ArcherCombatController:
         self.locked_mob_id: int | None = None
         self.locked_is_orphan: bool = False
         self.locked_last_pos: Point2D | None = None
+        self.locked_bar_last_pos: Point2D | None = None
         self.lock_started_ts: float = 0.0
         self.lock_start_coords: Point2D | None = None
         self.saw_hp_bar: bool = False
@@ -61,6 +62,7 @@ class ArcherCombatController:
         self.locked_mob_id = None
         self.locked_is_orphan = False
         self.locked_last_pos = None
+        self.locked_bar_last_pos = None
         self.lock_start_coords = None
         self.saw_hp_bar = False
         self.unengaged_reclick_sent = False
@@ -132,22 +134,35 @@ class ArcherCombatController:
     def _find_locked_hp_bar(self, frame: PerceptionFrame, mob: Detection | None) -> Detection | None:
         sx, sy = self.cfg.scale_x, self.cfg.scale_y
         best_bar: Detection | None = None
-        best_dist = 9999.0
+        best_key: tuple[int, float] = (2, 9999.0)
         for bar in frame.find_world(WorldClass.MOB_HP_BAR):
             if mob is not None:
                 if abs(bar.bbox.cx - mob.bbox.cx) > max(62.0 * sx, mob.bbox.width * 1.15):
                     continue
                 if not ((mob.bbox.y1 - 70.0 * sy) <= bar.bbox.cy <= (mob.bbox.y2 + 52.0 * sy)):
                     continue
-                dist = math.hypot(bar.bbox.cx - mob.bbox.cx, bar.bbox.cy - mob.bbox.y1)
+                mob_dist = math.hypot(bar.bbox.cx - mob.bbox.cx, bar.bbox.cy - mob.bbox.y1)
+                if self.locked_bar_last_pos is not None:
+                    # Prefer staying anchored to the SAME shrinking bar in a pack rather than jumping to a full neighbor bar!
+                    bar_dist = math.hypot(bar.bbox.cx - self.locked_bar_last_pos.x, bar.bbox.cy - self.locked_bar_last_pos.y)
+                    w_ok = (
+                        self.lowest_median_hp_w is None
+                        or bar.bbox.width <= (self.lowest_median_hp_w + 8.0 * sx)
+                    )
+                    key = (0 if w_ok else 1, bar_dist + 0.25 * mob_dist)
+                else:
+                    key = (0, mob_dist)
             elif self.locked_last_pos is not None:
-                dist = math.hypot(bar.bbox.cx - self.locked_last_pos.x, bar.bbox.cy - self.locked_last_pos.y)
+                ref = self.locked_bar_last_pos if self.locked_bar_last_pos is not None else self.locked_last_pos
+                dist = math.hypot(bar.bbox.cx - ref.x, bar.bbox.cy - ref.y)
                 if dist > 85.0 * sx:
                     continue
+                w_ok = self.lowest_median_hp_w is None or bar.bbox.width <= (self.lowest_median_hp_w + 8.0 * sx)
+                key = (0 if w_ok else 1, dist)
             else:
                 continue
-            if dist < best_dist:
-                best_dist = dist
+            if key < best_key:
+                best_key = key
                 best_bar = bar
         return best_bar
 
@@ -230,8 +245,9 @@ class ArcherCombatController:
         min_click_y = float(self.cfg.farming.get("min_mob_click_y", 160.0 * self.cfg.scale_y))
         min_horizon_h = float(self.cfg.farming.get("min_horizon_mob_height", 24.0 * self.cfg.scale_y))
         max_acq_dist = float(self.cfg.archer.get("max_acquire_dist_px", 280.0)) * self.cfg.scale_x
+        close_prio_dist = float(self.cfg.archer.get("close_priority_dist_px", 130.0)) * self.cfg.scale_x
 
-        scored: list[tuple[int, int, int, float, Detection]] = []
+        scored: list[tuple[int, int, int, int, float, Detection]] = []
         for mob in self._all_mobs(frame):
             is_orphan = mob.track_id is not None and mob.track_id < 0
             if not is_orphan and mob.track_id is not None and mob.track_id in self.ignored_mob_until:
@@ -247,14 +263,15 @@ class ArcherCombatController:
                 continue
             dist = math.hypot(cx - p.x, cy - p.y)
             has_bar = (not is_orphan) and (mob.hp_ratio_est is not None or self._find_locked_hp_bar(frame, mob) is not None)
-            # Range-first guard: never ignore close/attacking real mobs for an out-of-range target or orphan bar!
-            # Within in-range (<= max_acq_dist or active bar on a detected mob), Dark Knight beats Elepan (Option B).
+            # Option B: within in-range (<= 280px), Dark Knight always beats Elepan.
+            # Within same species, prefer close mobs (<= 130px) over distant chipped mobs!
             in_range = 0 if (has_bar or dist <= max_acq_dist) else 1
             species_prio = 0 if mob.label == "dark_knight" else (2 if is_orphan else 1)
+            close_band = 0 if dist <= close_prio_dist else 1
             bar_prio = 0 if has_bar else 1
-            scored.append((in_range, species_prio, bar_prio, dist - mob.confidence * 18.0, mob))
-        scored.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
-        return [m for _, _, _, _, m in scored]
+            scored.append((in_range, species_prio, close_band, bar_prio, dist - mob.confidence * 18.0, mob))
+        scored.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4]))
+        return [m for _, _, _, _, _, m in scored]
 
     def has_engageable_target(self, frame: PerceptionFrame) -> bool:
         return bool(self._valid_mobs(frame))
@@ -289,6 +306,7 @@ class ArcherCombatController:
             self.locked_mob_id = target.track_id
             self.locked_is_orphan = target.track_id is not None and target.track_id < 0
             self.locked_last_pos = Point2D(target.bbox.cx, target.bbox.cy)
+            self.locked_bar_last_pos = None
             self.lock_started_ts = now
             self.lock_start_coords = coords if is_real_coord else None
             self.saw_hp_bar = False
@@ -345,6 +363,7 @@ class ArcherCombatController:
 
         if locked_bar is not None:
             self.saw_hp_bar = True
+            self.locked_bar_last_pos = Point2D(locked_bar.bbox.cx, locked_bar.bbox.cy)
             self.hp_bar_missing_since_ts = None
             self.recent_bar_widths.append(locked_bar.bbox.width)
             med_w = float(statistics.median(self.recent_bar_widths))
