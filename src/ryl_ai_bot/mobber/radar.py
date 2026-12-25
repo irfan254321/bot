@@ -19,39 +19,68 @@ class MinimapRadar:
 
 def detect_white_loot_pile(
     bgr: np.ndarray,
-    min_area_px: int = 2600,
-    min_w_px: int = 80,
-    min_h_px: int = 45,
+    min_area_px: int = 1800,
+    min_w_px: int = 90,
+    min_h_px: int = 50,
 ) -> BBox | None:
-    """Locate the main bright white sword/loot pile on the ground (ignores HUD/sky)."""
+    """Locate the main dense white sword/loot pile on the ground (ignores HUD/sky), merging scattered swords."""
     if bgr.ndim != 3 or int(bgr.max()) == 0:
         return None
     import cv2
 
     fh, fw = bgr.shape[:2]
-    x1 = int(round(fw * 0.10))
-    x2 = int(round(fw * 0.90))
+    x1 = int(round(fw * 0.04))
+    x2 = int(round(fw * 0.96))
     y1 = int(round(fh * 0.16))
-    y2 = int(round(fh * 0.80))
+    y2 = int(round(fh * 0.86))
     if x2 <= x1 + 40 or y2 <= y1 + 40:
         return None
 
     hsv = cv2.cvtColor(bgr[y1:y2, x1:x2], cv2.COLOR_BGR2HSV)
-    white_mask = ((hsv[:, :, 1] < 55) & (hsv[:, :, 2] > 180)).astype(np.uint8) * 255
+    white_mask = ((hsv[:, :, 1] < 55) & (hsv[:, :, 2] > 175)).astype(np.uint8) * 255
     if int(white_mask.max()) == 0:
         return None
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 15))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (51, 35))
     blob = cv2.morphologyEx(white_mask, cv2.MORPH_CLOSE, kernel)
     num, _, stats, _ = cv2.connectedComponentsWithStats(blob)
 
     best_box: BBox | None = None
-    best_area = 0
+    best_white = 0
     for i in range(1, num):
-        bx, by, bw, bh, area = [int(v) for v in stats[i]]
-        if area >= min_area_px and bw >= min_w_px and bh >= min_h_px and area > best_area:
-            best_area = area
+        bx, by, bw, bh, _ = [int(v) for v in stats[i]]
+        if bw < min_w_px or bh < min_h_px:
+            continue
+        # Rank by actual dense white pixels so hollow sparse mist never beats the real sword pile
+        raw_white = int((white_mask[by : by + bh, bx : bx + bw] > 0).sum())
+        if raw_white >= min_area_px and raw_white > best_white:
+            best_white = raw_white
             best_box = BBox(float(x1 + bx), float(y1 + by), float(x1 + bx + bw), float(y1 + by + bh))
     return best_box
+
+
+def pile_edge_park_xy(
+    pile: BBox,
+    player_x: float,
+    player_y: float,
+    margin_px: float = 100.0,
+    screen_w: int = 1920,
+    screen_h: int = 1080,
+) -> tuple[int, int]:
+    """Project a clean grass click point margin_px OUTSIDE the white pile box perimeter on the player's side."""
+    dx = player_x - pile.cx
+    dy = player_y - pile.cy
+    if abs(dx) < 1.0 and abs(dy) < 1.0:
+        dx, dy = -1.0, 0.0
+    hw = max(1.0, pile.width * 0.5)
+    hh = max(1.0, pile.height * 0.5)
+    t_edge = min(hw / max(1e-3, abs(dx)), hh / max(1e-3, abs(dy)))
+    dist = math.hypot(dx, dy)
+    ux, uy = dx / max(1e-3, dist), dy / max(1e-3, dist)
+    ex = pile.cx + dx * t_edge + ux * margin_px
+    ey = pile.cy + dy * t_edge + uy * margin_px
+    tx = int(max(80, min(screen_w - 80, round(ex))))
+    ty = int(max(180, min(screen_h - 220, round(ey))))
+    return (tx, ty)
 
 
 def is_detection_on_white_pile(bgr: np.ndarray, bbox: BBox, max_white_ratio: float = 0.15) -> bool:

@@ -86,7 +86,7 @@ def verify_mode_banner_crop(bgr: np.ndarray, bbox: BBox) -> str | None:
 
     def _band_span(band: np.ndarray) -> float:
         col = band.mean(axis=0)
-        thr = max(12.0, float(col.max()) * 0.32)
+        thr = max(12.0, float(col.max()) * 0.45)
         xs = np.where(col >= thr)[0]
         return float(xs.max() - xs.min()) if xs.size >= 4 else 0.0
 
@@ -95,7 +95,7 @@ def verify_mode_banner_crop(bgr: np.ndarray, bbox: BBox) -> str | None:
     if top_span < 20.0 or bot_span < 12.0:
         return None
     ratio = bot_span / top_span
-    if not (0.42 <= ratio <= 1.28):
+    if not (0.32 <= ratio <= 1.28):
         return None
     return "keyboard" if ratio >= 0.80 else "mouse"
 

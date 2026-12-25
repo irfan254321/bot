@@ -22,7 +22,7 @@ from ryl_ai_bot.mobber.mobber_hfsm import ArcherMobberHFSM
 from ryl_ai_bot.input.ahk_client import AhkBridgeClient, InputDriver, MockInputDriver
 from ryl_ai_bot.input.intents import MmbPitchIntent, MmbYawIntent, MouseLookIntent
 from ryl_ai_bot.input.win32_direct import Win32DirectInputDriver
-from ryl_ai_bot.models import BotState, PerceptionFrame, Point2D, WorldClass
+from ryl_ai_bot.models import BotState, PerceptionFrame, Point2D, UIClass, WorldClass
 from ryl_ai_bot.perception.capture import FrameCapture, WindowGuard
 from ryl_ai_bot.perception.pipeline import PerceptionPipeline
 from ryl_ai_bot.runtime.safety import HotkeyPoller, beep_cue
@@ -400,19 +400,32 @@ class BotRuntimeEngine:
                 and getattr(intent, "key", None) == "esc"
                 and (intent.reason.startswith("switch_to_") or intent.reason.startswith("probe_mode_esc"))
             ):
-                # Capture high-speed UI-only burst so the ~1.5s INTERFACE TYPE banner is never missed by 2s full-tick latency
-                for _ in range(6):
+                # Wait past initial fade-in (~0.26s) and require 2 agreeing reads so alpha~0.5 grass never misreads Mouse as Keyboard
+                last_burst_mode: str | None = None
+                burst_agree = 0
+                for burst_idx in range(6):
                     if self._is_killed() or self.hfsm.paused:
                         return []
-                    time.sleep(0.13)
+                    time.sleep(0.26 if burst_idx == 0 else 0.13)
                     if self._is_killed() or self.hfsm.paused:
                         return []
                     burst_img = self.capture.grab_region(client_origin[0], client_origin[1])
                     ui_dets = self.perception.detect_ui_verified(burst_img.bgr)
-                    self.hfsm.nav.observe_frame(PerceptionFrame(timestamp=self._now(), ui_detections=ui_dets))
-                    if not self.hfsm.nav.is_awaiting_mode_banner:
-                        logger.info("Mode banner confirmed via fast burst -> %s", self.hfsm.nav.known_interface_mode)
-                        break
+                    b_mouse = any(d.label == UIClass.BANNER_MODE_MOUSE.value and d.confidence >= 0.50 for d in ui_dets)
+                    b_kb = any(d.label == UIClass.BANNER_MODE_KEYBOARD.value and d.confidence >= 0.50 for d in ui_dets)
+                    b_mode = "mouse" if b_mouse else ("keyboard" if b_kb else None)
+                    if b_mode is None:
+                        continue
+                    if b_mode == last_burst_mode:
+                        burst_agree += 1
+                    else:
+                        last_burst_mode = b_mode
+                        burst_agree = 1
+                    if burst_agree >= 2:
+                        self.hfsm.nav.observe_frame(PerceptionFrame(timestamp=self._now(), ui_detections=ui_dets))
+                        if not self.hfsm.nav.is_awaiting_mode_banner:
+                            logger.info("Mode banner confirmed via fast burst -> %s", self.hfsm.nav.known_interface_mode)
+                            break
         if (now - self._last_heartbeat_ts) >= 3.0:
             self._last_heartbeat_ts = now
             c_str = f"({int(frame.coords.x)},{int(frame.coords.y)})" if frame.coords else "None"

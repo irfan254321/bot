@@ -7,6 +7,7 @@ bot_mode: "archer_mobber"
 models:
   yolo_world:
     path: "models/onnx_mobber_1080/yolo_world_mobber_1080.onnx"
+    mob_target_conf: 0.45
   pov_pitch_cnn:
     path: "models/onnx_mobber_1080/pov_pitch_mobber_1080.onnx"
 
@@ -23,17 +24,42 @@ navigation:
   force_keyboard_wasd_on_boot: false
   lock_keyboard_mode: false
   spot_center: [1240.0, 3300.0]
-  max_axis_drift: 38.0
-  leash_radius: 38.0
+  max_axis_drift: 28.0
+  leash_radius: 28.0
   hard_leash_radius: 65.0
   leash_return_radius: 10.0
   leash_monster_resume_radius: 0.0
   travel_route_dist_threshold: 80.0
   travel_arrival_radius: 12.0
   walk_pov_fix_cooldown_sec: 0.50
+  travel_waypoints:
+    - name: caernarvon_north_gate
+      x: 1049.0
+      y: 2691.0
+    - name: road_bend_nw
+      x: 1018.0
+      y: 2749.0
+    - name: north_road_2820
+      x: 1026.0
+      y: 2820.0
+    - name: north_road_2920
+      x: 1062.0
+      y: 2920.0
+    - name: north_road_3015
+      x: 1109.0
+      y: 3015.0
+    - name: north_road_3111
+      x: 1155.0
+      y: 3111.0
+    - name: north_road_3208
+      x: 1200.0
+      y: 3208.0
+    - name: spot_center
+      x: 1240.0
+      y: 3300.0
 
 farming:
-  player_center: [960, 540]
+  player_center: [960, 575]
   min_mob_click_y: 235.0
   min_horizon_mob_height: 48.0
   weather_command: "/setweather 50"
@@ -50,27 +76,45 @@ farming:
 
 mobber:
   enabled: true
-  click_y_ratio: 0.54
+  auto_anchor_on_boot: true
+  min_mob_click_conf: 0.45
+  min_mob_click_w_px: 100.0
+  min_mob_click_h_px: 115.0
+  click_y_ratio: 0.38
   click_hover_wobble: false
   mob_click_hold_ms: 55
-  max_acquire_dist_px: 880.0
-  pile_pad_x_px: 110.0
-  pile_pad_y_px: 125.0
-  pile_white_min_area_px: 2600
+  feet_point: [960, 612]
+  click_walk_point: [960, 365]
+  min_acquire_dist_px: 130.0
+  max_acquire_dist_px: 700.0
+  melee_escape_dist_px: 145.0
+  tag_chase_max_delta_units: 12.0
+  pile_snap_dist_px: 260.0
+  pile_scan_hijack_dist_px: 420.0
+  pile_edge_margin_px: 100.0
+  tag_hard_anchor_units: 30.0
+  probe_min_sec: 0.50
+  probe_min_move_units: 5.0
+  yaw_px_per_deg: 2.4
+  leash_pile_click_dist_units: 55.0
+  pile_pad_x_px: 95.0
+  pile_pad_y_px: 110.0
+  pile_white_min_area_px: 1800
   pile_white_box_reject_ratio: 0.15
   partner_exclude_radius_px: 180.0
-  park_offset_px: 135.0
+  park_offset_px: 125.0
   park_stop_dist_units: 9.0
   tagged_memory_sec: 9.0
   tagged_spot_radius_px: 95.0
-  tag_wait_sec: 0.85
+  tag_wait_sec: 1.05
   max_pull_batch: 3
-  batch_max_pull_sec: 5.5
+  max_tag_scan_sweeps: 0
+  batch_max_pull_sec: 6.5
   return_click_cooldown_sec: 0.65
-  return_timeout_sec: 6.5
-  wait_transfer_sec: 1.6
+  return_timeout_sec: 4.0
+  wait_transfer_sec: 1.1
   yaw_sweep_dx: 185
-  yaw_sweep_interval_sec: 0.65
+  yaw_sweep_interval_sec: 0.75
   pov_fix_cooldown_sec: 0.65
   outdoor_ui_check_interval_sec: 4.0
   minimap_roi: [4, 16, 105, 114]
