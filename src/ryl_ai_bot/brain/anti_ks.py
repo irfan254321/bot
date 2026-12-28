@@ -61,10 +61,11 @@ def filter_valid_mobs(
     mob_labels = tuple(str(x) for x in f_cfg.get("extra_mob_labels", [])) or (WorldClass.MOB_TARGET.value,)
     primary_mob_label = str(f_cfg.get("primary_mob_label", "")).strip().lower()
     primary_mob_bonus = float(f_cfg.get("primary_mob_priority_bonus", 0.0))
+    click_y_ratio = float(f_cfg.get("click_y_ratio", 0.62))
 
     candidates: list[tuple[float, Detection]] = []
     for mob in (d for d in frame.world_detections if d.label in mob_labels):
-        click_y = mob.bbox.y1 + mob.bbox.height * 0.62
+        click_y = mob.bbox.y1 + mob.bbox.height * click_y_ratio
         # Never click tiny horizon silhouettes where a 2px miss raycasts 180 units across river/beach!
         if click_y < min_mob_click_y or (click_y < (min_mob_click_y + 12.0 * scale_y) and mob.bbox.height < min_horizon_h):
             continue

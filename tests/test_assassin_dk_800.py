@@ -45,7 +45,12 @@ def test_assassin_config_defaults_and_model_load():
     assert cfg.farming["weather_command"] == "/setweather 11"
     assert cfg.farming["weather_mode"] == "day"
     assert cfg.farming["combat_max_unengaged_walk_units"] == 28.0
-    assert cfg.models["yolo_world"]["player_conf"] == 0.35
+    assert cfg.farming["exp_kill_confirm"] is True
+    assert cfg.farming["click_y_ratio"] == 0.52
+    assert cfg.farming["resolve_lock_dist_px"] == 75.0
+    assert cfg.farming["combat_post_kill_wait_sec"] == 0.9
+    assert cfg.farming["outdoor_ui_check_interval_sec"] == 5.0
+    assert cfg.models["yolo_world"]["player_conf"] == 0.62
 
     if Path(cfg.models["yolo_world"]["path"]).exists():
         pipe = PerceptionPipeline(cfg)
@@ -119,7 +124,19 @@ def test_assassin_dk_priority_anti_ks_zero_auto_e_zero_loot_and_auto_anchor(tmp_
         )
         assert acts_chase == [] and hfsm.farm.phase == FarmPhase.LOCKED_ATTACK
 
-        # In-flight Anti-KS: another player closer to DK #20 aborts mid-chase with foot-brake!
+        # Low-conf false player (0.48 on Elepan) MUST NOT trigger abort_ks_mid_chase!
+        fake_pl = Detection(WorldClass.PLAYER.value, 0.48, BBox(545, 240, 585, 310), track_id=87)
+        acts_no_ks = hfsm.step(
+            PerceptionFrame(
+                timestamp=12.2,
+                coords=CoordReading(1319, 2860, 0.99),
+                mean_luma=75.0,
+                world_detections=[dk_far, fake_pl],
+            )
+        )
+        assert acts_no_ks == [] and hfsm.farm.phase == FarmPhase.LOCKED_ATTACK
+
+        # Real high-conf other player (0.90) closer to DK #20 aborts mid-chase with foot-brake!
         other_pl = Detection(WorldClass.PLAYER.value, 0.90, BBox(545, 240, 585, 310), track_id=88)
         acts_ks = hfsm.step(
             PerceptionFrame(
@@ -144,10 +161,32 @@ def test_assassin_dk_priority_anti_ks_zero_auto_e_zero_loot_and_auto_anchor(tmp_
         assert hfsm.farm.locked_mob_id == 10
         assert any(isinstance(a, ClickIntent) and "mob#10" in a.reason for a in acts_fb)
 
-        # Kill confirmation skips LOOT_E and goes straight back to SCAN (total_kills == 1)
-        hfsm.step(PerceptionFrame(timestamp=16.5, coords=CoordReading(1304, 2860, 0.99), mean_luma=75.0, world_detections=[bag]))
-        hfsm.step(PerceptionFrame(timestamp=18.7, coords=CoordReading(1304, 2860, 0.99), mean_luma=75.0, world_detections=[bag]))
+        # Instant zero-delay kill exit via exp_kill_event (even while pack neighbors & HP bars remain on screen!)
+        bar_neighbor = Detection(WorldClass.MOB_HP_BAR.value, 0.90, BBox(405, 235, 455, 241))
+        hfsm.step(
+            PerceptionFrame(
+                timestamp=14.0,
+                coords=CoordReading(1304, 2860, 0.99),
+                mean_luma=75.0,
+                world_detections=[bag, ele_close, bar_neighbor],
+                exp_kill_event=True,
+            )
+        )
         assert hfsm.farm.total_kills == 1 and hfsm.farm.phase == FarmPhase.SCAN
+
+        # Fallback missing-mob kill confirmation skips LOOT_E in 0.9s (faster than GOLD's 2.6s)
+        hfsm.step(
+            PerceptionFrame(
+                timestamp=15.0,
+                coords=CoordReading(1304, 2860, 0.99),
+                mean_luma=75.0,
+                world_detections=[bag, _ele(420, 280, tid=11)],
+            )
+        )
+        assert hfsm.farm.locked_mob_id == 11
+        hfsm.step(PerceptionFrame(timestamp=16.5, coords=CoordReading(1304, 2860, 0.99), mean_luma=75.0, world_detections=[bag]))
+        hfsm.step(PerceptionFrame(timestamp=17.5, coords=CoordReading(1304, 2860, 0.99), mean_luma=75.0, world_detections=[bag]))
+        assert hfsm.farm.total_kills == 2 and hfsm.farm.phase == FarmPhase.SCAN
 
         # Unengaged walk >= 28.0u brakes cleanly at feet (400, 328)
         acts_re = hfsm.step(

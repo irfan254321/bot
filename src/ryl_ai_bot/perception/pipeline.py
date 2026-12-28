@@ -180,6 +180,7 @@ class PerceptionPipeline:
         self._prev_exp_green_px: int | None = None
         self._prev_exp_bottom: np.ndarray | None = None
         self._prev_exp_upper: np.ndarray | None = None
+        self._prev_exp_4_bands: list[np.ndarray] | None = None
         self._exp_tpl: np.ndarray | None = None
         self._exp_tpl_tried: bool = False
         self._prev_self_hp_ratio: float | None = None
@@ -199,6 +200,7 @@ class PerceptionPipeline:
         self._prev_exp_green_px = None
         self._prev_exp_bottom = None
         self._prev_exp_upper = None
+        self._prev_exp_4_bands = None
         self._prev_self_hp_ratio = None
         self._last_self_hp_drop_ts = -999.0
 
@@ -624,13 +626,32 @@ class PerceptionPipeline:
         matched = prefix[:, loc[0] : loc[0] + tpl.shape[1]]
         return int((matched >= 30).sum()) >= 120
 
-    def detect_exp_gain_chat(self, bgr: np.ndarray) -> bool:
-        """Detect newly printed 'Obtained XXXX experience' on bottom 2 lines (robust across PNG & compressed video)."""
+    def detect_exp_gain_chat(self, bgr: np.ndarray, scan_all_4_lines: bool = False) -> bool:
+        """Detect newly printed 'Obtained XXXX experience' (2 lines for Archer, 4 lines for SIN with pickup scroll)."""
         if bgr.ndim != 3 or bgr.shape[0] < 585 or bgr.shape[1] < 460 or int(bgr.max()) == 0:
             return False
         roi = bgr[510:585, 240:460]
         ge = self._green_excess_u8(roi)
         green_px = int((ge >= 45).sum())
+
+        def _changed(cur: np.ndarray, old: np.ndarray) -> bool:
+            return int((np.abs(cur.astype(np.int16) - old.astype(np.int16)) >= 28).sum()) >= 22
+
+        if scan_all_4_lines:
+            bands = [ge[6:22, :], ge[23:39, :], ge[40:56, :], ge[57:73, :]]
+            prev_bands = self._prev_exp_4_bands
+            self._prev_exp_4_bands = bands
+            if prev_bands is None or len(prev_bands) != 4:
+                return False
+            for idx, band in enumerate(bands):
+                if not self._band_matches_obtained_exp(band):
+                    continue
+                # Ignore an already-visible Obtained line sitting still OR scrolled upward by 1-3 lines
+                if any(not _changed(band, pb) for pb in prev_bands[idx:]):
+                    continue
+                return True
+            return False
+
         upper = ge[40:56, :]   # y=550..566 (2nd newest chat line)
         bottom = ge[57:73, :]  # y=567..583 (latest chat line)
 
@@ -642,9 +663,6 @@ class PerceptionPipeline:
         self._prev_exp_upper = upper
         if prev_px is None or prev_bottom is None or prev_bottom.shape != bottom.shape:
             return False
-
-        def _changed(cur: np.ndarray, old: np.ndarray) -> bool:
-            return int((np.abs(cur.astype(np.int16) - old.astype(np.int16)) >= 28).sum()) >= 22
 
         if self._band_matches_obtained_exp(bottom):
             if (green_px - prev_px) >= 85 or _changed(bottom, prev_bottom):
@@ -754,10 +772,11 @@ class PerceptionPipeline:
 
         self_hp_ratio: float | None = None
         exp_kill_event = False
-        if not fast_mode_probe and state in WORLD_ACTIVE_STATES and self.cfg.is_archer_mode:
-            # v7 Stand & Shoot: only probe self cyan HP (emergency heal) & EXP chat line (skip heavy red/ring scans)
-            self_hp_ratio = self.read_archer_self_hp_ratio(bgr)
-            exp_kill_event = self.detect_exp_gain_chat(bgr)
+        if not fast_mode_probe and state in WORLD_ACTIVE_STATES and (self.cfg.is_archer_mode or self.cfg.is_assassin_mode):
+            if self.cfg.is_archer_mode:
+                # v7 Stand & Shoot: probe self cyan HP (emergency heal)
+                self_hp_ratio = self.read_archer_self_hp_ratio(bgr)
+            exp_kill_event = self.detect_exp_gain_chat(bgr, scan_all_4_lines=self.cfg.is_assassin_mode)
 
         return PerceptionFrame(
             timestamp=now,

@@ -287,11 +287,11 @@ class BotRuntimeEngine:
         )
         if (
             not skip_mid_combat_ui
-            and self.cfg.bot_mode in ("drill", "archer_solo", "archer_mobber")
+            and self.cfg.bot_mode in ("drill", "archer_solo", "archer_mobber", "assassin_kill")
             and not self.hfsm.nav.is_awaiting_mode_banner
             and (
                 (self.cfg.bot_mode == "drill" and bool(self.cfg.navigation.get("lock_keyboard_mode", False)))
-                or self.cfg.bot_mode in ("archer_solo", "archer_mobber")
+                or self.cfg.bot_mode in ("archer_solo", "archer_mobber", "assassin_kill")
             )
             and self.hfsm.state in (BotState.FARM_MOUSE, BotState.TRAVEL_WASD_TO_SPOT, BotState.LEASH_RETURN_WASD)
         ):
@@ -299,6 +299,8 @@ class BotRuntimeEngine:
                 ui_cfg = self.cfg.archer
             elif self.cfg.bot_mode == "archer_mobber":
                 ui_cfg = self.cfg.mobber
+            elif self.cfg.bot_mode == "assassin_kill":
+                ui_cfg = self.cfg.farming
             else:
                 ui_cfg = self.cfg.drill
             ui_interval = float(ui_cfg.get("outdoor_ui_check_interval_sec", 1.5))
@@ -437,6 +439,8 @@ class BotRuntimeEngine:
             if self.cfg.is_archer_mode:
                 hp_s = f"{frame.self_hp_ratio:.2f}" if frame.self_hp_ratio is not None else "-"
                 extra = f" phase={self.hfsm.farm.phase.value} hp={hp_s}"
+            elif self.cfg.is_assassin_mode:
+                extra = f" phase={self.hfsm.farm.phase.value}"
             logger.info(
                 "Tick state=%s mode=%s coords=%s pov=%s world=%d ui=%d kills=%d maint_in=%dm%s",
                 self.hfsm.state.value,

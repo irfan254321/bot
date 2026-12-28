@@ -267,9 +267,10 @@ class MouseFarmController:
         now = frame.timestamp
         if now >= self.loot_ignore_until_ts and self._find_lootable_bags(frame):
             return True
+        click_y_ratio = float(self.cfg.farming.get("click_y_ratio", 0.62))
         for mob in self._valid_mobs(frame):
             cx = int(round(mob.bbox.cx))
-            cy = int(round(mob.bbox.y1 + mob.bbox.height * 0.62))
+            cy = int(round(mob.bbox.y1 + mob.bbox.height * click_y_ratio))
             if self.cfg.is_point_clickable(cx, cy):
                 return True
         return False
@@ -447,8 +448,26 @@ class MouseFarmController:
         return (now - self.last_player_move_ts) < 1.8
 
     def _has_active_combat_hp_bar(self, frame: PerceptionFrame) -> bool:
-        """Return True if a green monster HP bar is visible in the central melee combat zone."""
+        """Return True if a green monster HP bar belongs to our active melee target (tighter in loot-free packs)."""
         p_center = self._player_center()
+        if self._loot_disabled():
+            anchor_r = float(self.cfg.farming.get("anchor_hp_bar_radius_px", 65.0))
+            lock_near_player = (
+                self.locked_last_pos is not None and self.locked_last_pos.distance_to(p_center) <= 95.0
+            )
+            for bar in frame.find_world(WorldClass.MOB_HP_BAR):
+                near_lock = (
+                    self.locked_last_pos is not None
+                    and math.hypot(bar.bbox.cx - self.locked_last_pos.x, bar.bbox.cy - self.locked_last_pos.y) <= anchor_r
+                )
+                near_player = (
+                    lock_near_player
+                    and abs(bar.bbox.cx - p_center.x) <= 75.0
+                    and abs(bar.bbox.cy - p_center.y) <= 85.0
+                )
+                if near_lock or near_player:
+                    return True
+            return False
         for bar in frame.find_world(WorldClass.MOB_HP_BAR):
             near_player = abs(bar.bbox.cx - p_center.x) <= 135.0 and abs(bar.bbox.cy - p_center.y) <= 125.0
             near_lock = (
@@ -497,6 +516,7 @@ class MouseFarmController:
 
         p_center = self._player_center()
         active_ignored = self.active_ignored_mob_ids(frame.timestamp)
+        resolve_dist = float(self.cfg.farming.get("resolve_lock_dist_px", 145.0))
         best: Detection | None = None
         best_dist = 9999.0
         for d in all_mobs:
@@ -505,7 +525,7 @@ class MouseFarmController:
             d_pt = Point2D(d.bbox.cx, d.bbox.cy)
             dist_lock = d_pt.distance_to(self.locked_last_pos) if self.locked_last_pos is not None else 9999.0
             dist_self = d_pt.distance_to(p_center)
-            if dist_lock <= 145.0 or (active_hp_bar and dist_self <= 92.0):
+            if dist_lock <= resolve_dist or (active_hp_bar and dist_self <= (72.0 if self._loot_disabled() else 92.0)):
                 score = min(dist_lock, dist_self)
                 if score < best_dist:
                     best_dist = score
@@ -604,8 +624,21 @@ class MouseFarmController:
             unengaged_timeout = float(f_cfg.get("combat_unengaged_timeout_sec", 5.5))
             max_unengaged_walk = float(f_cfg.get("combat_max_unengaged_walk_units", 28.0))
             stall_abort = float(f_cfg.get("combat_stall_abort_sec", 7.0))
+            min_kill_elapsed = float(f_cfg.get("combat_min_kill_elapsed_sec", 3.2))
             post_kill_wait = float(f_cfg.get("combat_post_kill_wait_sec", 2.6))
+            exp_kill_on = bool(f_cfg.get("exp_kill_confirm", False))
             elapsed_lock = now - self.lock_started_ts
+
+            # Fast zero-delay kill exit on 'Obtained XXXX experience' (SIN 800 / Archer-style speed!)
+            if exp_kill_on and frame.exp_kill_event and elapsed_lock >= 0.45:
+                if self.locked_mob_id is not None:
+                    self.failed_mob_stalls.pop(self.locked_mob_id, None)
+                self.total_kills += 1
+                self.phase = FarmPhase.SCAN
+                self.locked_mob_id = None
+                self.combat_engaged = False
+                self.lock_initial_hp_ratio = None
+                return []
 
             other_players = self._update_foreign_presence(frame, now)
             player_moving = self._update_player_motion(frame)
@@ -747,7 +780,7 @@ class MouseFarmController:
             if self.missing_since_ts is None:
                 self.missing_since_ts = now
 
-            if new_bags >= 1 or (elapsed_lock >= 3.2 and (now - self.missing_since_ts) >= post_kill_wait):
+            if new_bags >= 1 or (elapsed_lock >= min_kill_elapsed and (now - self.missing_since_ts) >= post_kill_wait):
                 if self.locked_mob_id is not None:
                     self.failed_mob_stalls.pop(self.locked_mob_id, None)
                 self.total_kills += 1
@@ -883,24 +916,27 @@ class MouseFarmController:
 
         # PRIORITY #2 -> Keep POV pitch in IDEAL_POV before engaging next target
         pitch_step = int(f_cfg.get("pov_pitch_step_dy", 42))
+        pitch_cd = float(f_cfg.get("pov_fix_cooldown_sec", 1.15))
+        pitch_steps = 3 if pitch_cd < 0.8 else 5
         sx_mid = int(round(400 * self.cfg.scale_x))
         sy_mid = int(round(220 * self.cfg.scale_y))
-        if (now - self.last_pitch_fix_ts) >= 1.15:
+        if (now - self.last_pitch_fix_ts) >= pitch_cd:
             if frame.pov == POVClass.SKY_TOO_LOW:
                 self.last_pitch_fix_ts = now
                 self._clear_screen_foreign_memory_on_camera_turn(pitch_dy=float(pitch_step))
-                return [MmbPitchIntent(dy=pitch_step, sx=sx_mid, sy=sy_mid, steps=5, reason="fix_pov_down_from_sky")]
+                return [MmbPitchIntent(dy=pitch_step, sx=sx_mid, sy=sy_mid, steps=pitch_steps, reason="fix_pov_down_from_sky")]
             if frame.pov == POVClass.GROUND_TOO_HIGH:
                 self.last_pitch_fix_ts = now
                 self._clear_screen_foreign_memory_on_camera_turn(pitch_dy=-float(pitch_step))
-                return [MmbPitchIntent(dy=-pitch_step, sx=sx_mid, sy=sy_mid, steps=5, reason="fix_pov_up_from_ground")]
+                return [MmbPitchIntent(dy=-pitch_step, sx=sx_mid, sy=sy_mid, steps=pitch_steps, reason="fix_pov_up_from_ground")]
 
         # PRIORITY #3 -> Scan valid Anti-KS mobs (wounded solo mobs prioritized automatically)
+        click_y_ratio = float(f_cfg.get("click_y_ratio", 0.62))
         mobs = self._valid_mobs(frame)
         if mobs:
             target = mobs[0]
             click_x = int(round(target.bbox.cx))
-            click_y = int(round(target.bbox.y1 + target.bbox.height * 0.62))
+            click_y = int(round(target.bbox.y1 + target.bbox.height * click_y_ratio))
             if self.cfg.is_point_clickable(click_x, click_y):
                 self.idle_sweeps = 0
                 self.phase = FarmPhase.LOCKED_ATTACK
