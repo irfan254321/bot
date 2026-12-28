@@ -52,6 +52,12 @@ def test_assassin_config_defaults_and_model_load():
     assert cfg.farming["outdoor_ui_check_interval_sec"] == 5.0
     assert cfg.models["yolo_world"]["player_conf"] == 0.62
     assert cfg.farming["self_red_hp_roi"] == [16, 533, 104, 551]
+    assert cfg.farming["buff_enabled"] is True
+    assert cfg.farming["buff_interval_sec"] == 120.0
+    assert cfg.farming["buff_switch_key"] == "x"
+    assert cfg.farming["buff_switch_delay_ms"] == 1000
+    assert cfg.farming["buff_keys"] == ["6", "7", "8"]
+    assert cfg.farming["buff_key_gap_ms"] == 1000
     assert cfg.farming["emergency_heal_enabled"] is True
     assert cfg.farming["emergency_heal_hp_threshold"] == 0.50
     assert cfg.farming["emergency_heal_cooldown_sec"] == 18.0
@@ -101,13 +107,20 @@ def test_assassin_dk_priority_anti_ks_zero_auto_e_zero_loot_and_auto_anchor(tmp_
         acts_w = hfsm.step(PerceptionFrame(timestamp=10.2, coords=CoordReading(1304, 2860, 0.99), mean_luma=30.0))
         assert any(isinstance(a, ChatCommandIntent) and a.command == "/setweather 11" for a in acts_w)
 
-        # Stray gold_bag must be completely ignored; ZERO AutoLootEIntent(True); ZERO TapKey("e"); ZERO KeySequenceIntent
+        # After weather settles (>=0.75s), fires initial 6-7-8 buff sequence before attacking
+        acts_buff0 = hfsm.step(PerceptionFrame(timestamp=11.0, coords=CoordReading(1304, 2860, 0.99), mean_luma=75.0))
+        assert len(acts_buff0) == 1 and isinstance(acts_buff0[0], KeySequenceIntent)
+        assert acts_buff0[0].reason == "assassin_buff"
+        assert acts_buff0[0].steps == (("x", 1000), ("6", 1000), ("7", 1000), ("8", 1000), ("z", 50))
+        assert hfsm.total_buffs == 1
+
+        # Stray gold_bag must be completely ignored; ZERO AutoLootEIntent(True); ZERO TapKey("e"); ZERO repeat buff
         bag = Detection(WorldClass.GOLD_BAG.value, 0.95, BBox(410, 320, 426, 336), track_id=999)
         ele_close = _ele(420, 280, tid=10)
         dk_far = _dk(560, 270, tid=20)
         acts_scan = hfsm.step(
             PerceptionFrame(
-                timestamp=11.0,
+                timestamp=11.2,
                 coords=CoordReading(1304, 2860, 0.99),
                 mean_luma=75.0,
                 world_detections=[bag, ele_close, dk_far],
@@ -248,6 +261,7 @@ def test_assassin_emergency_heal_234_and_red_hp_roi(tmp_path: Path):
         hfsm.transition(BotState.FARM_MOUSE, 10.0, "test_heal")
         hfsm.nav.known_interface_mode = "mouse"
         hfsm.last_weather_cmd_ts = 10.0
+        hfsm.last_buff_ts = 10.0
 
         # Lock a mob first to prove heal resets stale lock cleanly
         hfsm.step(
@@ -295,6 +309,34 @@ def test_assassin_emergency_heal_234_and_red_hp_roi(tmp_path: Path):
         assert not any(isinstance(a, KeySequenceIntent) for a in hfsm.step(PerceptionFrame(timestamp=31.2, coords=CoordReading(1304, 2860, 0.99), mean_luma=75.0, self_hp_ratio=0.42)))
         acts_heal2 = hfsm.step(PerceptionFrame(timestamp=31.4, coords=CoordReading(1304, 2860, 0.99), mean_luma=75.0, self_hp_ratio=0.42))
         assert len(acts_heal2) == 1 and isinstance(acts_heal2[0], KeySequenceIntent) and hfsm.total_heals == 2
+
+        # Scheduled 2m buff: deferred mid-combat when engaged, fires once overdue (>=132s) or on SCAN
+        assert format_ahk_command(
+            KeySequenceIntent(steps=(("x", 1000), ("6", 1000), ("7", 1000), ("8", 1000), ("z", 50)), hold_ms=45, reason="assassin_buff"),
+            cfg,
+        ) == "KEY_SEQ|x:1000,6:1000,7:1000,8:1000,z:50|45"
+        hfsm.farm.phase = FarmPhase.LOCKED_ATTACK
+        hfsm.farm.combat_engaged = True
+        assert not any(
+            isinstance(a, KeySequenceIntent)
+            for a in hfsm.step(PerceptionFrame(timestamp=131.0, coords=CoordReading(1304, 2860, 0.99), mean_luma=75.0, self_hp_ratio=0.90))
+        )
+        hfsm.farm.phase = FarmPhase.SCAN
+        hfsm.farm.combat_engaged = False
+        acts_buff2 = hfsm.step(PerceptionFrame(timestamp=131.2, coords=CoordReading(1304, 2860, 0.99), mean_luma=75.0, self_hp_ratio=0.90))
+        assert len(acts_buff2) == 1 and isinstance(acts_buff2[0], KeySequenceIntent)
+        assert acts_buff2[0].reason == "assassin_buff" and hfsm.total_buffs == 1
+
+        # Failed buff schedules 5s retry instead of waiting 120s
+        hfsm.notify_intent_failed(acts_buff2[0], 131.3)
+        assert hfsm.total_buffs == 0
+        assert not any(
+            isinstance(a, KeySequenceIntent)
+            for a in hfsm.step(PerceptionFrame(timestamp=134.0, coords=CoordReading(1304, 2860, 0.99), mean_luma=75.0, self_hp_ratio=0.90))
+        )
+        acts_buff_retry = hfsm.step(PerceptionFrame(timestamp=136.5, coords=CoordReading(1304, 2860, 0.99), mean_luma=75.0, self_hp_ratio=0.90))
+        assert len(acts_buff_retry) == 1 and isinstance(acts_buff_retry[0], KeySequenceIntent)
+        assert acts_buff_retry[0].reason == "assassin_buff" and hfsm.total_buffs == 1
     finally:
         db.close()
 

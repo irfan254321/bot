@@ -55,6 +55,8 @@ class BotHFSM:
         self._loop_recovery_stage: int = 0
         self.leash_recoveries: int = 0
         self._runtime_anchor: Point2D | None = None
+        self.last_buff_ts: float = -999.0
+        self.total_buffs: int = 0
         self.last_emergency_heal_ts: float = -999.0
         self._pending_emergency_heal_ts: float | None = None
         self._em_heal_retry_used: bool = False
@@ -121,12 +123,56 @@ class BotHFSM:
         self.nav._stuck_anchor_ts = now
 
     def notify_intent_failed(self, intent: ActionIntent, now: float) -> None:
-        """Allow 1 immediate retry if an emergency heal KEY_SEQ fails (e.g. momentary focus loss)."""
+        """Allow 1 immediate retry on failed emergency heal, or a 5s retry on failed 6-7-8 buff."""
         if intent.reason == "assassin_emergency_heal" and not self._em_heal_retry_used:
             self._em_heal_retry_used = True
             self.total_heals = max(0, self.total_heals - 1)
             self.last_emergency_heal_ts = -999.0
             self._pending_emergency_heal_ts = now
+        elif intent.reason == "assassin_buff":
+            buff_cd = float(self.cfg.farming.get("buff_interval_sec", 120.0))
+            self.total_buffs = max(0, self.total_buffs - 1)
+            self.last_buff_ts = now - buff_cd + 5.0
+
+    def _step_farming_buff(self, now: float) -> KeySequenceIntent | None:
+        """Scheduled X-bar buff sequence for farming.buff_enabled (e.g. SIN 800: x -> 1s -> 6,7,8 -> z every 120s)."""
+        f_cfg = self.cfg.farming
+        if not bool(f_cfg.get("buff_enabled", False)):
+            return None
+        if self.last_weather_cmd_ts >= 0.0 and (now - self.last_weather_cmd_ts) < 0.75:
+            return None
+        buff_cd = float(f_cfg.get("buff_interval_sec", 120.0))
+        if self.last_buff_ts >= 0.0 and (now - self.last_buff_ts) < buff_cd:
+            return None
+        overdue = self.last_buff_ts >= 0.0 and (now - self.last_buff_ts) >= (buff_cd + 12.0)
+        mid_kill = (
+            isinstance(self.farm, MouseFarmController)
+            and self.farm.phase == FarmPhase.LOCKED_ATTACK
+            and self.farm.combat_engaged
+        )
+        if mid_kill and self.last_buff_ts >= 0.0 and not overdue:
+            return None
+        switch_key = str(f_cfg.get("buff_switch_key", "x")).strip().lower()
+        switch_delay = int(f_cfg.get("buff_switch_delay_ms", 1000))
+        b_gap = int(f_cfg.get("buff_key_gap_ms", 1000))
+        ret_key = str(f_cfg.get("return_skillbar_key", "z")).strip().lower()
+        ret_delay = int(f_cfg.get("return_skillbar_delay_ms", 50))
+        hold_ms = int(f_cfg.get("seq_key_hold_ms", 45))
+        steps: list[tuple[str, int]] = []
+        if switch_key:
+            steps.append((switch_key, switch_delay))
+        for k in f_cfg.get("buff_keys", ["6", "7", "8"]):
+            ks = str(k).strip().lower()
+            if ks:
+                steps.append((ks, b_gap))
+        if switch_key and ret_key:
+            steps.append((ret_key, ret_delay))
+        if not steps:
+            return None
+        self.last_buff_ts = now
+        self.total_buffs += 1
+        self._clear_farm_lock_for_heal()
+        return KeySequenceIntent(steps=tuple(steps), hold_ms=hold_ms, reason="assassin_buff")
 
     def _clear_farm_lock_for_heal(self) -> None:
         if isinstance(self.farm, MouseFarmController):
@@ -778,6 +824,10 @@ class BotHFSM:
             elif (now - self.last_weather_cmd_ts) >= 0.85:
                 refresh_ts = now if self.farm.phase != FarmPhase.LOCKED_ATTACK else None
                 e_prefix = self._set_auto_loot_e(True, "continuous_farm_e_on", now=refresh_ts)
+
+            buff_seq = self._step_farming_buff(now)
+            if buff_seq is not None:
+                return e_prefix + [buff_seq]
 
             return e_prefix + self.farm.step(frame, auto_e_active=self.auto_loot_e_active)
 

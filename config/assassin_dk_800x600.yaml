@@ -111,7 +111,14 @@ farming:
   anti_ks_memory_sec: 25.0
   anti_ks_min_untouched_hp: 0.94
   anti_ks_clearly_wounded_hp: 0.86
-  # Emergency heal when self HP < 50% (3-frame streak, 18s cooldown): x -> 2,3,4 -> z (no vanish until confirmed)
+  # Scheduled attack/def pots on X bar after arriving & /setweather 11, then every 2 min (120s): x -> 1s -> 6 -> 1s -> 7 -> 1s -> 8 -> 1s -> z
+  buff_enabled: true
+  buff_interval_sec: 120.0
+  buff_switch_key: "x"
+  buff_switch_delay_ms: 1000
+  buff_keys: ["6", "7", "8"]
+  buff_key_gap_ms: 1000
+  # Emergency heal when self HP < 50% (3-frame streak, 18s cooldown): x -> 2,3,4 -> z (no vanish)
   self_red_hp_roi: [16, 533, 104, 551]
   self_red_full_hp_width_px: 81.0
   self_full_hp_width_px: 68.0
