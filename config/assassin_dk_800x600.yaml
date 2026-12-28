@@ -5,7 +5,7 @@ bot_mode: "assassin_kill"
 
 models:
   yolo_world:
-    path: "models/onnx_archer/yolo_world_archer.onnx"
+    path: "models/onnx_assassin/yolo_world_assassin.onnx"
     classes: ["dark_knight", "elepan", "mob_hp_bar", "player"]
     imgsz: [608, 800]
     conf_threshold: 0.35
@@ -19,7 +19,7 @@ models:
     threads: 2
     backend: "onnxruntime"  # Avoid OpenVINO compile_model access violation inside VM CPUs
   pov_pitch_cnn:
-    path: "models/onnx_archer/pov_pitch_archer.onnx"
+    path: "models/onnx_assassin/pov_pitch_assassin.onnx"
     imgsz: [120, 160]
     conf_threshold: 0.60
     threads: 1
@@ -36,8 +36,8 @@ maintenance:
 navigation:
   require_teleport_from_city: false
   auto_anchor_on_boot: true
-  # Fallback placeholder; auto_anchor_on_boot locks exact coords when you press START at the new spot
-  spot_center: [880.0, 2671.0]
+  # Fallback from elephant_darknight_ass.mp4; auto_anchor_on_boot locks exact coords on START
+  spot_center: [1304.0, 2860.0]
   leash_radius: 75.0
   hard_leash_radius: 145.0
   leash_return_radius: 25.0
@@ -53,9 +53,9 @@ farming:
   min_mob_click_y: 214.0
   min_horizon_mob_height: 44.0
   full_hp_bar_width_px: 64.0
-  weather_command: "/setweather 50"
-  weather_mode: "night"
-  weather_day_luma_threshold: 46.0
+  weather_command: "/setweather 11"
+  weather_mode: "day"
+  weather_night_luma_threshold: 42.0
   weather_refresh_cooldown_sec: 45.0
   zoom_before_loot: false
   gold_sweep_interval_sec: 999999.0

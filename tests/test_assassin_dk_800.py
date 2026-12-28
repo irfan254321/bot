@@ -11,7 +11,7 @@ from ryl_ai_bot.brain.combat_mouse import FarmPhase
 from ryl_ai_bot.brain.hfsm import BotHFSM
 from ryl_ai_bot.config import load_config
 from ryl_ai_bot.db.database import BotDatabase
-from ryl_ai_bot.input.intents import AutoLootEIntent, ClickIntent, KeySequenceIntent, TapKeyIntent
+from ryl_ai_bot.input.intents import AutoLootEIntent, ChatCommandIntent, ClickIntent, KeySequenceIntent, TapKeyIntent
 from ryl_ai_bot.models import BBox, BotState, CoordReading, Detection, PerceptionFrame, WorldClass
 from ryl_ai_bot.perception.pipeline import PerceptionPipeline
 from ryl_ai_bot.runtime.engine import BotRuntimeEngine
@@ -31,12 +31,14 @@ def test_assassin_config_defaults_and_model_load():
     assert cfg.is_assassin_mode is True
     assert cfg.screen_width == 800 and cfg.screen_height == 600
     assert cfg.raw.get("input", {}).get("backend", "ahk") == "ahk"
-    assert cfg.models["yolo_world"]["path"] == "models/onnx_archer/yolo_world_archer.onnx"
-    assert cfg.models["pov_pitch_cnn"]["path"] == "models/onnx_archer/pov_pitch_archer.onnx"
+    assert cfg.models["yolo_world"]["path"] == "models/onnx_assassin/yolo_world_assassin.onnx"
+    assert cfg.models["pov_pitch_cnn"]["path"] == "models/onnx_assassin/pov_pitch_assassin.onnx"
     assert cfg.maintenance["enabled"] is False
     assert cfg.navigation["auto_anchor_on_boot"] is True
     assert cfg.farming["disable_loot"] is True
     assert cfg.farming["primary_mob_label"] == "dark_knight"
+    assert cfg.farming["weather_command"] == "/setweather 11"
+    assert cfg.farming["weather_mode"] == "day"
     assert cfg.farming["combat_max_unengaged_walk_units"] == 28.0
     assert cfg.models["yolo_world"]["player_conf"] == 0.35
 
@@ -60,9 +62,13 @@ def test_assassin_dk_priority_anti_ks_zero_auto_e_zero_loot_and_auto_anchor(tmp_
 
         # Auto-anchor locks to arbitrary new spot (1520, 2910) on boot and enters FARM_MOUSE directly
         hfsm.nav.known_interface_mode = "mouse"
-        hfsm.step(PerceptionFrame(timestamp=10.0, coords=CoordReading(1520, 2910, 0.99), mean_luma=30.0))
+        hfsm.step(PerceptionFrame(timestamp=10.0, coords=CoordReading(1520, 2910, 0.99), mean_luma=75.0))
         assert hfsm.state == BotState.FARM_MOUSE
         assert hfsm._spot_center().x == 1520.0 and hfsm._spot_center().y == 2910.0
+
+        # Night frame (luma 30 <= 42) proactively flips to daytime with /setweather 11
+        acts_w = hfsm.step(PerceptionFrame(timestamp=10.2, coords=CoordReading(1520, 2910, 0.99), mean_luma=30.0))
+        assert any(isinstance(a, ChatCommandIntent) and a.command == "/setweather 11" for a in acts_w)
 
         # Stray gold_bag must be completely ignored; ZERO AutoLootEIntent(True); ZERO TapKey("e"); ZERO KeySequenceIntent
         bag = Detection(WorldClass.GOLD_BAG.value, 0.95, BBox(410, 320, 426, 336), track_id=999)
@@ -72,7 +78,7 @@ def test_assassin_dk_priority_anti_ks_zero_auto_e_zero_loot_and_auto_anchor(tmp_
             PerceptionFrame(
                 timestamp=11.0,
                 coords=CoordReading(1520, 2910, 0.99),
-                mean_luma=30.0,
+                mean_luma=75.0,
                 world_detections=[bag, ele_close, dk_far],
             )
         )
