@@ -440,7 +440,8 @@ class BotRuntimeEngine:
                 hp_s = f"{frame.self_hp_ratio:.2f}" if frame.self_hp_ratio is not None else "-"
                 extra = f" phase={self.hfsm.farm.phase.value} hp={hp_s}"
             elif self.cfg.is_assassin_mode:
-                extra = f" phase={self.hfsm.farm.phase.value}"
+                hp_s = f"{frame.self_hp_ratio:.2f}" if frame.self_hp_ratio is not None else "-"
+                extra = f" phase={self.hfsm.farm.phase.value} hp={hp_s}"
             logger.info(
                 "Tick state=%s mode=%s coords=%s pov=%s world=%d ui=%d kills=%d maint_in=%dm%s",
                 self.hfsm.state.value,

@@ -389,35 +389,49 @@ class PerceptionPipeline:
             [int(round(400 * self.cfg.scale_x)), int(round(312 * self.cfg.scale_y))],
         )
         px_f, py_f = float(px), float(py)
-        full_self_w = max(24.0, float(self.cfg.archer.get("self_full_hp_width_px", 68.0 * self.cfg.scale_x)))
-        # 1. Bottom-left red HP bar (preferred when panel is expanded: x=18..98 => full_w=81px, immune to damage text!)
+        hp_cfg = self.cfg.farming if self.cfg.is_assassin_mode else self.cfg.archer
+        full_self_w = max(24.0, float(hp_cfg.get("self_full_hp_width_px", 68.0 * self.cfg.scale_x)))
+        red_full = max(40.0, float(hp_cfg.get("self_red_full_hp_width_px", 81.0)))
+        # 1. Bottom-left red HP bar (expanded drawer y=533..551 on SIN 800; collapsed y=564..584 on Archer 800)
+        red_rois: list[tuple[int, int, int, int]] = []
+        if self.cfg.is_assassin_mode:
+            custom_roi = hp_cfg.get("self_red_hp_roi", [16, 533, 104, 551])
+            if isinstance(custom_roi, (list, tuple)) and len(custom_roi) == 4:
+                red_rois.append(tuple(int(v) for v in custom_roi))  # type: ignore[arg-type]
+            red_rois.append((16, 564, 104, 584))
+        else:
+            red_rois.append((16, 564, 104, 584))
         red_ratio: float | None = None
-        if fh >= 588 and fw >= 110:
-            rroi = bgr[564:584, 16:104]
+        for rx1, ry1, rx2, ry2 in red_rois:
+            if fh < ry2 or fw < rx2:
+                continue
+            rroi = bgr[ry1:ry2, rx1:rx2]
             rb = rroi[:, :, 0].astype(np.int16)
             rg = rroi[:, :, 1].astype(np.int16)
             rr = rroi[:, :, 2].astype(np.int16)
             red_px = (rr > 130) & (rg < 80) & (rb < 80)
             cols = np.where(red_px.sum(axis=0) >= 4)[0]
-            if cols.size >= 4 and int(cols.min()) <= 10:
-                red_w = float(cols.max() - cols.min() + 1)
-                red_full = max(40.0, float(self.cfg.archer.get("self_red_full_hp_width_px", 81.0)))
-                cand_red = max(0.0, min(1.0, red_w / red_full))
-                # Guard against a red tooltip/icon covering the left part of the bar: require >=16 dark/empty cols
-                # across the actual red bar rows (not the black padding above/below the bar!).
-                if cand_red < 0.50:
-                    rows = np.where(red_px.sum(axis=1) >= 4)[0]
-                    ry_a = int(rows.min()) if rows.size else 4
-                    ry_b = int(rows.max()) + 1 if rows.size else rroi.shape[0] - 4
-                    rt_start = int(cols.max()) + 1
-                    rt_roi = rroi[ry_a:ry_b, rt_start:]
-                    min_empty_rows = max(2, int(round(rt_roi.shape[0] * 0.5)))
-                    if rt_roi.shape[1] >= 16 and rt_roi.shape[0] >= 2:
-                        empty_col = ((rt_roi.max(axis=2) <= 70).sum(axis=0) >= min_empty_rows)
-                        if int(empty_col.sum()) >= 16:
-                            red_ratio = cand_red
-                else:
-                    red_ratio = cand_red
+            if cols.size < 4 or int(cols.min()) > 10:
+                continue
+            red_w = float(cols.max() - cols.min() + 1)
+            cand_red = max(0.0, min(1.0, red_w / red_full))
+            # Guard against a red tooltip/icon covering the left part of the bar: require >=16 dark/empty cols
+            # across the actual red bar rows (not the black padding above/below the bar!).
+            if cand_red < 0.50:
+                rows = np.where(red_px.sum(axis=1) >= 4)[0]
+                ry_a = int(rows.min()) if rows.size else 4
+                ry_b = int(rows.max()) + 1 if rows.size else rroi.shape[0] - 4
+                rt_start = int(cols.max()) + 1
+                rt_roi = rroi[ry_a:ry_b, rt_start:]
+                min_empty_rows = max(2, int(round(rt_roi.shape[0] * 0.5)))
+                if rt_roi.shape[1] >= 16 and rt_roi.shape[0] >= 2:
+                    empty_col = ((rt_roi.max(axis=2) <= 70).sum(axis=0) >= min_empty_rows)
+                    if int(empty_col.sum()) >= 16:
+                        red_ratio = cand_red
+                        break
+            else:
+                red_ratio = cand_red
+                break
         if red_ratio is not None:
             return red_ratio
 
@@ -773,9 +787,8 @@ class PerceptionPipeline:
         self_hp_ratio: float | None = None
         exp_kill_event = False
         if not fast_mode_probe and state in WORLD_ACTIVE_STATES and (self.cfg.is_archer_mode or self.cfg.is_assassin_mode):
-            if self.cfg.is_archer_mode:
-                # v7 Stand & Shoot: probe self cyan HP (emergency heal)
-                self_hp_ratio = self.read_archer_self_hp_ratio(bgr)
+            # Probe self red/cyan HP bar for emergency heal (Archer 1-2-3 & Assassin 2-3-4)
+            self_hp_ratio = self.read_archer_self_hp_ratio(bgr)
             exp_kill_event = self.detect_exp_gain_chat(bgr, scan_all_4_lines=self.cfg.is_assassin_mode)
 
         return PerceptionFrame(

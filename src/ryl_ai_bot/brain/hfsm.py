@@ -13,6 +13,7 @@ from ryl_ai_bot.input.intents import (
     ChatCommandIntent,
     ClickIntent,
     DoubleClickIntent,
+    KeySequenceIntent,
     MmbYawIntent,
     TapKeyIntent,
     UnstickStrafeJumpIntent,
@@ -54,6 +55,11 @@ class BotHFSM:
         self._loop_recovery_stage: int = 0
         self.leash_recoveries: int = 0
         self._runtime_anchor: Point2D | None = None
+        self.last_emergency_heal_ts: float = -999.0
+        self._pending_emergency_heal_ts: float | None = None
+        self._em_heal_retry_used: bool = False
+        self._low_hp_streak: int = 0
+        self.total_heals: int = 0
         self.paused: bool = False
 
     def _reset_loop_watchdog(self, coords: Point2D | None, now: float) -> None:
@@ -113,6 +119,99 @@ class BotHFSM:
         self.nav._holding_w = False
         self.nav._heading_anchor_pos = None
         self.nav._stuck_anchor_ts = now
+
+    def notify_intent_failed(self, intent: ActionIntent, now: float) -> None:
+        """Allow 1 immediate retry if an emergency heal KEY_SEQ fails (e.g. momentary focus loss)."""
+        if intent.reason == "assassin_emergency_heal" and not self._em_heal_retry_used:
+            self._em_heal_retry_used = True
+            self.total_heals = max(0, self.total_heals - 1)
+            self.last_emergency_heal_ts = -999.0
+            self._pending_emergency_heal_ts = now
+
+    def _clear_farm_lock_for_heal(self) -> None:
+        if isinstance(self.farm, MouseFarmController):
+            self.farm.phase = FarmPhase.SCAN
+            self.farm.locked_mob_id = None
+            self.farm.combat_engaged = False
+            self.farm.lock_initial_hp_ratio = None
+
+    def _step_farming_emergency_heal(
+        self,
+        frame: PerceptionFrame,
+        now: float,
+        stop_prefix: list[ActionIntent],
+        release_walk_when_active: bool = False,
+    ) -> list[ActionIntent] | None:
+        """Emergency heal for profiles with farming.emergency_heal_enabled (e.g. SIN 800: x -> 2,3,4 -> z at HP < 50%)."""
+        f_cfg = self.cfg.farming
+        if not bool(f_cfg.get("emergency_heal_enabled", False)):
+            return None
+        if self._pending_emergency_heal_ts is not None:
+            walk_stop = self.nav.release_walk("assassin_stop_w_emergency") if release_walk_when_active else []
+            full_prefix = list(stop_prefix) + self._set_auto_loot_e(False, "assassin_stop_e_em_heal") + walk_stop
+            if now < self._pending_emergency_heal_ts:
+                return full_prefix
+            self._pending_emergency_heal_ts = None
+            switch_key = str(f_cfg.get("heal_switch_key", "x")).strip().lower()
+            switch_delay = int(f_cfg.get("heal_switch_delay_ms", 250))
+            h_gap = int(f_cfg.get("heal_key_gap_ms", 250))
+            ret_key = str(f_cfg.get("return_skillbar_key", "z")).strip().lower()
+            ret_delay = int(f_cfg.get("return_skillbar_delay_ms", 50))
+            hold_ms = int(f_cfg.get("seq_key_hold_ms", 45))
+            steps: list[tuple[str, int]] = []
+            if switch_key:
+                steps.append((switch_key, switch_delay))
+            for k in f_cfg.get("heal_keys", ["2", "3", "4"]):
+                ks = str(k).strip().lower()
+                if ks:
+                    steps.append((ks, h_gap))
+            if switch_key and ret_key:
+                steps.append((ret_key, ret_delay))
+            if not steps:
+                return None
+            self.last_emergency_heal_ts = now
+            self.total_heals += 1
+            self._clear_farm_lock_for_heal()
+            return full_prefix + [KeySequenceIntent(steps=tuple(steps), hold_ms=hold_ms, reason="assassin_emergency_heal")]
+
+        if frame.self_hp_ratio is not None:
+            thr = float(f_cfg.get("emergency_heal_hp_threshold", 0.50))
+            need_streak = max(1, int(f_cfg.get("emergency_heal_streak_frames", 3)))
+            em_cd = float(f_cfg.get("emergency_heal_cooldown_sec", 18.0))
+            if (now - self.last_emergency_heal_ts) < em_cd:
+                self._low_hp_streak = 0
+            elif frame.self_hp_ratio < thr:
+                self._low_hp_streak += 1
+            else:
+                self._low_hp_streak = 0
+            if self._low_hp_streak >= need_streak:
+                self._low_hp_streak = 0
+                self.last_emergency_heal_ts = now
+                self._em_heal_retry_used = False
+                vanish_key = str(f_cfg.get("emergency_vanish_key", "")).strip().lower()
+                vanish_delay = float(f_cfg.get("emergency_vanish_delay_sec", 0.25))
+                self._clear_farm_lock_for_heal()
+                walk_stop = self.nav.release_walk("assassin_stop_w_emergency") if release_walk_when_active else []
+                if vanish_key and self.nav.known_interface_mode == "mouse":
+                    px, py = f_cfg.get("player_center", [400, 312])
+                    acts_em: list[ActionIntent] = list(stop_prefix) + self._set_auto_loot_e(False, "assassin_stop_e_em_vanish") + walk_stop
+                    acts_em.append(TapKeyIntent(key=vanish_key, hold_ms=40, reason="assassin_emergency_vanish_key"))
+                    acts_em.append(
+                        ClickIntent(
+                            x=int(round(px)),
+                            y=int(round(py)),
+                            button="right",
+                            hold_ms=int(self.cfg.ahk.get("right_click_hold_ms", 65)),
+                            reason="assassin_emergency_vanish_rclick",
+                        )
+                    )
+                    self._pending_emergency_heal_ts = now + vanish_delay
+                    return acts_em
+                self._pending_emergency_heal_ts = now
+                return self._step_farming_emergency_heal(frame, now, stop_prefix, release_walk_when_active=release_walk_when_active)
+        else:
+            self._low_hp_streak = 0
+        return None
 
     def _set_auto_loot_e(self, enabled: bool, reason: str, now: float | None = None) -> list[ActionIntent]:
         if enabled:
@@ -576,6 +675,9 @@ class BotHFSM:
             return intents
 
         if self.state == BotState.LEASH_RETURN_WASD:
+            em_acts = self._step_farming_emergency_heal(frame, now, [], release_walk_when_active=True)
+            if em_acts is not None:
+                return em_acts
             leash_return_r = float(self.cfg.navigation.get("leash_return_radius", 25.0))
             resume_mob_r = float(self.cfg.navigation.get("leash_monster_resume_radius", 50.0))
             if coords is not None:
@@ -651,6 +753,10 @@ class BotHFSM:
             mode_intents = self.nav.ensure_mode("mouse", now, frame)
             if mode_intents or not self.nav.is_mode_ready("mouse", now, frame):
                 return self._set_auto_loot_e(False, "stop_e_for_mode_sync") + mode_intents
+
+            em_acts = self._step_farming_emergency_heal(frame, now, [])
+            if em_acts is not None:
+                return em_acts
 
             loop_acts = self._check_anti_loop_watchdog(frame, coords)
             if loop_acts is not None:

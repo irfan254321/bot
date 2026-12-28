@@ -111,3 +111,20 @@ farming:
   anti_ks_memory_sec: 25.0
   anti_ks_min_untouched_hp: 0.94
   anti_ks_clearly_wounded_hp: 0.86
+  # Emergency heal when self HP < 50% (3-frame streak, 18s cooldown): x -> 2,3,4 -> z (no vanish until confirmed)
+  self_red_hp_roi: [16, 533, 104, 551]
+  self_red_full_hp_width_px: 81.0
+  self_full_hp_width_px: 68.0
+  emergency_heal_enabled: true
+  emergency_heal_hp_threshold: 0.50
+  emergency_heal_streak_frames: 3
+  emergency_heal_cooldown_sec: 18.0
+  heal_switch_key: "x"
+  heal_switch_delay_ms: 250
+  heal_keys: ["2", "3", "4"]
+  heal_key_gap_ms: 250
+  return_skillbar_key: "z"
+  return_skillbar_delay_ms: 50
+  seq_key_hold_ms: 45
+  emergency_vanish_key: ""
+  emergency_vanish_delay_sec: 0.25

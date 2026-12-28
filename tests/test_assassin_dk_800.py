@@ -51,6 +51,13 @@ def test_assassin_config_defaults_and_model_load():
     assert cfg.farming["combat_post_kill_wait_sec"] == 0.9
     assert cfg.farming["outdoor_ui_check_interval_sec"] == 5.0
     assert cfg.models["yolo_world"]["player_conf"] == 0.62
+    assert cfg.farming["self_red_hp_roi"] == [16, 533, 104, 551]
+    assert cfg.farming["emergency_heal_enabled"] is True
+    assert cfg.farming["emergency_heal_hp_threshold"] == 0.50
+    assert cfg.farming["emergency_heal_cooldown_sec"] == 18.0
+    assert cfg.farming["heal_switch_key"] == "x"
+    assert cfg.farming["heal_keys"] == ["2", "3", "4"]
+    assert cfg.farming["emergency_vanish_key"] == ""
 
     if Path(cfg.models["yolo_world"]["path"]).exists():
         pipe = PerceptionPipeline(cfg)
@@ -208,6 +215,86 @@ def test_assassin_dk_priority_anti_ks_zero_auto_e_zero_loot_and_auto_anchor(tmp_
         )
         assert any(isinstance(a, ClickIntent) and a.reason == "brake_missed_ground_walk" for a in acts_brk)
         assert hfsm.farm.phase == FarmPhase.SCAN
+    finally:
+        db.close()
+
+
+def test_assassin_emergency_heal_234_and_red_hp_roi(tmp_path: Path):
+    from ryl_ai_bot.input.ahk_client import format_ahk_command
+
+    cfg = load_config("config/assassin_dk_800x600.yaml")
+    pipe = PerceptionPipeline(cfg)
+
+    # Expanded SIN 800 red HP bar at y=535..547, x=18..98 (81px full)
+    img_full = np.zeros((600, 800, 3), dtype=np.uint8)
+    img_full[535:548, 18:99] = (20, 20, 200)
+    assert pipe.read_archer_self_hp_ratio(img_full) == pytest.approx(1.0, abs=0.02)
+
+    img_low = np.zeros((600, 800, 3), dtype=np.uint8)
+    img_low[535:548, 18:48] = (20, 20, 200)  # 30px / 81px = 0.37 (< 0.50), empty dark bar right of x=48
+    ratio_low = pipe.read_archer_self_hp_ratio(img_low)
+    assert ratio_low is not None and ratio_low < 0.50 and ratio_low == pytest.approx(30.0 / 81.0, abs=0.02)
+
+    # Fallback collapsed Archer-style bar at y=571..583 still works
+    img_col = np.zeros((600, 800, 3), dtype=np.uint8)
+    img_col[571:584, 18:48] = (20, 20, 200)
+    ratio_col = pipe.read_archer_self_hp_ratio(img_col)
+    assert ratio_col is not None and ratio_col == pytest.approx(30.0 / 81.0, abs=0.02)
+
+    db = BotDatabase(tmp_path / "sin_heal.sqlite3")
+    try:
+        engine = BotRuntimeEngine(cfg=cfg, db=db, live=False)
+        hfsm = engine.hfsm
+        hfsm.transition(BotState.FARM_MOUSE, 10.0, "test_heal")
+        hfsm.nav.known_interface_mode = "mouse"
+        hfsm.last_weather_cmd_ts = 10.0
+
+        # Lock a mob first to prove heal resets stale lock cleanly
+        hfsm.step(
+            PerceptionFrame(
+                timestamp=11.0,
+                coords=CoordReading(1304, 2860, 0.99),
+                mean_luma=75.0,
+                world_detections=[_dk(560, 270, tid=50)],
+                self_hp_ratio=0.80,
+            )
+        )
+        assert hfsm.farm.phase == FarmPhase.LOCKED_ATTACK
+
+        # 1 and 2 transient low-HP frames do NOT trigger heal
+        assert hfsm.step(PerceptionFrame(timestamp=11.2, coords=CoordReading(1304, 2860, 0.99), mean_luma=75.0, self_hp_ratio=0.40)) == []
+        assert hfsm.step(PerceptionFrame(timestamp=11.4, coords=CoordReading(1304, 2860, 0.99), mean_luma=75.0, self_hp_ratio=0.40)) == []
+        # 3rd consecutive low-HP frame fires x -> 2 -> 3 -> 4 -> z (no vanish 1+rclick)
+        acts_heal = hfsm.step(PerceptionFrame(timestamp=11.6, coords=CoordReading(1304, 2860, 0.99), mean_luma=75.0, self_hp_ratio=0.40))
+        assert len(acts_heal) == 1 and isinstance(acts_heal[0], KeySequenceIntent)
+        seq = acts_heal[0]
+        assert seq.reason == "assassin_emergency_heal"
+        assert seq.steps == (("x", 250), ("2", 250), ("3", 250), ("4", 250), ("z", 50))
+        assert format_ahk_command(seq, cfg) == "KEY_SEQ|x:250,2:250,3:250,4:250,z:50|45"
+        assert hfsm.farm.phase == FarmPhase.SCAN and hfsm.total_heals == 1
+
+        # Cooldown blocks repeat heal within 18s (SCAN may emit yaw sweep, never KeySequenceIntent)
+        for dt in (12.0, 12.2, 12.4):
+            acts_cd = hfsm.step(PerceptionFrame(timestamp=dt, coords=CoordReading(1304, 2860, 0.99), mean_luma=75.0, self_hp_ratio=0.35))
+            assert not any(isinstance(a, KeySequenceIntent) for a in acts_cd)
+        assert hfsm.total_heals == 1
+
+        # notify_intent_failed allows 1 immediate retry
+        hfsm.notify_intent_failed(seq, 12.5)
+        acts_retry = hfsm.step(PerceptionFrame(timestamp=12.6, coords=CoordReading(1304, 2860, 0.99), mean_luma=75.0, self_hp_ratio=0.35))
+        assert len(acts_retry) == 1 and isinstance(acts_retry[0], KeySequenceIntent)
+        assert acts_retry[0].reason == "assassin_emergency_heal" and hfsm.total_heals == 1
+        # Retry re-arms 18s cooldown so low HP immediately after retry does NOT spam heal
+        for dt in (12.8, 13.0, 13.2):
+            acts_cd2 = hfsm.step(PerceptionFrame(timestamp=dt, coords=CoordReading(1304, 2860, 0.99), mean_luma=75.0, self_hp_ratio=0.35))
+            assert not any(isinstance(a, KeySequenceIntent) for a in acts_cd2)
+        assert hfsm.total_heals == 1
+
+        # After 18s cooldown expires, 3 low-HP frames heal again
+        assert not any(isinstance(a, KeySequenceIntent) for a in hfsm.step(PerceptionFrame(timestamp=31.0, coords=CoordReading(1304, 2860, 0.99), mean_luma=75.0, self_hp_ratio=0.42)))
+        assert not any(isinstance(a, KeySequenceIntent) for a in hfsm.step(PerceptionFrame(timestamp=31.2, coords=CoordReading(1304, 2860, 0.99), mean_luma=75.0, self_hp_ratio=0.42)))
+        acts_heal2 = hfsm.step(PerceptionFrame(timestamp=31.4, coords=CoordReading(1304, 2860, 0.99), mean_luma=75.0, self_hp_ratio=0.42))
+        assert len(acts_heal2) == 1 and isinstance(acts_heal2[0], KeySequenceIntent) and hfsm.total_heals == 2
     finally:
         db.close()
 
