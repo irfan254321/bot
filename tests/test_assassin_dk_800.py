@@ -34,7 +34,12 @@ def test_assassin_config_defaults_and_model_load():
     assert cfg.models["yolo_world"]["path"] == "models/onnx_assassin/yolo_world_assassin.onnx"
     assert cfg.models["pov_pitch_cnn"]["path"] == "models/onnx_assassin/pov_pitch_assassin.onnx"
     assert cfg.maintenance["enabled"] is False
-    assert cfg.navigation["auto_anchor_on_boot"] is True
+    assert cfg.navigation["require_teleport_from_city"] is False
+    assert cfg.navigation["auto_anchor_on_boot"] is False
+    assert cfg.navigation["spot_center"] == [1304.0, 2860.0]
+    assert len(cfg.travel_waypoints) == 8
+    assert cfg.travel_waypoints[0].point.x == 1053.0 and cfg.travel_waypoints[0].point.y == 2687.0
+    assert cfg.travel_waypoints[-1].point.x == 1304.0 and cfg.travel_waypoints[-1].point.y == 2860.0
     assert cfg.farming["disable_loot"] is True
     assert cfg.farming["primary_mob_label"] == "dark_knight"
     assert cfg.farming["weather_command"] == "/setweather 11"
@@ -60,14 +65,28 @@ def test_assassin_dk_priority_anti_ks_zero_auto_e_zero_loot_and_auto_anchor(tmp_
         assert hfsm._maintenance_due(PerceptionFrame(timestamp=10.0)) == (False, "")
         hfsm.force_maintenance_requested = False
 
-        # Auto-anchor locks to arbitrary new spot (1520, 2910) on boot and enters FARM_MOUSE directly
-        hfsm.nav.known_interface_mode = "mouse"
-        hfsm.step(PerceptionFrame(timestamp=10.0, coords=CoordReading(1520, 2910, 0.99), mean_luma=75.0))
+        # Boot in Caernarvon city (1080, 2633) -> TOWN_DECIDER -> TRAVEL_WASD_TO_SPOT (NEVER TELEPORT_ADDON_KEEP!)
+        hfsm.nav.known_interface_mode = "keyboard"
+        hfsm.step(PerceptionFrame(timestamp=8.0, coords=CoordReading(1080, 2633, 0.99), mean_luma=75.0))
+        assert hfsm.state == BotState.TOWN_DECIDER
+        hfsm.step(PerceptionFrame(timestamp=8.1, coords=CoordReading(1080, 2633, 0.99), mean_luma=75.0))
+        assert hfsm.state == BotState.TRAVEL_WASD_TO_SPOT
+        # Even while still inside city coords, TRAVEL_WASD_TO_SPOT stays walking (never kicked back to TOWN_DECIDER!)
+        hfsm.step(PerceptionFrame(timestamp=8.3, coords=CoordReading(1071, 2651, 0.99), mean_luma=75.0))
+        assert hfsm.state == BotState.TRAVEL_WASD_TO_SPOT
+        # TOWN_DECIDER also never routes to TELEPORT_ADDON_KEEP when require_teleport_from_city=false
+        hfsm.transition(BotState.TOWN_DECIDER, 8.6, "test_no_tp")
+        hfsm.step(PerceptionFrame(timestamp=8.7, coords=CoordReading(1080, 2633, 0.99), mean_luma=75.0))
+        assert hfsm.state == BotState.TRAVEL_WASD_TO_SPOT
+        # Walk reaches final waypoint (1304, 2860) -> enters FARM_MOUSE directly!
+        hfsm.nav.travel_wp_index = len(cfg.travel_waypoints) - 1
+        hfsm.step(PerceptionFrame(timestamp=9.5, coords=CoordReading(1304, 2860, 0.99), mean_luma=75.0))
         assert hfsm.state == BotState.FARM_MOUSE
-        assert hfsm._spot_center().x == 1520.0 and hfsm._spot_center().y == 2910.0
+        assert hfsm._spot_center().x == 1304.0 and hfsm._spot_center().y == 2860.0
+        hfsm.nav.known_interface_mode = "mouse"
 
         # Night frame (luma 30 <= 42) proactively flips to daytime with /setweather 11
-        acts_w = hfsm.step(PerceptionFrame(timestamp=10.2, coords=CoordReading(1520, 2910, 0.99), mean_luma=30.0))
+        acts_w = hfsm.step(PerceptionFrame(timestamp=10.2, coords=CoordReading(1304, 2860, 0.99), mean_luma=30.0))
         assert any(isinstance(a, ChatCommandIntent) and a.command == "/setweather 11" for a in acts_w)
 
         # Stray gold_bag must be completely ignored; ZERO AutoLootEIntent(True); ZERO TapKey("e"); ZERO KeySequenceIntent
@@ -77,7 +96,7 @@ def test_assassin_dk_priority_anti_ks_zero_auto_e_zero_loot_and_auto_anchor(tmp_
         acts_scan = hfsm.step(
             PerceptionFrame(
                 timestamp=11.0,
-                coords=CoordReading(1520, 2910, 0.99),
+                coords=CoordReading(1304, 2860, 0.99),
                 mean_luma=75.0,
                 world_detections=[bag, ele_close, dk_far],
             )
@@ -93,8 +112,8 @@ def test_assassin_dk_priority_anti_ks_zero_auto_e_zero_loot_and_auto_anchor(tmp_
         acts_chase = hfsm.step(
             PerceptionFrame(
                 timestamp=12.0,
-                coords=CoordReading(1535, 2910, 0.99),
-                mean_luma=30.0,
+                coords=CoordReading(1319, 2860, 0.99),
+                mean_luma=75.0,
                 world_detections=[dk_far],
             )
         )
@@ -105,8 +124,8 @@ def test_assassin_dk_priority_anti_ks_zero_auto_e_zero_loot_and_auto_anchor(tmp_
         acts_ks = hfsm.step(
             PerceptionFrame(
                 timestamp=12.5,
-                coords=CoordReading(1535, 2910, 0.99),
-                mean_luma=30.0,
+                coords=CoordReading(1319, 2860, 0.99),
+                mean_luma=75.0,
                 world_detections=[dk_far, other_pl],
             )
         )
@@ -117,8 +136,8 @@ def test_assassin_dk_priority_anti_ks_zero_auto_e_zero_loot_and_auto_anchor(tmp_
         acts_fb = hfsm.step(
             PerceptionFrame(
                 timestamp=13.0,
-                coords=CoordReading(1520, 2910, 0.99),
-                mean_luma=30.0,
+                coords=CoordReading(1304, 2860, 0.99),
+                mean_luma=75.0,
                 world_detections=[bag, ele_close, dk_far],
             )
         )
@@ -126,16 +145,16 @@ def test_assassin_dk_priority_anti_ks_zero_auto_e_zero_loot_and_auto_anchor(tmp_
         assert any(isinstance(a, ClickIntent) and "mob#10" in a.reason for a in acts_fb)
 
         # Kill confirmation skips LOOT_E and goes straight back to SCAN (total_kills == 1)
-        hfsm.step(PerceptionFrame(timestamp=16.5, coords=CoordReading(1520, 2910, 0.99), mean_luma=30.0, world_detections=[bag]))
-        hfsm.step(PerceptionFrame(timestamp=18.7, coords=CoordReading(1520, 2910, 0.99), mean_luma=30.0, world_detections=[bag]))
+        hfsm.step(PerceptionFrame(timestamp=16.5, coords=CoordReading(1304, 2860, 0.99), mean_luma=75.0, world_detections=[bag]))
+        hfsm.step(PerceptionFrame(timestamp=18.7, coords=CoordReading(1304, 2860, 0.99), mean_luma=75.0, world_detections=[bag]))
         assert hfsm.farm.total_kills == 1 and hfsm.farm.phase == FarmPhase.SCAN
 
         # Unengaged walk >= 28.0u brakes cleanly at feet (400, 328)
         acts_re = hfsm.step(
             PerceptionFrame(
                 timestamp=19.0,
-                coords=CoordReading(1520, 2910, 0.99),
-                mean_luma=30.0,
+                coords=CoordReading(1304, 2860, 0.99),
+                mean_luma=75.0,
                 world_detections=[_dk(560, 270, tid=30)],
             )
         )
@@ -143,8 +162,8 @@ def test_assassin_dk_priority_anti_ks_zero_auto_e_zero_loot_and_auto_anchor(tmp_
         acts_brk = hfsm.step(
             PerceptionFrame(
                 timestamp=19.8,
-                coords=CoordReading(1550, 2910, 0.99),
-                mean_luma=30.0,
+                coords=CoordReading(1334, 2860, 0.99),
+                mean_luma=75.0,
                 world_detections=[_dk(560, 270, tid=30)],
             )
         )

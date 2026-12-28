@@ -35,14 +35,42 @@ maintenance:
 
 navigation:
   require_teleport_from_city: false
-  auto_anchor_on_boot: true
-  # Fallback from elephant_darknight_ass.mp4; auto_anchor_on_boot locks exact coords on START
+  auto_anchor_on_boot: false
+  city_spawn: [1080.0, 2633.0]
+  city_radius: 95.0
+  city_box: [960.0, 2480.0, 1220.0, 2705.0]
+  # Exact overland walk route from elephant_darknight_ass.mp4 (Caernarvon north gate -> east-NE road -> DK/Elepan spot)
   spot_center: [1304.0, 2860.0]
   leash_radius: 75.0
   hard_leash_radius: 145.0
   leash_return_radius: 25.0
   leash_monster_resume_radius: 50.0
-  travel_waypoints: []
+  travel_arrival_radius: 12.0
+  travel_waypoints:
+    - name: caernarvon_north_gate
+      x: 1053.0
+      y: 2687.0
+    - name: north_road_2722
+      x: 1032.0
+      y: 2722.0
+    - name: road_junction_2755
+      x: 1022.0
+      y: 2755.0
+    - name: east_road_2800
+      x: 1090.0
+      y: 2800.0
+    - name: east_road_2833
+      x: 1164.0
+      y: 2833.0
+    - name: east_road_2850
+      x: 1244.0
+      y: 2850.0
+    - name: east_road_2857
+      x: 1284.0
+      y: 2857.0
+    - name: assassin_spot_center
+      x: 1304.0
+      y: 2860.0
 
 farming:
   player_center: [400, 312]

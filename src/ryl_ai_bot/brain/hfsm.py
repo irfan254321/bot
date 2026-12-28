@@ -360,14 +360,11 @@ class BotHFSM:
                 return self._set_auto_loot_e(False, "f7_stop_e_before_kill") + self.nav.release_walk("f7_recall_stop") + brake
 
         require_tp = bool(self.cfg.navigation.get("require_teleport_from_city", True))
-        city_guard_states = (
-            (BotState.TRAVEL_WASD_TO_SPOT, BotState.LEASH_RETURN_WASD, BotState.FARM_MOUSE)
-            if require_tp
-            else (BotState.LEASH_RETURN_WASD, BotState.FARM_MOUSE)
-        )
         # Hard Invariant (when teleporter required): NEVER walk overland from city to farming spot — MUST teleport first!
+        # Profiles with require_teleport_from_city=false (e.g. SIN 800) walk out of town via travel_waypoints.
         if (
-            self.state in city_guard_states
+            require_tp
+            and self.state in (BotState.TRAVEL_WASD_TO_SPOT, BotState.LEASH_RETURN_WASD, BotState.FARM_MOUSE)
             and coords is not None
             and not (frame.coords and frame.coords.is_predicted)
             and self.nav.is_in_city(coords)
@@ -467,6 +464,8 @@ class BotHFSM:
             if due:
                 self.force_maintenance_requested = False
                 self.transition(BotState.MAINTENANCE_WALK_MERCHANT, now, reason)
+            elif not bool(self.cfg.navigation.get("require_teleport_from_city", True)):
+                self.transition(BotState.TRAVEL_WASD_TO_SPOT, now, "walk_overland_no_teleport")
             else:
                 self.transition(BotState.TELEPORT_ADDON_KEEP, now, "skip_maintenance_go_farm")
             return []
