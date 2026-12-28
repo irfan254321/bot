@@ -271,7 +271,8 @@ class BotRuntimeEngine:
         client_origin: tuple[int, int] = (0, 0),
     ) -> list:
         want_zoom = (
-            self.cfg.bot_mode not in ("drill", "archer_solo", "archer_mobber")
+            self.cfg.bot_mode not in ("drill", "archer_solo", "archer_mobber", "assassin_kill")
+            and not bool(self.cfg.farming.get("disable_loot", False))
             and self.hfsm.state == BotState.FARM_MOUSE
             and self.hfsm.farm.phase in (FarmPhase.SCAN, FarmPhase.LOOT_E)
         )

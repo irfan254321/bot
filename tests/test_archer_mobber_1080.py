@@ -331,7 +331,7 @@ def test_mobber_real_video_pile_radar_and_ui_tab(tmp_path: Path):
     try:
         assert app.is_mobber is True and app.accent == studio.BLUE
         assert "MOBBER" in app.root.title()
-        assert list(app.profile_btns.keys()) == ["gold", "archer", "mobber", "drill"]
+        assert list(app.profile_btns.keys()) == ["gold", "archer", "assassin", "mobber", "drill"]
     finally:
         app.on_close()
 

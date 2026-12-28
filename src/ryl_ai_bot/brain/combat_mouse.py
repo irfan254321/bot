@@ -156,11 +156,22 @@ class MouseFarmController:
             and math.hypot(pl.bbox.cx - p_center.x, pl.bbox.cy - p_center.y) > self_ignore_r
         ]
 
+    def _mob_labels(self) -> tuple[str, ...]:
+        extra = self.cfg.farming.get("extra_mob_labels", [])
+        return tuple(str(x) for x in extra) if extra else (WorldClass.MOB_TARGET.value,)
+
+    def _all_mobs(self, frame: PerceptionFrame) -> list[Detection]:
+        labels = self._mob_labels()
+        return [d for d in frame.world_detections if d.label in labels]
+
+    def _loot_disabled(self) -> bool:
+        return bool(self.cfg.farming.get("disable_loot", False))
+
     def _stamp_foreign_mob_zones(self, frame: PerceptionFrame, now: float) -> None:
         """Stamp already-flagged KS mobs & visibly wounded foreign mobs into foreign_loot_zones BEFORE loot scans."""
         loot_ttl = float(self.cfg.farming.get("foreign_loot_memory_sec", 18.0))
         clearly_wounded = float(self.cfg.farming.get("anti_ks_clearly_wounded_hp", 0.86))
-        for mob in frame.find_world(WorldClass.MOB_TARGET):
+        for mob in self._all_mobs(frame):
             mid = mob.track_id
             is_ks_mem = mid is not None and mid in self.ks_flagged_until and now < self.ks_flagged_until[mid]
             is_ours = mid is not None and mid in self.engaged_mob_until and now < self.engaged_mob_until[mid]
@@ -241,7 +252,7 @@ class MouseFarmController:
             loot_ttl = float(self.cfg.farming.get("foreign_loot_memory_sec", 18.0))
             for mid in flagged:
                 self.ks_flagged_until[mid] = now + ttl
-            for mob in frame.find_world(WorldClass.MOB_TARGET):
+            for mob in self._all_mobs(frame):
                 if mob.track_id in flagged:
                     self._stamp_point(
                         self.foreign_loot_zones,
@@ -316,6 +327,8 @@ class MouseFarmController:
 
     def _candidate_gold_bags(self, frame: PerceptionFrame) -> list[Detection]:
         """Return gold_bag detections passing direct walk_conf OR 2x5 cluster-boost (>=2 bags within 72px)."""
+        if self._loot_disabled():
+            return []
         min_walk_conf = float(self.cfg.farming.get("gold_bag_walk_conf", 0.28))
         cluster_conf = float(self.cfg.farming.get("gold_bag_cluster_conf", 0.14))
         cluster_r = float(self.cfg.farming.get("gold_bag_cluster_radius_px", 72.0))
@@ -468,7 +481,7 @@ class MouseFarmController:
 
     def _resolve_locked_mob(self, frame: PerceptionFrame, active_hp_bar: bool) -> Detection | None:
         """Find locked mob by track_id, or seamlessly re-associate after damage-number occlusion."""
-        all_mobs = frame.find_world(WorldClass.MOB_TARGET)
+        all_mobs = self._all_mobs(frame)
         direct = next(
             (d for d in all_mobs if self.locked_mob_id is not None and d.track_id == self.locked_mob_id),
             None,
@@ -738,11 +751,20 @@ class MouseFarmController:
                 if self.locked_mob_id is not None:
                     self.failed_mob_stalls.pop(self.locked_mob_id, None)
                 self.total_kills += 1
-                self._enter_loot_phase(now, bag_count=new_bags, coords=cur_coords, from_kill=True)
+                if self._loot_disabled():
+                    self.phase = FarmPhase.SCAN
+                    self.locked_mob_id = None
+                    self.combat_engaged = False
+                    self.lock_initial_hp_ratio = None
+                else:
+                    self._enter_loot_phase(now, bag_count=new_bags, coords=cur_coords, from_kill=True)
             return []
 
         # Phase 3: Walk onto distant gold_bag rows + rapid E pickup (with post-chase backtrack check if 0 bags seen!)
         if self.phase == FarmPhase.LOOT_E:
+            if self._loot_disabled():
+                self.phase = FarmPhase.SCAN
+                return []
             min_loot_dur = float(f_cfg.get("loot_min_duration_sec", 1.4))
             backtrack_dur = float(f_cfg.get("loot_backtrack_sec", 2.2))
             backtrack_min_chase = float(f_cfg.get("loot_backtrack_min_chase_units", 7.0))
@@ -890,7 +912,7 @@ class MouseFarmController:
                 self.lock_initial_hp_ratio = target.hp_ratio_est
                 self.bystander_mob_ids = {
                     d.track_id
-                    for d in frame.find_world(WorldClass.MOB_TARGET)
+                    for d in self._all_mobs(frame)
                     if d.track_id is not None and d.track_id != target.track_id
                 }
                 self.initial_bag_positions = [

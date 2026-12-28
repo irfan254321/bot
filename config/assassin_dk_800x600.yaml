@@ -1,0 +1,75 @@
+# Guest VM 800x600 Assassin Melee Kill Profile (GOLD-style melee + Anti-KS, Dark Knight primary > Elepan, 0% Auto-E / 0% Loot, Auto-Anchor)
+extends: "bot_800x600.yaml"
+
+bot_mode: "assassin_kill"
+
+models:
+  yolo_world:
+    path: "models/onnx_archer/yolo_world_archer.onnx"
+    classes: ["dark_knight", "elepan", "mob_hp_bar", "player"]
+    imgsz: [608, 800]
+    conf_threshold: 0.35
+    dark_knight_conf: 0.28
+    elepan_conf: 0.28
+    mob_target_conf: 0.30
+    mob_hp_bar_conf: 0.28
+    player_conf: 0.35
+    npc_conf: 0.45
+    iou_threshold: 0.45
+    threads: 2
+    backend: "onnxruntime"  # Avoid OpenVINO compile_model access violation inside VM CPUs
+  pov_pitch_cnn:
+    path: "models/onnx_archer/pov_pitch_archer.onnx"
+    imgsz: [120, 160]
+    conf_threshold: 0.60
+    threads: 1
+    daytime_sky_veto: false
+
+database:
+  path: "data/assassin_state.sqlite3"
+  hard_negative_dir: "dataset/hard_negatives_assassin"
+  dataset_capture_dir: "dataset/raw_assassin_dk_800x600"
+
+maintenance:
+  enabled: false
+
+navigation:
+  require_teleport_from_city: false
+  auto_anchor_on_boot: true
+  # Fallback placeholder; auto_anchor_on_boot locks exact coords when you press START at the new spot
+  spot_center: [880.0, 2671.0]
+  leash_radius: 75.0
+  hard_leash_radius: 145.0
+  leash_return_radius: 25.0
+  leash_monster_resume_radius: 50.0
+  travel_waypoints: []
+
+farming:
+  player_center: [400, 312]
+  disable_loot: true
+  extra_mob_labels: ["dark_knight", "elepan"]
+  primary_mob_label: "dark_knight"
+  primary_mob_priority_bonus: 220.0
+  min_mob_click_y: 214.0
+  min_horizon_mob_height: 44.0
+  full_hp_bar_width_px: 64.0
+  weather_command: "/setweather 50"
+  weather_mode: "night"
+  weather_day_luma_threshold: 46.0
+  weather_refresh_cooldown_sec: 45.0
+  zoom_before_loot: false
+  gold_sweep_interval_sec: 999999.0
+  pov_check_interval_sec: 0.25
+  pov_instant_confirm_confidence: 0.94
+  pov_pitch_step_dy: 68
+  pov_pitch_fast_step_dy: 95
+  pov_pitch_min_confidence: 0.80
+  combat_max_unengaged_walk_units: 28.0
+  combat_unengaged_timeout_sec: 5.5
+  combat_stall_abort_sec: 7.0
+  combat_post_kill_wait_sec: 2.0
+  combat_max_lock_sec: 38.0
+  anti_ks_player_radius_px: 155.0
+  anti_ks_memory_sec: 25.0
+  anti_ks_min_untouched_hp: 0.94
+  anti_ks_clearly_wounded_hp: 0.86

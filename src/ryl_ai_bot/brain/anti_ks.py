@@ -58,8 +58,12 @@ def filter_valid_mobs(
         other_players.append(p)
     recent_pts = list(recent_other_players) if recent_other_players else []
 
+    mob_labels = tuple(str(x) for x in f_cfg.get("extra_mob_labels", [])) or (WorldClass.MOB_TARGET.value,)
+    primary_mob_label = str(f_cfg.get("primary_mob_label", "")).strip().lower()
+    primary_mob_bonus = float(f_cfg.get("primary_mob_priority_bonus", 0.0))
+
     candidates: list[tuple[float, Detection]] = []
-    for mob in frame.find_world(WorldClass.MOB_TARGET):
+    for mob in (d for d in frame.world_detections if d.label in mob_labels):
         click_y = mob.bbox.y1 + mob.bbox.height * 0.62
         # Never click tiny horizon silhouettes where a 2px miss raycasts 180 units across river/beach!
         if click_y < min_mob_click_y or (click_y < (min_mob_click_y + 12.0 * scale_y) and mob.bbox.height < min_horizon_h):
@@ -119,7 +123,8 @@ def filter_valid_mobs(
             continue
 
         dist_self = math.hypot(mob.bbox.cx - px, mob.bbox.cy - py)
-        priority_score = dist_self - (120.0 if is_damaged else 0.0)
+        primary_boost = primary_mob_bonus if (primary_mob_label and mob.label.lower() == primary_mob_label) else 0.0
+        priority_score = dist_self - (120.0 if is_damaged else 0.0) - primary_boost
         candidates.append((priority_score, mob))
 
     candidates.sort(key=lambda item: item[0])

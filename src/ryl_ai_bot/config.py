@@ -100,6 +100,10 @@ class BotConfig:
         return self.bot_mode == "archer_mobber"
 
     @property
+    def is_assassin_mode(self) -> bool:
+        return self.bot_mode == "assassin_kill"
+
+    @property
     def screen_width(self) -> int:
         return max(320, int(self.vm_display.get("width", 800)))
 

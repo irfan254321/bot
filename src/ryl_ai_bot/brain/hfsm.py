@@ -53,6 +53,7 @@ class BotHFSM:
         self._loop_anchor_wp: int = 0
         self._loop_recovery_stage: int = 0
         self.leash_recoveries: int = 0
+        self._runtime_anchor: Point2D | None = None
         self.paused: bool = False
 
     def _reset_loop_watchdog(self, coords: Point2D | None, now: float) -> None:
@@ -225,6 +226,8 @@ class BotHFSM:
         return weather_cmd if need else None
 
     def _spot_center(self) -> Point2D:
+        if self._runtime_anchor is not None:
+            return self._runtime_anchor
         sc = self.cfg.navigation["spot_center"]
         return Point2D(float(sc[0]), float(sc[1]))
 
@@ -241,6 +244,8 @@ class BotHFSM:
         return max(db_rem, backoff_rem) / 60.0
 
     def _maintenance_due(self, frame: PerceptionFrame) -> tuple[bool, str]:
+        if not bool(self.cfg.maintenance.get("enabled", True)):
+            return (False, "")
         if self.force_maintenance_requested:
             return (True, "manual_f7")
         in_backoff = frame.timestamp < self.maintenance_backoff_until
@@ -297,6 +302,13 @@ class BotHFSM:
 
         if self.state == BotState.BOOT_CALIBRATE:
             if coords is None:
+                return []
+            if (
+                bool(self.cfg.navigation.get("auto_anchor_on_boot", False))
+                and not (frame.coords and frame.coords.is_predicted)
+            ):
+                self._runtime_anchor = coords
+                self.transition(BotState.FARM_MOUSE, now, "boot_auto_anchor_in_spot")
                 return []
             self._route_outside_city_after_calib_or_recover(coords, now, "boot")
             return []
@@ -654,9 +666,11 @@ class BotHFSM:
                     ChatCommandIntent(command=weather_cmd, reason="set_configured_weather")
                 ]
 
-            # Keep continuous E-loot active throughout farming (refresh every 12s outside active melee chase!)
+            # Keep continuous E-loot active throughout farming (unless disable_loot=true, e.g. SIN 800!)
             e_prefix: list[ActionIntent] = []
-            if (now - self.last_weather_cmd_ts) >= 0.85:
+            if bool(self.cfg.farming.get("disable_loot", False)):
+                e_prefix = self._set_auto_loot_e(False, "loot_disabled_no_auto_e")
+            elif (now - self.last_weather_cmd_ts) >= 0.85:
                 refresh_ts = now if self.farm.phase != FarmPhase.LOCKED_ATTACK else None
                 e_prefix = self._set_auto_loot_e(True, "continuous_farm_e_on", now=refresh_ts)
 

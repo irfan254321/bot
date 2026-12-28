@@ -673,7 +673,7 @@ class PerceptionPipeline:
         world_dets: list[Detection] = []
         if not fast_mode_probe and state in WORLD_ACTIVE_STATES:
             raw_world = self.yolo_world.detect(bgr)
-            if self.cfg.is_archer_mode:
+            if self.cfg.is_archer_mode or self.cfg.is_assassin_mode:
                 raw_world = self._cross_class_mob_nms(raw_world, iou_thr=0.45)
             raw_world = self._supplement_native_hp_bars(bgr, raw_world)
             if want_zoom_loot:
