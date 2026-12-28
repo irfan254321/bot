@@ -63,7 +63,7 @@ class BotRuntimeEngine:
         self.perception = PerceptionPipeline(cfg)
         if cfg.bot_mode == "drill":
             self.hfsm: BotHFSM = DrillHFSM(cfg, self.db)
-        elif cfg.bot_mode == "archer_solo":
+        elif cfg.bot_mode in ("archer_solo", "assassin_kill"):
             self.hfsm = ArcherHFSM(cfg, self.db)
         elif cfg.bot_mode == "archer_mobber":
             self.hfsm = ArcherMobberHFSM(cfg, self.db)
@@ -295,12 +295,10 @@ class BotRuntimeEngine:
             )
             and self.hfsm.state in (BotState.FARM_MOUSE, BotState.TRAVEL_WASD_TO_SPOT, BotState.LEASH_RETURN_WASD)
         ):
-            if self.cfg.bot_mode == "archer_solo":
+            if self.cfg.bot_mode in ("archer_solo", "assassin_kill"):
                 ui_cfg = self.cfg.archer
             elif self.cfg.bot_mode == "archer_mobber":
                 ui_cfg = self.cfg.mobber
-            elif self.cfg.bot_mode == "assassin_kill":
-                ui_cfg = self.cfg.farming
             else:
                 ui_cfg = self.cfg.drill
             ui_interval = float(ui_cfg.get("outdoor_ui_check_interval_sec", 1.5))
@@ -384,6 +382,12 @@ class BotRuntimeEngine:
             ):
                 # Camera drags shift the whole screen — clear fake ByteTracker velocities so lead never overshoots!
                 self.perception.tracker.zero_velocities()
+                shift_fn = getattr(self.hfsm.farm, "on_camera_shift", None)
+                if callable(shift_fn):
+                    if isinstance(intent, MmbPitchIntent):
+                        shift_fn(0.0, float(intent.dy))
+                    elif isinstance(intent, MmbYawIntent):
+                        shift_fn(float(intent.dx), 0.0)
             if executed and (
                 isinstance(intent, MmbPitchIntent)
                 or (isinstance(intent, MouseLookIntent) and intent.dy != 0)

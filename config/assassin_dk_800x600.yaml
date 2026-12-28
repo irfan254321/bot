@@ -1,7 +1,17 @@
-# Guest VM 800x600 Assassin Melee Kill Profile (GOLD-style melee + Anti-KS, Dark Knight primary > Elepan, 0% Auto-E / 0% Loot, Auto-Anchor)
+# Guest VM 800x600 Assassin Melee Kill Profile (ArcherHFSM + ArcherCombatController fast core + Melee Chase + Anti-KS, 0% Auto-E/Loot)
 extends: "bot_800x600.yaml"
 
 bot_mode: "assassin_kill"
+
+vm_display:
+  width: 800
+  height: 600
+  safe_horizon_min_y: 135
+  adaptive_fps:
+    farming_hz: 12.0
+    travel_hz: 8.0
+    town_ui_hz: 5.0
+    wait_hz: 2.0
 
 models:
   yolo_world:
@@ -35,17 +45,22 @@ maintenance:
 
 navigation:
   require_teleport_from_city: false
+  force_keyboard_wasd_on_boot: false
+  lock_keyboard_mode: false
   auto_anchor_on_boot: false
   city_spawn: [1080.0, 2633.0]
   city_radius: 95.0
   city_box: [960.0, 2480.0, 1220.0, 2705.0]
   # Exact overland walk route from elephant_darknight_ass.mp4 (Caernarvon north gate -> east-NE road -> DK/Elepan spot)
   spot_center: [1304.0, 2860.0]
-  leash_radius: 75.0
+  max_axis_drift: 60.0
+  drift_return_arrival_radius: 10.0
+  leash_radius: 60.0
   hard_leash_radius: 145.0
-  leash_return_radius: 25.0
-  leash_monster_resume_radius: 50.0
-  travel_arrival_radius: 12.0
+  leash_return_radius: 10.0
+  travel_route_dist_threshold: 80.0
+  travel_arrival_radius: 10.0
+  walk_pov_fix_cooldown_sec: 0.45
   travel_waypoints:
     - name: caernarvon_north_gate
       x: 1053.0
@@ -81,36 +96,31 @@ farming:
   min_mob_click_y: 214.0
   min_horizon_mob_height: 44.0
   full_hp_bar_width_px: 64.0
-  outdoor_ui_check_interval_sec: 5.0
   click_y_ratio: 0.52
-  resolve_lock_dist_px: 75.0
-  anchor_hp_bar_radius_px: 65.0
-  exp_kill_confirm: true
+  pov_check_interval_sec: 0.15
+  pov_instant_confirm_confidence: 0.94
+  pov_pitch_step_dy: 72
+  pov_pitch_fast_step_dy: 95
+  pov_pitch_min_confidence: 0.80
   weather_command: "/setweather 11"
   weather_mode: "day"
   weather_night_luma_threshold: 42.0
   weather_refresh_cooldown_sec: 45.0
   zoom_before_loot: false
   gold_sweep_interval_sec: 999999.0
-  pov_check_interval_sec: 0.25
-  pov_fix_cooldown_sec: 0.55
-  pov_instant_confirm_confidence: 0.94
-  pov_pitch_step_dy: 68
-  pov_pitch_fast_step_dy: 95
-  pov_pitch_min_confidence: 0.80
-  yaw_sweep_dx: 140
-  yaw_sweep_interval_sec: 0.80
-  combat_engage_confirm_sec: 2.5
-  combat_max_unengaged_walk_units: 28.0
-  combat_unengaged_timeout_sec: 3.8
-  combat_stall_abort_sec: 4.0
-  combat_min_kill_elapsed_sec: 1.4
-  combat_post_kill_wait_sec: 0.9
-  combat_max_lock_sec: 16.0
   anti_ks_player_radius_px: 155.0
   anti_ks_memory_sec: 25.0
   anti_ks_min_untouched_hp: 0.94
   anti_ks_clearly_wounded_hp: 0.86
+  other_player_memory_sec: 3.5
+
+# Shared ArcherHFSM + ArcherCombatController settings (same fast DK/Elepan detection & kill logic as ARCHER 800,
+# plus melee_chase_mode + anti_ks_enabled, 0% Auto-E, x->6,7,8->z 2m pots, x->2,3,4->z emergency heal < 50%)
+archer:
+  enabled: true
+  outdoor_ui_check_interval_sec: 5.0
+  auto_press_e: false
+  skill_keys: []
   # Scheduled attack/def pots on X bar after arriving & /setweather 11, then every 2 min (120s): x -> 1s -> 6 -> 1s -> 7 -> 1s -> 8 -> 1s -> z
   buff_enabled: true
   buff_interval_sec: 120.0
@@ -118,20 +128,50 @@ farming:
   buff_switch_delay_ms: 1000
   buff_keys: ["6", "7", "8"]
   buff_key_gap_ms: 1000
-  # Emergency heal when self HP < 50% (3-frame streak, 18s cooldown): x -> 2,3,4 -> z (no vanish)
-  self_red_hp_roi: [16, 533, 104, 551]
-  self_red_full_hp_width_px: 81.0
-  self_full_hp_width_px: 68.0
-  emergency_heal_enabled: true
-  emergency_heal_hp_threshold: 0.50
-  emergency_heal_streak_frames: 3
-  emergency_heal_cooldown_sec: 18.0
+  # Emergency heal when self HP < 50% (3-frame streak, 18s cooldown): x -> 250ms -> 2 -> 250ms -> 3 -> 250ms -> 4 -> 250ms -> z
+  heal_enabled: false
+  heal_interval_sec: 120.0
   heal_switch_key: "x"
   heal_switch_delay_ms: 250
   heal_keys: ["2", "3", "4"]
   heal_key_gap_ms: 250
+  emergency_heal_enabled: true
+  emergency_vanish_key: ""
+  emergency_vanish_delay_sec: 0.25
+  emergency_heal_hp_threshold: 0.50
+  emergency_heal_streak_frames: 3
+  emergency_heal_cooldown_sec: 18.0
+  self_red_hp_roi: [16, 533, 104, 551]
+  self_red_full_hp_width_px: 81.0
+  self_full_hp_width_px: 68.0
+  under_attack_red_px_min: 100
   return_skillbar_key: "z"
   return_skillbar_delay_ms: 50
   seq_key_hold_ms: 45
-  emergency_vanish_key: ""
-  emergency_vanish_delay_sec: 0.25
+  # Combat lock: exact Archer fast core + melee run-up + Anti-KS
+  melee_chase_mode: true
+  anti_ks_enabled: true
+  tracker_max_center_dist_px: 85.0
+  click_y_ratio: 0.52
+  click_hover_wobble: false
+  velocity_lead_sec: 0.18
+  max_acquire_dist_px: 230.0
+  close_priority_dist_px: 130.0
+  orphan_hp_bar_min_conf: 0.65
+  missed_click_brake_units: 28.0
+  unengaged_reclick_sec: 1.4
+  unengaged_timeout_sec: 4.5
+  stall_reclick_sec: 10.0
+  no_damage_stall_sec: 17.0
+  combat_max_lock_sec: 22.0
+  exp_kill_latch_sec: 1.5
+  exp_kill_bar_grace_sec: 0.30
+  hp_bar_gone_confirm_sec: 2.6
+  post_kill_wait_sec: 1.5
+  post_kill_ignore_sec: 2.0
+  yaw_sweep_dx: 140
+  yaw_sweep_interval_sec: 0.80
+  pov_fix_cooldown_sec: 0.55
+  pov_scan_fix_cooldown_sec: 0.45
+  max_unengaged_retries_per_mob: 2
+  mob_retry_ignore_sec: 3.0

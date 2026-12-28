@@ -8,6 +8,7 @@ import logging
 import math
 import statistics
 
+from ryl_ai_bot.brain.anti_ks import filter_valid_mobs
 from ryl_ai_bot.config import BotConfig
 from ryl_ai_bot.input.intents import ActionIntent, ClickIntent, MmbPitchIntent, MmbYawIntent
 from ryl_ai_bot.models import BBox, Detection, PerceptionFrame, Point2D, POVClass, WorldClass
@@ -34,6 +35,8 @@ class ArcherCombatController:
         self.locked_bar_last_pos: Point2D | None = None
         self.lock_started_ts: float = 0.0
         self.lock_start_coords: Point2D | None = None
+        self.last_obs_coords: Point2D | None = None
+        self.last_player_move_ts: float = -999.0
         self.saw_hp_bar: bool = False
         self.unengaged_reclick_sent: bool = False
         self.stall_reclick_sent: bool = False
@@ -49,6 +52,9 @@ class ArcherCombatController:
         self.failed_mob_attempts: dict[int, int] = {}
         self.ignored_mob_until: dict[int, float] = {}
         self.ignored_orphan_spots: list[tuple[float, float, float]] = []
+        self.ks_flagged_until: dict[int, float] = {}
+        self.engaged_mob_until: dict[int, float] = {}
+        self.recent_other_players: list[tuple[Point2D, float]] = []
         self.total_kills: int = 0
         self.total_loot_presses: int = 0
 
@@ -64,6 +70,8 @@ class ArcherCombatController:
         self.locked_last_pos = None
         self.locked_bar_last_pos = None
         self.lock_start_coords = None
+        self.last_obs_coords = None
+        self.last_player_move_ts = -999.0
         self.saw_hp_bar = False
         self.unengaged_reclick_sent = False
         self.stall_reclick_sent = False
@@ -80,6 +88,44 @@ class ArcherCombatController:
         self.failed_mob_attempts.clear()
         self.ignored_mob_until.clear()
         self.ignored_orphan_spots.clear()
+        self.ks_flagged_until.clear()
+        self.engaged_mob_until.clear()
+        self.recent_other_players.clear()
+
+    def _anti_ks_enabled(self) -> bool:
+        return bool(self.cfg.archer.get("anti_ks_enabled", False))
+
+    def _melee_chase_mode(self) -> bool:
+        return bool(self.cfg.archer.get("melee_chase_mode", False))
+
+    def _other_players_in_frame(self, frame: PerceptionFrame) -> list[Detection]:
+        p = self._player_center()
+        sx, sy = self.cfg.scale_x, self.cfg.scale_y
+        self_r = float(self.cfg.farming.get("self_ignore_radius_px", 58.0 * sx))
+        min_h = float(self.cfg.farming.get("min_other_player_height_px", 26.0 * sy))
+        min_conf = float(self.cfg.models.get("yolo_world", {}).get("player_conf", 0.55))
+        return [
+            pl
+            for pl in frame.find_world(WorldClass.PLAYER)
+            if pl.confidence >= min_conf
+            and (pl.bbox.height >= min_h or pl.confidence >= 0.50)
+            and math.hypot(pl.bbox.cx - p.x, pl.bbox.cy - p.y) > self_r
+        ]
+
+    def _update_other_players(self, frame: PerceptionFrame, now: float) -> list[Detection]:
+        ttl = float(self.cfg.farming.get("other_player_memory_sec", 3.5))
+        merge_r = 28.0 * self.cfg.scale_x
+        self.recent_other_players = [(pt, until) for pt, until in self.recent_other_players if now < until]
+        others = self._other_players_in_frame(frame)
+        for pl in others:
+            pt = Point2D(pl.bbox.cx, pl.bbox.cy)
+            for idx, (ex, _) in enumerate(self.recent_other_players):
+                if ex.distance_to(pt) <= merge_r:
+                    self.recent_other_players[idx] = (pt, now + ttl)
+                    break
+            else:
+                self.recent_other_players.append((pt, now + ttl))
+        return others
 
     def _player_center(self) -> Point2D:
         px, py = self.cfg.farming.get(
@@ -159,6 +205,14 @@ class ArcherCombatController:
                 max(0.0, min(w, self.locked_bar_last_pos.x - dx)),
                 max(0.0, min(h, self.locked_bar_last_pos.y - dy)),
             )
+        if dx != 0.0:
+            self.recent_other_players.clear()
+        elif dy != 0.0:
+            self.recent_other_players = [
+                (Point2D(pt.x, pt.y - dy), until)
+                for pt, until in self.recent_other_players
+                if -60.0 <= (pt.y - dy) <= (h + 60.0)
+            ]
 
     def _find_locked_hp_bar(self, frame: PerceptionFrame, mob: Detection | None) -> Detection | None:
         sx, sy = self.cfg.scale_x, self.cfg.scale_y
@@ -282,6 +336,31 @@ class ArcherCombatController:
             del self.ignored_mob_until[mid]
         self.ignored_orphan_spots = [item for item in self.ignored_orphan_spots if now < item[2]]
 
+        anti_ks = self._anti_ks_enabled()
+        allowed_real_ids: set[int] | None = None
+        other_players: list[Detection] = []
+        if anti_ks:
+            for mid in [k for k, until in self.ks_flagged_until.items() if now >= until]:
+                del self.ks_flagged_until[mid]
+            for mid in [k for k, until in self.engaged_mob_until.items() if now >= until]:
+                del self.engaged_mob_until[mid]
+            other_players = self._update_other_players(frame, now)
+            flagged: set[int] = set()
+            valid_real = filter_valid_mobs(
+                frame,
+                self.cfg,
+                owned_mob_ids=set(self.ignored_mob_until.keys()) | set(self.ks_flagged_until.keys()),
+                own_mob_ids=set(self.engaged_mob_until.keys()),
+                flagged_out=flagged,
+                recent_other_players=[pt for pt, _ in self.recent_other_players],
+            )
+            if flagged:
+                ks_ttl = float(self.cfg.farming.get("anti_ks_memory_sec", 25.0))
+                for mid in flagged:
+                    self.ks_flagged_until[mid] = now + ks_ttl
+            allowed_real_ids = {m.track_id for m in valid_real if m.track_id is not None}
+
+        ks_r = float(self.cfg.farming.get("anti_ks_player_radius_px", 155.0 * self.cfg.scale_x))
         p = self._player_center()
         min_click_y = float(self.cfg.farming.get("min_mob_click_y", 214.0 * self.cfg.scale_y))
         min_horizon_h = float(self.cfg.farming.get("min_horizon_mob_height", 44.0 * self.cfg.scale_y))
@@ -293,8 +372,20 @@ class ArcherCombatController:
             is_orphan = mob.track_id is not None and mob.track_id < 0
             if not is_orphan and mob.track_id is not None and mob.track_id in self.ignored_mob_until:
                 continue
+            if anti_ks and not is_orphan and allowed_real_ids is not None and mob.track_id not in allowed_real_ids:
+                continue
             if is_orphan and self._is_orphan_ignored(mob):
                 continue
+            if anti_ks and is_orphan:
+                near_pl = any(
+                    math.hypot(mob.bbox.cx - pl.bbox.cx, mob.bbox.cy - pl.bbox.cy) <= ks_r
+                    for pl in other_players
+                ) or any(
+                    math.hypot(mob.bbox.cx - pt.x, mob.bbox.cy - pt.y) <= ks_r * 0.92
+                    for pt, _ in self.recent_other_players
+                )
+                if near_pl:
+                    continue
             # Reject flat fallen corpses lying horizontally on the grass
             if not is_orphan and mob.bbox.height <= 34.0 * self.cfg.scale_y and (mob.bbox.width / max(1.0, mob.bbox.height)) >= 1.95:
                 continue
@@ -356,6 +447,8 @@ class ArcherCombatController:
             self.locked_bar_last_pos = None
             self.lock_started_ts = now
             self.lock_start_coords = coords if is_real_coord else None
+            self.last_obs_coords = coords if is_real_coord else None
+            self.last_player_move_ts = -999.0
             self.saw_hp_bar = False
             self.unengaged_reclick_sent = False
             self.stall_reclick_sent = False
@@ -420,9 +513,56 @@ class ArcherCombatController:
         locked_bar = self._find_locked_hp_bar(frame, mob)
         active_hp_bar = locked_bar is not None
         retry_ignore = float(a_cfg.get("mob_retry_ignore_sec", 3.0))
+        coords = Point2D(frame.coords.x, frame.coords.y) if frame.coords is not None else None
+        is_real_coord = frame.coords is not None and not frame.coords.is_predicted
+        player_moving = False
+        if is_real_coord and coords is not None:
+            if self.lock_start_coords is None:
+                self.lock_start_coords = coords
+            if self.last_obs_coords is not None and self.last_obs_coords.distance_to(coords) >= 2.0:
+                self.last_player_move_ts = now
+                self.last_obs_coords = coords
+            elif self.last_obs_coords is None:
+                self.last_obs_coords = coords
+            player_moving = self.last_player_move_ts >= 0.0 and (now - self.last_player_move_ts) < 1.5
+
+        if self._anti_ks_enabled():
+            other_players = self._update_other_players(frame, now)
+            if not self.saw_hp_bar and mob is not None and not self.locked_is_orphan:
+                p = self._player_center()
+                dist_mob_self = math.hypot(mob.bbox.cx - p.x, mob.bbox.cy - p.y)
+                ks_claim_r = float(self.cfg.farming.get("anti_ks_player_radius_px", 155.0 * self.cfg.scale_x))
+                clearly_wounded = float(self.cfg.farming.get("anti_ks_clearly_wounded_hp", 0.86))
+                is_ours = mob.track_id is not None and mob.track_id in self.engaged_mob_until
+                stolen = any(
+                    min(
+                        math.hypot(mob.bbox.cx - pl.bbox.cx, mob.bbox.cy - pl.bbox.cy),
+                        math.hypot(mob.bbox.cx - pl.bbox.cx, mob.bbox.y2 - pl.bbox.y2),
+                    )
+                    <= min(ks_claim_r, dist_mob_self * 0.90)
+                    for pl in other_players
+                )
+                if (
+                    not stolen
+                    and not is_ours
+                    and dist_mob_self > (115.0 * self.cfg.scale_x)
+                    and mob.hp_ratio_est is not None
+                    and mob.hp_ratio_est < clearly_wounded
+                ):
+                    stolen = True
+                if stolen:
+                    mid = mob.track_id if mob.track_id is not None else self.locked_mob_id
+                    if mid is not None and mid >= 0:
+                        self.ks_flagged_until[mid] = now + float(self.cfg.farming.get("anti_ks_memory_sec", 25.0))
+                        self.engaged_mob_until.pop(mid, None)
+                    logger.info("Assassin ABORT KS mid-chase mob#%s", mid)
+                    self._release_lock(now)
+                    return self.brake_ground_walk("assassin_abort_ks_mid_chase")
 
         if locked_bar is not None:
             self.saw_hp_bar = True
+            if self._anti_ks_enabled() and self.locked_mob_id is not None and self.locked_mob_id >= 0:
+                self.engaged_mob_until[self.locked_mob_id] = now + float(self.cfg.farming.get("engaged_mob_memory_sec", 120.0))
             self.locked_bar_last_pos = Point2D(locked_bar.bbox.cx, locked_bar.bbox.cy)
             self.hp_bar_missing_since_ts = None
             self.recent_bar_widths.append(locked_bar.bbox.width)
@@ -478,9 +618,7 @@ class ArcherCombatController:
             self._release_lock(now, ignore_sec=retry_ignore)
             return self._run_scan(frame)
 
-        # 5. Stop accidental ground-walk immediately if NO HP bar appeared & coords shifted >= 5.0u
-        coords = Point2D(frame.coords.x, frame.coords.y) if frame.coords is not None else None
-        is_real_coord = frame.coords is not None and not frame.coords.is_predicted
+        # 5. Stop accidental ground-walk immediately if NO HP bar appeared & coords shifted >= missed_click_brake_units
         if (
             not self.saw_hp_bar
             and is_real_coord
@@ -501,15 +639,18 @@ class ArcherCombatController:
             self._release_lock(now, ignore_sec=ignore)
             return self.brake_ground_walk("archer_brake_missed_ground_walk")
 
-        # 6. First click missed (never saw HP bar): 1x re-click at 1.8s, release at 4.0s
+        # 6. First click missed (never saw HP bar): 1x re-click (skip mid-sprint in melee_chase_mode), release at timeout
         if not self.saw_hp_bar and mob is not None:
-            if not self.unengaged_reclick_sent and elapsed >= float(a_cfg.get("unengaged_reclick_sec", 1.8)):
+            can_reclick = (not self._melee_chase_mode()) or (not player_moving)
+            if can_reclick and not self.unengaged_reclick_sent and elapsed >= float(a_cfg.get("unengaged_reclick_sec", 1.8)):
                 self.unengaged_reclick_sent = True
                 logger.info("Archer RECLICK unengaged mob#%s (%.1fs)", mob.track_id, elapsed)
                 return self._click_mob(mob, f"archer_reclick_unengaged_mob#{mob.track_id}")
             if elapsed >= float(a_cfg.get("unengaged_timeout_sec", 4.0)):
                 logger.info("Archer RELEASE unengaged mob#%s (%.1fs)", mob.track_id, elapsed)
                 self._release_lock(now, ignore_sec=retry_ignore)
+                if self._melee_chase_mode() and player_moving:
+                    return self.brake_ground_walk("assassin_brake_unengaged_timeout")
                 return self._run_scan(frame)
             if elapsed >= 0.25:
                 pitch_acts = self._maybe_fix_pov(frame, float(a_cfg.get("pov_fix_cooldown_sec", 0.55)))

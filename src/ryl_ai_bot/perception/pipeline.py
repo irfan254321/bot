@@ -163,7 +163,7 @@ class PerceptionPipeline:
         f_cfg = cfg.farming
         max_trk_dist = (
             float(cfg.archer.get("tracker_max_center_dist_px", 125.0))
-            if cfg.is_archer_mode
+            if (cfg.is_archer_mode or cfg.is_assassin_mode)
             else 125.0
         )
         self.tracker = ByteTracker(
@@ -389,7 +389,7 @@ class PerceptionPipeline:
             [int(round(400 * self.cfg.scale_x)), int(round(312 * self.cfg.scale_y))],
         )
         px_f, py_f = float(px), float(py)
-        hp_cfg = self.cfg.farming if self.cfg.is_assassin_mode else self.cfg.archer
+        hp_cfg = self.cfg.archer if (self.cfg.is_archer_mode or self.cfg.is_assassin_mode) else self.cfg.farming
         full_self_w = max(24.0, float(hp_cfg.get("self_full_hp_width_px", 68.0 * self.cfg.scale_x)))
         red_full = max(40.0, float(hp_cfg.get("self_red_full_hp_width_px", 81.0)))
         # 1. Bottom-left red HP bar (expanded drawer y=533..551 on SIN 800; collapsed y=564..584 on Archer 800)

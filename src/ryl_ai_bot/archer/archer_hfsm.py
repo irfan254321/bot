@@ -58,7 +58,9 @@ class ArcherHFSM(BotHFSM):
         ret_delay = int(a_cfg.get("return_skillbar_delay_ms", 40))
         hold_ms = int(a_cfg.get("seq_key_hold_ms", 35))
 
-        steps: list[tuple[str, int]] = [(switch_key, switch_delay)]
+        steps: list[tuple[str, int]] = []
+        if switch_key:
+            steps.append((switch_key, switch_delay))
         parts: list[str] = []
         if buff_due:
             b_gap = int(a_cfg.get("buff_key_gap_ms", 50))
@@ -78,22 +80,27 @@ class ArcherHFSM(BotHFSM):
             self.last_heal_ts = now
             self.total_heals += 1
             parts.append("heal")
-        if ret_key:
+        if switch_key and ret_key:
             steps.append((ret_key, ret_delay))
-
+        prefix = "assassin" if self.cfg.is_assassin_mode else "archer"
         return KeySequenceIntent(
             steps=tuple(steps),
             hold_ms=hold_ms,
-            reason=f"archer_{'_'.join(parts)}",
+            reason=f"{prefix}_{'_'.join(parts)}",
         )
 
     def notify_intent_failed(self, intent: ActionIntent, now: float) -> None:
-        """Allow 1 immediate retry if an emergency heal KEY_SEQ fails (e.g. momentary focus loss)."""
-        if intent.reason == "archer_emergency_heal" and not self._em_heal_retry_used:
+        """Allow 1 immediate retry on failed emergency heal, or a 5s retry on failed 6-7-8 buff."""
+        prefix = "assassin" if self.cfg.is_assassin_mode else "archer"
+        if intent.reason == f"{prefix}_emergency_heal" and not self._em_heal_retry_used:
             self._em_heal_retry_used = True
             self.total_heals = max(0, self.total_heals - 1)
             self.last_emergency_heal_ts = -999.0
             self._pending_emergency_heal_ts = now
+        elif intent.reason == f"{prefix}_buff":
+            buff_cd = float(self.cfg.archer.get("buff_interval_sec", 120.0))
+            self.total_buffs = max(0, self.total_buffs - 1)
+            self.last_buff_ts = now - buff_cd + 5.0
 
     def _step_emergency_heal(
         self,
@@ -105,9 +112,10 @@ class ArcherHFSM(BotHFSM):
     ) -> list[ActionIntent] | None:
         """2-step emergency vanish (1 + right-click center) -> 250ms -> x:250,1:250,2:250,3:250,z:50 when HP < 50%."""
         a_cfg = self.cfg.archer
+        prefix = "assassin" if self.cfg.is_assassin_mode else "archer"
         if self._pending_emergency_heal_ts is not None:
-            walk_stop = self.nav.release_walk("archer_stop_w_emergency") if release_walk_when_active else []
-            full_prefix = stop_prefix + self._set_auto_loot_e(False, "archer_stop_e_em_heal") + walk_stop
+            walk_stop = self.nav.release_walk(f"{prefix}_stop_w_emergency") if release_walk_when_active else []
+            full_prefix = stop_prefix + self._set_auto_loot_e(False, f"{prefix}_stop_e_em_heal") + walk_stop
             if now < self._pending_emergency_heal_ts:
                 return full_prefix
             self._pending_emergency_heal_ts = None
@@ -117,28 +125,34 @@ class ArcherHFSM(BotHFSM):
             ret_key = str(a_cfg.get("return_skillbar_key", "z")).strip().lower()
             ret_delay = int(a_cfg.get("return_skillbar_delay_ms", 50))
             hold_ms = int(a_cfg.get("seq_key_hold_ms", 25))
-            steps: list[tuple[str, int]] = [(switch_key, switch_delay)]
+            steps: list[tuple[str, int]] = []
+            if switch_key:
+                steps.append((switch_key, switch_delay))
             for k in a_cfg.get("heal_keys", ["1", "2", "3"]):
                 ks = str(k).strip().lower()
                 if ks:
                     steps.append((ks, h_gap))
-            if ret_key:
+            if switch_key and ret_key:
                 steps.append((ret_key, ret_delay))
             self.last_heal_ts = now
+            self.last_emergency_heal_ts = now
             self.total_heals += 1
             self.combat._release_lock(now, ignore_sec=0.0, clear_evade_pause=True)
             # Never append a stale ClickIntent captured BEFORE the ~1.2s heal KEY_SEQ finishes;
             # the very next tick will re-acquire from a fresh post-heal frame!
-            return full_prefix + [KeySequenceIntent(steps=tuple(steps), hold_ms=hold_ms, reason="archer_emergency_heal")]
+            return full_prefix + [KeySequenceIntent(steps=tuple(steps), hold_ms=hold_ms, reason=f"{prefix}_emergency_heal")]
 
         if bool(a_cfg.get("emergency_heal_enabled", True)) and frame.self_hp_ratio is not None:
             thr = float(a_cfg.get("emergency_heal_hp_threshold", 0.50))
-            if frame.self_hp_ratio < thr:
+            need_streak = max(1, int(a_cfg.get("emergency_heal_streak_frames", 3)))
+            em_cd = float(a_cfg.get("emergency_heal_cooldown_sec", 18.0))
+            if (now - self.last_emergency_heal_ts) < em_cd:
+                self._low_hp_streak = 0
+            elif frame.self_hp_ratio < thr:
                 self._low_hp_streak += 1
             else:
                 self._low_hp_streak = 0
-            em_cd = float(a_cfg.get("emergency_heal_cooldown_sec", 18.0))
-            if self._low_hp_streak >= 3 and (now - self.last_emergency_heal_ts) >= em_cd:
+            if self._low_hp_streak >= need_streak:
                 self._low_hp_streak = 0
                 self.last_emergency_heal_ts = now
                 self._em_heal_retry_used = False
@@ -272,13 +286,14 @@ class ArcherHFSM(BotHFSM):
             if mode_intents or not self.nav.is_mode_ready("mouse", now, frame):
                 return self._set_auto_loot_e(False, "archer_stop_e_mode_sync") + mode_intents
 
-            # Keep night weather locked (/setweather 50) before buffing or fighting
+            # Keep configured weather locked (/setweather 50 for Archer night, /setweather 11 for SIN day)
             weather_cmd = self.should_refresh_weather(frame, now)
             if weather_cmd is not None and (self.last_weather_cmd_ts < 0.0 or self.combat.phase == ArcherPhase.SCAN):
                 self.last_weather_cmd_ts = now
                 self._weather_pending_after_travel = False
+                w_reason = "assassin_set_day_weather_11" if self.cfg.is_assassin_mode else "archer_set_night_weather_50"
                 return self._set_auto_loot_e(False, "archer_stop_e_before_weather") + [
-                    ChatCommandIntent(command=weather_cmd, reason="archer_set_night_weather_50")
+                    ChatCommandIntent(command=weather_cmd, reason=w_reason)
                 ]
 
             # Wait briefly after closing chat weather command before firing X -> 6,7,8 / 3 -> Z or clicking mobs
