@@ -95,11 +95,15 @@ def test_pk_death_double_click_skips_maintenance_when_under_3h_and_triggers_10m_
         acts_dead = hfsm.step(PerceptionFrame(timestamp=t0 + 3.6, coords=CoordReading(625, 1789, 0.99)))
         assert any(isinstance(a, DoubleClickIntent) for a in acts_dead)
 
-        # Spawned in city (1075, 2631)
+        # Spawned in city (1075, 2631) -> MUST repair first (death_respawn_repair) even when 3h timer is NOT due & backoff is active!
+        hfsm.arm_maintenance_backoff(t0 + 3.0)
         hfsm.step(PerceptionFrame(timestamp=t0 + 4.0, coords=CoordReading(1075, 2631, 0.99)))
         assert hfsm.state == BotState.TOWN_DECIDER
+        assert hfsm.pending_death_repair is True
         hfsm.step(PerceptionFrame(timestamp=t0 + 4.1, coords=CoordReading(1075, 2631, 0.99)))
-        assert hfsm.state == BotState.TELEPORT_ADDON_KEEP
+        assert hfsm.state == BotState.MAINTENANCE_WALK_MERCHANT
+        assert hfsm.maint.trigger_reason == "death_respawn_repair"
+        assert hfsm.pending_death_repair is False
 
         # Simulate 3 more PK deaths (total 4 > 3 within 30m) -> triggers PK_COOLDOWN_10M (600s)
         for i in range(3):
@@ -116,12 +120,25 @@ def test_pk_death_double_click_skips_maintenance_when_under_3h_and_triggers_10m_
             hfsm.step(PerceptionFrame(timestamp=ts + 2.0, coords=CoordReading(1075, 2631, 0.99)))
 
         assert hfsm.state == BotState.PK_COOLDOWN_10M
-        # Still waiting at +300s
+        # Still waiting at +300s (must finish PK cooldown before walking out to repair!)
         hfsm.step(PerceptionFrame(timestamp=t0 + 340.0, coords=CoordReading(1075, 2631, 0.99)))
         assert hfsm.state == BotState.PK_COOLDOWN_10M
-        # Releases after 600s
+        # Releases after 600s -> TOWN_DECIDER -> repair first!
         hfsm.step(PerceptionFrame(timestamp=t0 + 650.0, coords=CoordReading(1075, 2631, 0.99)))
         assert hfsm.state == BotState.TOWN_DECIDER
+        assert hfsm.pending_death_repair is True
+        hfsm.step(PerceptionFrame(timestamp=t0 + 650.1, coords=CoordReading(1075, 2631, 0.99)))
+        assert hfsm.state == BotState.MAINTENANCE_WALK_MERCHANT
+        assert hfsm.maint.trigger_reason == "death_respawn_repair"
+
+        # /kill recall (RECALL_SUICIDE_KILL) MUST NOT arm pending_death_repair!
+        db.update_maintenance_checkpoint(now=t0 + 640.0, gold_balance=0)
+        hfsm.transition(BotState.RECALL_SUICIDE_KILL, t0 + 660.0)
+        hfsm.step(PerceptionFrame(timestamp=t0 + 661.0, coords=CoordReading(1075, 2631, 0.99)))
+        assert hfsm.state == BotState.TOWN_DECIDER
+        assert hfsm.pending_death_repair is False
+        hfsm.step(PerceptionFrame(timestamp=t0 + 661.1, coords=CoordReading(1075, 2631, 0.99)))
+        assert hfsm.state == BotState.TELEPORT_ADDON_KEEP
     finally:
         db.close()
 

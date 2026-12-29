@@ -34,6 +34,7 @@ class BotHFSM:
         self.farm = MouseFarmController(cfg)
         self.maint = TownMaintenanceController(cfg, db, self.nav)
         self.force_maintenance_requested: bool = False
+        self.pending_death_repair: bool = False
         self.maintenance_backoff_until: float = 0.0
         self.pk_cooldown_until: float = 0.0
         self.last_respawn_click_ts: float = -999.0
@@ -398,12 +399,14 @@ class BotHFSM:
             self._dead_last_corpse_ts = now
             self._dead_clicks_sent = 0
         if new_state == BotState.FARM_MOUSE:
+            self.pending_death_repair = False
             self.farm.reset()
             self._reset_loop_watchdog(None, now)
         elif new_state == BotState.MAINTENANCE_WALK_MERCHANT:
-            if reason == "manual_f7":
+            if reason in ("manual_f7", "death_respawn_repair"):
                 self.maintenance_backoff_until = 0.0
             self.force_maintenance_requested = False
+            self.pending_death_repair = False
             self.nav.reset_motion(now)
             self.maint.reset_maintenance(
                 reason or "timer_3h",
@@ -627,6 +630,8 @@ class BotHFSM:
                     coord_y=int(round(coords.y)) if coords else None,
                     cooldown_triggered_sec=cooldown_sec,
                 )
+                if bool(self.cfg.maintenance.get("enabled", True)):
+                    self.pending_death_repair = True
                 if cooldown_sec > 0:
                     self.pk_cooldown_until = now + cooldown_sec
                     self.transition(BotState.PK_COOLDOWN_10M, now, "pk_over_3_deaths")
@@ -674,9 +679,13 @@ class BotHFSM:
             return []
 
         if self.state == BotState.TOWN_DECIDER:
-            due, reason = self._maintenance_due(frame)
+            if self.pending_death_repair and bool(self.cfg.maintenance.get("enabled", True)):
+                due, reason = True, "death_respawn_repair"
+            else:
+                due, reason = self._maintenance_due(frame)
             if due:
                 self.force_maintenance_requested = False
+                self.pending_death_repair = False
                 self.transition(BotState.MAINTENANCE_WALK_MERCHANT, now, reason)
             elif not bool(self.cfg.navigation.get("require_teleport_from_city", True)):
                 self.transition(BotState.TRAVEL_WASD_TO_SPOT, now, "walk_overland_no_teleport")
