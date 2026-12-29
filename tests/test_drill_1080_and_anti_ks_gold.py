@@ -732,7 +732,7 @@ def test_1080p_merchant_trade_row_precision_and_spot_arrival_first_hit_advance(t
         ):
             acts_tr = hfsm.step(
                 PerceptionFrame(
-                    timestamp=20.0 + idx * 1.0,
+                    timestamp=20.0 + idx * 1.3,
                     coords=CoordReading(1098, 2646, 0.99),
                     ui_detections=[Detection(UIClass.MENU_NPC_TRADE.value, 0.92, box)],
                 )

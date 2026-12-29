@@ -84,8 +84,8 @@ navigation:
   city_spawn: [1077.0, 2630.0]
   city_radius: 175.0
   general_merchant: [990.0, 2671.0]
-  merchant_arrival_radius: 2.8
-  town_waypoint_radius: 4.8
+  merchant_arrival_radius: 5.5
+  town_waypoint_radius: 6.0
   merchant_waypoints:
     - name: fence_gap_east
       x: 1065.0

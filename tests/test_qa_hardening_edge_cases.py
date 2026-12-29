@@ -198,21 +198,23 @@ def test_town_watchdogs_menu_tab_recovery_and_inverted_kill_chat_phase(tmp_path:
         hfsm = BotHFSM(cfg, db)
         hfsm.nav.known_interface_mode = "keyboard"
 
-        # 1. Merchant menu UI retry >= 3 re-arms Tab 1x cleanly (Finding #10)
+        # 1. Merchant menu UI retry >= 3 re-arms Tab 1x cleanly after 1.15s settle waits (never loops Tab!)
         hfsm.transition(BotState.MAINTENANCE_OPEN_MERCHANT, 10.0)
         hfsm.maint.merchant_tab_sent = True
         trade = Detection(UIClass.MENU_NPC_TRADE.value, 0.92, BBox(400, 200, 460, 225))
         for i in range(2):
-            acts = hfsm.step(PerceptionFrame(timestamp=11.0 + i * 1.0, ui_detections=[trade]))
+            acts = hfsm.step(PerceptionFrame(timestamp=11.0 + i * 1.3, ui_detections=[trade]))
             assert not any(isinstance(a, TapKeyIntent) and a.key == "tab" for a in acts)
-        acts3 = hfsm.step(PerceptionFrame(timestamp=13.0, ui_detections=[trade]))
+        acts3 = hfsm.step(PerceptionFrame(timestamp=13.6, ui_detections=[trade]))
         assert any(isinstance(a, TapKeyIntent) and a.key == "tab" for a in acts3)
+        acts4 = hfsm.step(PerceptionFrame(timestamp=14.9, ui_detections=[trade]))
+        assert not any(isinstance(a, TapKeyIntent) and a.key == "tab" for a in acts4)
 
-        # 2. Merchant open watchdog aborts to TELEPORT_ADDON_KEEP after 14 retries WITHOUT resetting 3h timer (Finding #9)
+        # 2. Merchant open watchdog aborts to TELEPORT_ADDON_KEEP after 18 retries WITHOUT resetting 3h timer (Finding #9)
         db.update_maintenance_checkpoint(now=-12000.0, gold_balance=0)
         assert db.is_maintenance_due(20.0, 3.0 * 3600.0) is True
         hfsm.transition(BotState.MAINTENANCE_OPEN_MERCHANT, 20.0)
-        hfsm.maint.npc_retries = 14
+        hfsm.maint.npc_retries = 18
         hfsm.step(PerceptionFrame(timestamp=21.0, ui_detections=[]))
         assert hfsm.state == BotState.TELEPORT_ADDON_KEEP
         assert db.is_maintenance_due(22.0, 3.0 * 3600.0) is True
@@ -337,27 +339,27 @@ def test_round3_merchant_step_closer_20m_backoff_and_qa_hardening(tmp_path: Path
         hfsm.nav.known_interface_mode = "keyboard"
         hfsm.nav.heading_deg = 310.0
 
-        # 1. Old short-stop point (995.0, 2666.7) (~8.4u from NPC) does NOT count as arrived anymore;
-        #    character keeps walking straight to (990.0, 2671.0) (radius 2.8)!
+        # 1. Out-of-radius point (995.0, 2666.7) (~6.6u from NPC) does NOT count as arrived without visible NPC;
+        #    character keeps walking straight to (990.0, 2671.0) (radius 5.5)!
         hfsm.transition(BotState.MAINTENANCE_WALK_MERCHANT, t0)
         hfsm.step(PerceptionFrame(timestamp=t0 + 1.0, coords=CoordReading(995.0, 2666.7, 0.99)))
         assert hfsm.state == BotState.MAINTENANCE_WALK_MERCHANT
         hfsm.step(PerceptionFrame(timestamp=t0 + 2.0, coords=CoordReading(990.5, 2670.8, 0.99)))
         assert hfsm.state == BotState.MAINTENANCE_OPEN_MERCHANT
 
-        # 2. Closed-loop Aim + W step-closer on retry #3 when NPC is visible on screen (cx=490 -> aims right + taps W 420ms)
+        # 2. Closed-loop Aim + W step-closer on retry #3 when genuinely out of range (dist=12u > 8.5u, cx=490 -> aims right + taps W 420ms)
         far_npc = Detection(WorldClass.NPC_MERCHANT.value, 0.91, BBox(470, 220, 510, 310))
-        hfsm.step(PerceptionFrame(timestamp=t0 + 3.0, coords=CoordReading(991, 2670, 0.99), world_detections=[far_npc]))
-        hfsm.step(PerceptionFrame(timestamp=t0 + 4.0, coords=CoordReading(991, 2670, 0.99), world_detections=[far_npc]))
+        hfsm.step(PerceptionFrame(timestamp=t0 + 3.0, coords=CoordReading(999, 2679, 0.99), world_detections=[far_npc]))
+        hfsm.step(PerceptionFrame(timestamp=t0 + 4.0, coords=CoordReading(999, 2679, 0.99), world_detections=[far_npc]))
         acts_r3 = hfsm.step(
-            PerceptionFrame(timestamp=t0 + 5.0, coords=CoordReading(991, 2670, 0.99), world_detections=[far_npc])
+            PerceptionFrame(timestamp=t0 + 5.0, coords=CoordReading(999, 2679, 0.99), world_detections=[far_npc])
         )
         assert any(isinstance(a, MmbYawIntent) and a.dx > 0 and "aim_merchant_center#3" in a.reason for a in acts_r3)
         assert any(isinstance(a, TapKeyIntent) and a.key == "w" and a.hold_ms == 420 for a in acts_r3)
 
         # 3. Attempt #1 open failure with real town coords hides Tab cursor & retries local town walk 1x;
         #    Attempt #2 failure arms 20-minute backoff (maint_in=20m) so FARM_MOUSE NEVER enters a 0m /kill loop!
-        hfsm.maint.npc_retries = 14
+        hfsm.maint.npc_retries = 18
         hfsm.maint.merchant_tab_sent = True
         acts_rewalk = hfsm.step(PerceptionFrame(timestamp=t0 + 6.0, coords=CoordReading(994, 2667, 0.99)))
         assert hfsm.state == BotState.MAINTENANCE_WALK_MERCHANT
@@ -365,7 +367,7 @@ def test_round3_merchant_step_closer_20m_backoff_and_qa_hardening(tmp_path: Path
         assert any(isinstance(a, TapKeyIntent) and a.key == "tab" for a in acts_rewalk)
 
         hfsm.transition(BotState.MAINTENANCE_OPEN_MERCHANT, t0 + 8.0)
-        hfsm.maint.npc_retries = 14
+        hfsm.maint.npc_retries = 18
         hfsm.maint.merchant_tab_sent = True
         acts_abort = hfsm.step(PerceptionFrame(timestamp=t0 + 9.0, coords=CoordReading(991, 2670, 0.99)))
         assert hfsm.state == BotState.TELEPORT_ADDON_KEEP

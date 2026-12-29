@@ -337,7 +337,7 @@ def test_maintenance_no_i_spam_no_repair_toast_reopen_and_multi_roi_ocr(tmp_path
         # 3. Verify closed shop during MAINTENANCE_REPAIR_ALL triggers re-open Merchant Trade (never pressing 'i')
         hfsm.maint.reset_maintenance()
         hfsm.transition(BotState.MAINTENANCE_REPAIR_ALL, 200.0)
-        for step_i in range(4):
+        for step_i in range(6):
             acts = hfsm.step(PerceptionFrame(timestamp=201.0 + step_i * 1.0, gold=None, ui_detections=[]))
             assert not any(isinstance(a, TapKeyIntent) and a.key.lower() == "i" for a in acts)
         assert hfsm.state == BotState.MAINTENANCE_OPEN_MERCHANT
@@ -409,7 +409,7 @@ def test_global_f7_recall_repair_persists_across_kill_and_highlighted_teleport_u
         hfsm.maint.shop_reopen_attempts = 2
         hfsm.maint.repair_clicked = False
         hfsm.maint.repair_verified = False
-        for step_i in range(4):
+        for step_i in range(6):
             hfsm.step(PerceptionFrame(timestamp=t0 + 51.0 + step_i, gold=None, ui_detections=[]))
         assert hfsm.state == BotState.TELEPORT_ADDON_KEEP
         assert db.is_maintenance_due(t0 + 60.0, 3.0 * 3600.0) is True

@@ -512,6 +512,98 @@ def test_archer_and_sin_3h_repair_walks_overland_no_teleport(tmp_path: Path):
             db.close()
 
 
+def test_town_repair_hardening_no_orbit_no_tab_toggle_and_yes_verify(tmp_path: Path):
+    from ryl_ai_bot.models import UIClass
+
+    cfg = load_config("config/assassin_dk_800x600.yaml")
+    assert cfg.navigation["merchant_arrival_radius"] == 5.5
+    assert cfg.navigation["town_waypoint_radius"] == 6.0
+
+    db = BotDatabase(tmp_path / "rep_hard.sqlite3")
+    try:
+        engine = BotRuntimeEngine(cfg=cfg, db=db, live=False)
+        hfsm = engine.hfsm
+        tm = hfsm.maint
+        hfsm.nav.known_interface_mode = "keyboard"
+
+        # 1. Arrives cleanly at dist=3.6u (993, 2669) AND early-opens at dist=7.2u (984, 2667) with visible npc_merchant!
+        _, arr1 = tm.step_walk_to_merchant(PerceptionFrame(timestamp=1.0, coords=CoordReading(993, 2669, 0.99)))
+        assert arr1 is True
+        npc_vis = Detection(WorldClass.NPC_MERCHANT.value, 0.93, BBox(455, 297, 501, 346))
+        _, arr2 = tm.step_walk_to_merchant(
+            PerceptionFrame(timestamp=2.0, coords=CoordReading(984, 2667, 0.99), world_detections=[npc_vis])
+        )
+        assert arr2 is True
+
+        # 2. _select_merchant_npc prefers high-conf 45px Merchant over low-conf 48px wrong NPC!
+        wrong_low = Detection(WorldClass.NPC_MERCHANT.value, 0.56, BBox(380, 200, 424, 248))
+        good_45 = Detection(WorldClass.NPC_MERCHANT.value, 0.94, BBox(580, 200, 624, 245))
+        chosen = tm._select_merchant_npc(PerceptionFrame(timestamp=3.0, world_detections=[wrong_low, good_45]))
+        assert chosen is good_45
+
+        # 3. Standing right at Merchant (dist=3.6u) MUST NOT blind-walk W past NPC on retry #3!
+        tm.npc_retries = 2
+        tm.last_action_ts = -999.0
+        tm.merchant_tab_sent = True
+        acts_r3, _ = tm.step_open_merchant(
+            PerceptionFrame(timestamp=10.0, coords=CoordReading(993, 2669, 0.99), world_detections=[npc_vis])
+        )
+        assert not any(isinstance(a, TapKeyIntent) and a.key == "w" for a in acts_r3)
+        assert not any(isinstance(a, TapKeyIntent) and a.key == "tab" for a in acts_r3)
+
+        # 4. Trade menu waits >=1.15s after clicking & rearms Tab at most ONCE (never loops Tab ON/OFF!)
+        tm.merchant_tab_sent = True
+        t_tabs = 0
+        for dt in (20.0, 20.8, 21.3, 22.6, 23.9, 25.2):
+            acts_tr, _ = tm.step_open_merchant(
+                PerceptionFrame(
+                    timestamp=dt,
+                    coords=CoordReading(991, 2668, 0.99),
+                    ui_detections=[Detection(UIClass.MENU_NPC_TRADE.value, 0.93, BBox(460, 88, 513, 117))],
+                )
+            )
+            t_tabs += sum(1 for a in acts_tr if isinstance(a, TapKeyIntent) and a.key == "tab")
+            if dt == 20.8:
+                assert acts_tr == []  # 0.8s < 1.15s settle wait!
+        assert t_tabs == 1
+
+        # 5. step_repair_all keeps waiting while Yes modal stays visible (2nd click falls back to Enter!), closes only after Yes gone
+        sid = db.start_session(started_at=0.0)
+        tm.reset_maintenance()
+        tm.step_repair_all(
+            PerceptionFrame(timestamp=30.0, ui_detections=[Detection(UIClass.BTN_REPAIR_ALL.value, 0.98, BBox(380, 530, 432, 556))]),
+            session_id=sid,
+        )
+        yes_det = Detection(UIClass.BTN_CONFIRM_YES.value, 0.97, BBox(400, 295, 458, 323))
+        a_y1, _ = tm.step_repair_all(PerceptionFrame(timestamp=31.0, ui_detections=[yes_det]), session_id=sid)
+        assert any(isinstance(a, ClickIntent) and a.reason == "confirm_repair_yes" for a in a_y1)
+        assert tm.repair_verified is False
+        a_y2, _ = tm.step_repair_all(PerceptionFrame(timestamp=32.0, ui_detections=[yes_det]), session_id=sid)
+        assert any(isinstance(a, TapKeyIntent) and a.key == "enter" for a in a_y2)
+        assert tm.repair_verified is False
+        a_done, done_flag = tm.step_repair_all(PerceptionFrame(timestamp=33.0, ui_detections=[]), session_id=sid)
+        assert done_flag is True and tm.repair_verified is True
+        assert any(isinstance(a, TapKeyIntent) and a.key == "esc" for a in a_done)
+
+        # 6. Exhausting Yes retries while modal stays open closes cleanly WITHOUT marking repair_success=1 or resetting 3h due!
+        db.update_maintenance_checkpoint(now=-12000.0, gold_balance=0)
+        tm.reset_maintenance()
+        tm.step_repair_all(
+            PerceptionFrame(timestamp=40.0, ui_detections=[Detection(UIClass.BTN_REPAIR_ALL.value, 0.98, BBox(380, 530, 432, 556))]),
+            session_id=sid,
+        )
+        for t in (41.0, 42.0, 43.0):
+            tm.step_repair_all(PerceptionFrame(timestamp=t, ui_detections=[yes_det]), session_id=sid)
+        a_unconf, done_unconf = tm.step_repair_all(PerceptionFrame(timestamp=44.0, ui_detections=[yes_det]), session_id=sid)
+        assert done_unconf is True and tm.repair_verified is False
+        assert any(isinstance(a, TapKeyIntent) and a.key == "esc" and a.reason == "close_shop_yes_unconfirmed" for a in a_unconf)
+        assert db.is_maintenance_due(45.0, 3.0 * 3600.0) is True
+        last_log = db.conn.execute("SELECT repair_success FROM maintenance_logs ORDER BY id DESC LIMIT 1").fetchone()
+        assert last_log is not None and int(last_log["repair_success"]) == 0
+    finally:
+        db.close()
+
+
 def test_ui_assassin_profile_tab_violet_accent(tmp_path: Path):
     tk = pytest.importorskip("tkinter")
     from ryl_ai_bot.ui import studio

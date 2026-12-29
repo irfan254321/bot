@@ -25,6 +25,11 @@ class TownMaintenanceController:
         self.repair_clicked: bool = False
         self.repair_clicked_ts: float = -999.0
         self.repair_verified: bool = False
+        self.confirm_yes_seen: bool = False
+        self.confirm_yes_clicks: int = 0
+        self.trade_clicked_ts: float = -999.0
+        self.trade_tab_rearm_used: bool = False
+        self.talk_ok_retries: int = 0
         self.tunic_opened: bool = False
         self.gold_before: int = 0
         self.last_known_gold: int = 0
@@ -56,6 +61,11 @@ class TownMaintenanceController:
         self.repair_clicked = False
         self.repair_clicked_ts = -999.0
         self.repair_verified = False
+        self.confirm_yes_seen = False
+        self.confirm_yes_clicks = 0
+        self.trade_clicked_ts = -999.0
+        self.trade_tab_rearm_used = False
+        self.talk_ok_retries = 0
         self.tunic_opened = False
         self.gold_before = 0
         self.last_known_gold = 0
@@ -121,17 +131,29 @@ class TownMaintenanceController:
         coords = Point2D(frame.coords.x, frame.coords.y) if frame.coords else None
         m_xy = self.cfg.navigation["general_merchant"]
         final_target = Point2D(float(m_xy[0]), float(m_xy[1]))
-        final_radius = float(self.cfg.navigation.get("merchant_arrival_radius", 2.8))
-        if coords is not None and coords.distance_to(final_target) <= final_radius:
-            return (self.nav.release_walk("arrived_general_merchant"), True)
+        final_radius = float(self.cfg.navigation.get("merchant_arrival_radius", 5.5))
+        if coords is not None:
+            dist_final = coords.distance_to(final_target)
+            if dist_final <= final_radius:
+                return (self.nav.release_walk("arrived_general_merchant"), True)
+            # Real W4/U2 captures open General Merchant cleanly up to ~8.5u when NPC is already in view
+            if dist_final <= max(final_radius, 8.5) and any(
+                d.confidence >= 0.72 for d in frame.find_world(WorldClass.NPC_MERCHANT)
+            ):
+                return (self.nav.release_walk("arrived_general_merchant_visible"), True)
 
         wps = self._get_town_waypoints("merchant_waypoints", final_target, "general_merchant")
-        wp_radius = float(self.cfg.navigation.get("town_waypoint_radius", 4.8))
+        wp_radius = float(self.cfg.navigation.get("town_waypoint_radius", 6.0))
 
         if coords is not None:
+            dist_final = coords.distance_to(final_target)
             while self.merchant_wp_idx + 1 < len(wps):
                 wp_name, wp_pt = wps[self.merchant_wp_idx]
                 if coords.distance_to(wp_pt) <= wp_radius:
+                    self.merchant_wp_idx += 1
+                    continue
+                # Never walk backwards away from Merchant plaza on rewalk retries
+                if dist_final <= 35.0 and dist_final < (wp_pt.distance_to(final_target) - 2.0):
                     self.merchant_wp_idx += 1
                     continue
                 # Only skip fence_gap_east if already on the North grass meadow (y >= 2632) and West of the gap!
@@ -183,22 +205,27 @@ class TownMaintenanceController:
         return (tx, ty)
 
     def _select_merchant_npc(self, frame: PerceptionFrame) -> Detection | None:
-        """Keep locked onto one Merchant NPC instead of ping-ponging between side-by-side merchants."""
+        """Pick high-conf Merchant NPC (real W4 height 43..50px) and stay locked instead of hopping to wrong NPCs."""
         candidates = frame.find_world(WorldClass.NPC_MERCHANT)
         if not candidates:
             return None
-        near = [c for c in candidates if c.bbox.height >= (48.0 * self.cfg.scale_y)]
+        near = [c for c in candidates if c.bbox.height >= (40.0 * self.cfg.scale_y)]
         pool = near if near else candidates
+        high_conf = [c for c in pool if c.confidence >= 0.70]
+        if high_conf:
+            pool = high_conf
         if self.locked_merchant_cx is not None:
             locked_cx = self.locked_merchant_cx
             matches = [c for c in pool if abs(c.bbox.cx - locked_cx) <= (130.0 * self.cfg.scale_x)]
             if matches:
                 chosen = min(matches, key=lambda c: abs(c.bbox.cx - locked_cx))
-                self.locked_merchant_cx = chosen.bbox.cx
+                if chosen.confidence >= 0.70:
+                    self.locked_merchant_cx = chosen.bbox.cx
                 return chosen
         cx_mid = self.cfg.screen_width * 0.5
         chosen = min(pool, key=lambda c: abs(c.bbox.cx - cx_mid))
-        self.locked_merchant_cx = chosen.bbox.cx
+        if chosen.confidence >= 0.70:
+            self.locked_merchant_cx = chosen.bbox.cx
         return chosen
 
     def step_open_merchant(self, frame: PerceptionFrame) -> tuple[list[ActionIntent], bool]:
@@ -213,7 +240,7 @@ class TownMaintenanceController:
             self.merchant_find_misses = 0
             return ([], True)
 
-        if self.npc_retries >= 14 or (now - self.state_watchdog_start_ts) >= 45.0:
+        if self.npc_retries >= 18 or (now - self.state_watchdog_start_ts) >= 45.0:
             cleanup = self._cleanup_cursor_or_ui(
                 frame,
                 "merchant_tab_sent",
@@ -239,26 +266,32 @@ class TownMaintenanceController:
         if (now - self.last_action_ts) < 0.75:
             return ([], False)
 
-        # Accidental 'Talk' popup -> dismiss cleanly (Enter on 1080p Drill without Tab toggle; OK click on VM)
+        # Accidental 'Talk' popup -> try OK click first (zero Tab toggle-off!), then Enter fallback if still visible
         talk_ok = frame.best_ui(UIClass.DIALOG_OK_BTN)
         if talk_ok is not None:
             self.merchant_find_misses = 0
             self.last_action_ts = now
             if self.cfg.is_drill_mode:
                 self.ui_menu_click_retries = 0
+                self.talk_ok_retries = 0
                 self.merchant_tab_sent = False
+                return (
+                    [TapKeyIntent(key="enter", hold_ms=45, reason="dismiss_merchant_talk_enter")],
+                    False,
+                )
+            self.talk_ok_retries += 1
+            if self.talk_ok_retries >= 2:
+                self.talk_ok_retries = 0
+                self.ui_menu_click_retries = 0
                 return (
                     [TapKeyIntent(key="enter", hold_ms=45, reason="dismiss_merchant_talk_enter")],
                     False,
                 )
             self.ui_menu_click_retries += 1
             tab_prefix: list[ActionIntent] = []
-            if self.nav.known_interface_mode == "keyboard" and (
-                not self.merchant_tab_sent or self.ui_menu_click_retries >= 3
-            ):
-                self.ui_menu_click_retries = 0
-                tab_prefix.append(TapKeyIntent(key="tab", hold_ms=55, reason="rearm_tab_before_merchant_talk_ok"))
-            self.merchant_tab_sent = False
+            if self.nav.known_interface_mode == "keyboard" and not self.merchant_tab_sent:
+                self.merchant_tab_sent = True
+                tab_prefix.append(TapKeyIntent(key="tab", hold_ms=55, reason="tap_tab_once_merchant_ok"))
             return (
                 tab_prefix
                 + [
@@ -273,11 +306,16 @@ class TownMaintenanceController:
                 False,
             )
 
-        # Trade/Store menu visible -> click exact lower 'Trade' row (never toggle Tab off while popup is open in Drill!)
+        self.talk_ok_retries = 0
+
+        # Trade/Store menu visible -> wait >=1.15s after click so slow VM finishes opening Shop (max 1x Tab rearm!)
         trade_btn = frame.best_ui(UIClass.MENU_NPC_TRADE)
         if trade_btn is not None:
+            if (now - self.trade_clicked_ts) < 1.15:
+                return ([], False)
             self.merchant_find_misses = 0
             self.last_action_ts = now
+            self.trade_clicked_ts = now
             tx, ty = self._trade_row_click_xy(trade_btn)
             if self.cfg.is_drill_mode:
                 self.merchant_tab_sent = True
@@ -296,12 +334,13 @@ class TownMaintenanceController:
                 )
             self.ui_menu_click_retries += 1
             tab_prefix = []
-            if self.nav.known_interface_mode == "keyboard" and (
-                not self.merchant_tab_sent or self.ui_menu_click_retries >= 3
-            ):
-                self.merchant_tab_sent = True
-                self.ui_menu_click_retries = 0
-                tab_prefix.append(TapKeyIntent(key="tab", hold_ms=55, reason="rearm_tab_before_merchant_trade"))
+            if self.nav.known_interface_mode == "keyboard":
+                if not self.merchant_tab_sent:
+                    self.merchant_tab_sent = True
+                    tab_prefix.append(TapKeyIntent(key="tab", hold_ms=55, reason="tap_tab_once_merchant_trade"))
+                elif self.ui_menu_click_retries >= 3 and not self.trade_tab_rearm_used:
+                    self.trade_tab_rearm_used = True
+                    tab_prefix.append(TapKeyIntent(key="tab", hold_ms=55, reason="rearm_tab_once_merchant_trade"))
             return (
                 tab_prefix
                 + [
@@ -317,6 +356,8 @@ class TownMaintenanceController:
             )
 
         self.ui_menu_click_retries = 0
+        self.trade_tab_rearm_used = False
+        self.trade_clicked_ts = -999.0
 
         m_xy = self.cfg.navigation["general_merchant"]
         dist_merchant = (
@@ -324,7 +365,7 @@ class TownMaintenanceController:
             if frame.coords is not None
             else 999.0
         )
-        close_range_limit = max(5.5, float(self.cfg.navigation.get("merchant_arrival_radius", 3.5)) + 2.0)
+        close_range_limit = max(8.5, float(self.cfg.navigation.get("merchant_arrival_radius", 5.5)) + 3.0)
         cx_mid = self.cfg.screen_width * 0.5
         is_hd = self.cfg.screen_width >= 1400
 
@@ -335,9 +376,8 @@ class TownMaintenanceController:
             self.last_action_ts = now
             self.npc_retries += 1
             already_close_and_clear = (
-                self.cfg.is_drill_mode
-                and dist_merchant <= close_range_limit
-                and npc.bbox.height >= (48.0 * self.cfg.scale_y)
+                dist_merchant <= close_range_limit
+                and npc.bbox.height >= (40.0 * self.cfg.scale_y)
                 and abs(npc.bbox.cx - cx_mid) <= (320.0 * self.cfg.scale_x)
             )
             # Only step closer or rotate angle if genuinely out of range (never pace/spin like a bot when already standing at NPC!)
@@ -455,19 +495,32 @@ class TownMaintenanceController:
         yes_btn = frame.best_ui(UIClass.BTN_CONFIRM_YES) or frame.best_ui(UIClass.DIALOG_OK_BTN)
         if yes_btn is not None and self.repair_clicked:
             self.last_action_ts = now
+            self.confirm_yes_seen = True
+            self.confirm_yes_clicks += 1
+            if self.confirm_yes_clicks == 2:
+                return ([TapKeyIntent(key="enter", hold_ms=45, reason="confirm_repair_yes_enter")], False)
+            if self.confirm_yes_clicks <= 3:
+                return (
+                    [
+                        ClickIntent(
+                            x=int(yes_btn.bbox.cx),
+                            y=int(yes_btn.bbox.cy),
+                            button="left",
+                            allow_ui_zone=True,
+                            reason="confirm_repair_yes",
+                        )
+                    ],
+                    False,
+                )
+            # Exhausted Yes retries while modal stays open: close shop cleanly without marking repair verified
+            return self._finish_maintenance_and_close_shop(frame, session_id, "close_shop_yes_unconfirmed")
+
+        # Modal was clicked and has now actually vanished -> repair genuinely confirmed!
+        if self.repair_clicked and self.confirm_yes_seen and yes_btn is None:
             self.repair_verified = True
-            return (
-                [
-                    ClickIntent(
-                        x=int(yes_btn.bbox.cx),
-                        y=int(yes_btn.bbox.cy),
-                        button="left",
-                        allow_ui_zone=True,
-                        reason="confirm_repair_yes",
-                    )
-                ],
-                self.cfg.buy_gold_enabled,
-            )
+            if not self.cfg.buy_gold_enabled:
+                return self._finish_maintenance_and_close_shop(frame, session_id, "close_shop_after_repair")
+            return ([], True)
 
         confirm_wait = float(self.cfg.maintenance.get("repair_confirm_wait_sec", 1.4))
         if self.repair_clicked and yes_btn is None and (now - self.repair_clicked_ts) >= confirm_wait:
@@ -496,11 +549,11 @@ class TownMaintenanceController:
                 False,
             )
 
-        repair_stalled_timeout = (now - self.state_watchdog_start_ts) >= 16.0
+        repair_stalled_timeout = (now - self.state_watchdog_start_ts) >= 20.0
         if not self.repair_clicked and not self.cfg.buy_gold_enabled and (not frame.has_open_ui_window() or repair_stalled_timeout):
             self.last_action_ts = now
             self.shop_missing_streak += 1
-            if self.shop_missing_streak >= 3 or repair_stalled_timeout:
+            if self.shop_missing_streak >= 5 or repair_stalled_timeout:
                 if self.shop_reopen_attempts < 2:
                     self.shop_reopen_attempts += 1
                     self.shop_missing_streak = 0
@@ -522,7 +575,9 @@ class TownMaintenanceController:
     def _finish_maintenance_and_close_shop(self, frame: PerceptionFrame, session_id: str, reason: str) -> tuple[list[ActionIntent], bool]:
         now = frame.timestamp
         gold_after = frame.gold.amount if frame.gold is not None else self.last_known_gold
-        repair_ok = self.repair_verified or self.repair_clicked
+        repair_ok = self.repair_verified or (
+            self.repair_clicked and not self.confirm_yes_seen and reason != "close_shop_yes_unconfirmed"
+        )
         self.db.record_maintenance(
             session_id=session_id,
             timestamp=now,

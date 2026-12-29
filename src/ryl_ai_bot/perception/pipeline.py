@@ -753,6 +753,13 @@ class PerceptionPipeline:
             if state == BotState.MAINTENANCE_OPEN_MERCHANT and self.npc_world is not None:
                 # Specialized Archer/SIN models lack npc_merchant -> lazy-load town detector only during Merchant open
                 world_dets = self.npc_world.detect(bgr)
+            elif state == BotState.MAINTENANCE_WALK_MERCHANT and self.npc_world is not None:
+                # Skip combat YOLO while walking in town; run npc_world only once near Merchant (<=14u) for early open
+                gm = self.cfg.navigation.get("general_merchant")
+                if coords is not None and isinstance(gm, (list, tuple)) and len(gm) >= 2:
+                    dist_m = ((coords.x - float(gm[0])) ** 2 + (coords.y - float(gm[1])) ** 2) ** 0.5
+                    if dist_m <= 14.0:
+                        world_dets = self.npc_world.detect(bgr)
             else:
                 raw_world = self.yolo_world.detect(bgr)
                 if self.cfg.is_archer_mode or self.cfg.is_assassin_mode:
