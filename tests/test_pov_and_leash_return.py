@@ -275,10 +275,11 @@ def test_post_kill_respawn_settle_zero_move_self_heal_and_pov_2frame_consensus()
             "a",
             "s",
         ]
-        # Stage 5 with < 1.0 total move -> releases W and invalidates mode so ESC re-syncs
+        # Stage 5 with < 1.0 total move -> releases W, preserves known_interface_mode (NO blind ESC flip loop!), flags wake-up!
         a5, _ = hfsm2.nav.steer_toward(pos, target, "merchant", 21.0, 4.5)
         assert any(isinstance(a, HoldKeyIntent) and a.key == "w" and not a.hold for a in a5)
-        assert hfsm2.nav.known_interface_mode is None
+        assert hfsm2.nav.known_interface_mode == "keyboard"
+        assert hfsm2.nav.stuck_zero_move_wake_needed is True
     finally:
         db2.close()
 

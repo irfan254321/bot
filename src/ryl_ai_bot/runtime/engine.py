@@ -417,6 +417,8 @@ class BotRuntimeEngine:
                     if self._is_killed() or self.hfsm.paused:
                         return []
                     burst_img = self.capture.grab_region(client_origin[0], client_origin[1])
+                    if burst_img.mean_luma < black_thr:
+                        continue
                     ui_dets = self.perception.detect_ui_verified(burst_img.bgr)
                     b_mouse = any(d.label == UIClass.BANNER_MODE_MOUSE.value and d.confidence >= 0.50 for d in ui_dets)
                     b_kb = any(d.label == UIClass.BANNER_MODE_KEYBOARD.value and d.confidence >= 0.50 for d in ui_dets)
@@ -438,7 +440,8 @@ class BotRuntimeEngine:
             c_str = f"({int(frame.coords.x)},{int(frame.coords.y)})" if frame.coords else "None"
             w_cnt = len(frame.world_detections)
             u_cnt = len(frame.ui_detections)
-            maint_min = int(round(self.hfsm.maintenance_remaining_minutes(now)))
+            maint_on = bool(self.cfg.maintenance.get("enabled", True))
+            maint_part = f"maint_in={int(round(self.hfsm.maintenance_remaining_minutes(now)))}m" if maint_on else "maint=OFF"
             extra = ""
             if self.cfg.is_archer_mode:
                 hp_s = f"{frame.self_hp_ratio:.2f}" if frame.self_hp_ratio is not None else "-"
@@ -447,7 +450,7 @@ class BotRuntimeEngine:
                 hp_s = f"{frame.self_hp_ratio:.2f}" if frame.self_hp_ratio is not None else "-"
                 extra = f" phase={self.hfsm.farm.phase.value} hp={hp_s}"
             logger.info(
-                "Tick state=%s mode=%s coords=%s pov=%s world=%d ui=%d kills=%d maint_in=%dm%s",
+                "Tick state=%s mode=%s coords=%s pov=%s world=%d ui=%d kills=%d %s%s",
                 self.hfsm.state.value,
                 self.hfsm.nav.known_interface_mode or "unknown",
                 c_str,
@@ -455,7 +458,7 @@ class BotRuntimeEngine:
                 w_cnt,
                 u_cnt,
                 self.hfsm.farm.total_kills,
-                maint_min,
+                maint_part,
                 extra,
             )
         return intents
@@ -466,10 +469,13 @@ class BotRuntimeEngine:
         self._running = True
         ticks = 0
         logger.info("BotRuntimeEngine started (live=%s, session=%s)", self.live, self.hfsm.session_id)
-        logger.info(
-            "Hotkeys: [F7] Recall + Repair Now | [F8] Snapshot | [F9] Pause | [F10] Instant Stop (Next 3h Maint in %.1fm)",
-            self.hfsm.maintenance_remaining_minutes(self._now()),
-        )
+        if bool(self.cfg.maintenance.get("enabled", True)):
+            logger.info(
+                "Hotkeys: [F7] Recall + Repair Now | [F8] Snapshot | [F9] Pause | [F10] Instant Stop (Next 3h Maint in %.1fm)",
+                self.hfsm.maintenance_remaining_minutes(self._now()),
+            )
+        else:
+            logger.info("Hotkeys: [F8] Snapshot | [F9] Pause | [F10] Instant Stop (Repair: OFF / MANUAL)")
         try:
             while self._running:
                 if max_ticks is not None and ticks >= max_ticks:

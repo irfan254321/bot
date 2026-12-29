@@ -39,14 +39,16 @@ MONO = "Consolas"
 MAIN_W, MAIN_H = 516, 355
 MINI_W, MINI_H = 296, 26
 
-PROFILES: list[tuple[str, str, str, str]] = [
+ALL_PROFILES: list[tuple[str, str, str, str]] = [
     ("gold", "GOLD 800", "config/bot_800x600.yaml", GOLD),
     ("archer", "ARCHER 800", "config/archer_800x600.yaml", TEAL),
     ("assassin", "SIN 800", "config/assassin_dk_800x600.yaml", VIOLET),
     ("mobber", "MOBBER 1080", "config/archer_mobber_1920x1080.yaml", BLUE),
     ("drill", "DRILL 1080", "config/drill_1920x1080.yaml", COPPER),
 ]
-PROFILE_MAP: dict[str, tuple[str, str, str]] = {k: (lbl, path, col) for k, lbl, path, col in PROFILES}
+# Only show active 800x600 profiles in top UI tabs (MOBBER 1080 & DRILL 1080 removed from UI)
+PROFILES: list[tuple[str, str, str, str]] = [p for p in ALL_PROFILES if p[0] in ("gold", "archer", "assassin")]
+PROFILE_MAP: dict[str, tuple[str, str, str]] = {k: (lbl, path, col) for k, lbl, path, col in ALL_PROFILES}
 
 MOBBER_CAPTURE_CATEGORIES: list[tuple[str, str]] = [
     ("W1_mobs", "Giant Minotaur normal/hijau/merah (luar & tengah)"),
@@ -270,7 +272,13 @@ class StudioApp:
         self.lbl_badge.configure(text=self._profile_badge(), fg=self.accent)
         self.tab_rule.configure(bg=self.accent)
         self.banner.configure(highlightbackground=self.accent)
-        self.btn_repair.configure(fg=self.accent, highlightbackground=self.accent)
+        maint_on = bool(self.cfg.maintenance.get("enabled", True))
+        self.btn_repair.configure(
+            text="REPAIR F7" if maint_on else "REPAIR OFF",
+            fg=self.accent if maint_on else MUTED,
+            highlightbackground=self.accent if maint_on else "#2d303c",
+            state="normal" if maint_on else "disabled",
+        )
         for b in (self.btn_start, self.btn_pause, self.btn_stop):
             b.configure(highlightbackground=self.accent)
         self.cap_top.configure(highlightbackground=self.accent)
@@ -281,7 +289,7 @@ class StudioApp:
         self._update_capture_labels()
         self.hist_text.tag_configure("head", foreground=self.accent)
         self.mini.configure(highlightbackground=self.accent)
-        self.mini_repair_btn.configure(fg=self.accent)
+        self.mini_repair_btn.configure(fg=self.accent if maint_on else MUTED, state="normal" if maint_on else "disabled")
         for k, lb in self.tab_labels.items():
             is_active = (
                 (k == "deck" and self.deck.winfo_ismapped())
@@ -734,6 +742,8 @@ class StudioApp:
         c.delete("all")
         if self.is_drill:
             steps = ("Recall /kill", "Walk Merchant", "Repair All", "Teleport", "Drill Spot")
+        elif self.is_assassin:
+            steps = ("Weather 11", "Buff 2m 678", "Drift +-60", "DK > Elepan", "<50% Heal")
         elif self.is_archer:
             steps = ("Weather 50", "Buff 2m 678", "Drift +-40", "DK > Elepan", "<50% Heal")
         else:
@@ -780,8 +790,12 @@ class StudioApp:
         self.tiles["coords"].configure(text=f"{snap.coords[0]},{snap.coords[1]}" if (alive and snap.coords) else "--")
         kills_txt = f"{snap.kills}" + (f" ({snap.kills_per_hour:.0f}/h)" if snap.kills_per_hour else "")
         self.tiles["kills"].configure(text=kills_txt if alive else "--")
-        timer = fmt_hms(snap.maint_in_min) + (" R" if snap.backoff_active else "")
-        self.tiles["timer"].configure(text=timer if alive else "--")
+        maint_on = bool(self.cfg.maintenance.get("enabled", True))
+        if maint_on:
+            timer = fmt_hms(snap.maint_in_min) + (" R" if snap.backoff_active else "")
+            self.tiles["timer"].configure(text=timer if alive else "--", fg=TEXT)
+        else:
+            self.tiles["timer"].configure(text="OFF", fg=MUTED)
         pk_ok = snap.pk_deaths < snap.pk_max
         self.tiles["pk"].configure(text=f"{snap.pk_deaths}/{snap.pk_max}" if alive else "--", fg=GREEN if pk_ok else RED)
 
@@ -794,7 +808,8 @@ class StudioApp:
         if alive:
             self.mini_cap_btns.pack_forget()
             self.mini_run_btns.pack(side="right")
-            self.mini_lbl.configure(text=f"{'PAUSE' if snap.paused else snap.state[:12]} K:{snap.kills} R:{int(snap.maint_in_min)}m")
+            r_tag = f"R:{int(snap.maint_in_min)}m" if maint_on else "R:OFF"
+            self.mini_lbl.configure(text=f"{'PAUSE' if snap.paused else snap.state[:12]} K:{snap.kills} {r_tag}")
         else:
             self.mini_run_btns.pack_forget()
             self.mini_cap_btns.pack(side="right")

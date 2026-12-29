@@ -62,6 +62,11 @@ class BotHFSM:
         self._em_heal_retry_used: bool = False
         self._low_hp_streak: int = 0
         self.total_heals: int = 0
+        self._last_wake_click_ts: float = -999.0
+        self._wake_clicks_sent: int = 0
+        self._wake_check_tap_pending: bool = False
+        self._wake_origin_coords: Point2D | None = None
+        self._wake_cooldown_until: float = 0.0
         self.paused: bool = False
 
     def _reset_loop_watchdog(self, coords: Point2D | None, now: float) -> None:
@@ -113,6 +118,50 @@ class BotHFSM:
             self.transition(BotState.RECALL_SUICIDE_KILL, now, "anti_loop_2m_recall")
             return self._set_auto_loot_e(False, "stop_e_anti_loop_kill") + self.nav.release_walk("stop_w_anti_loop")
         return None
+
+    def _step_stuck_wake_in_city_or_travel(
+        self,
+        frame: PerceptionFrame,
+        now: float,
+        coords: Point2D | None,
+    ) -> list[ActionIntent] | None:
+        """Double-click center + tap W if stuck at 0.0u move (e.g., dead in city) instead of ESC mode-flip loops."""
+        is_real = coords is not None and not (frame.coords and frame.coords.is_predicted)
+        if is_real and coords is not None and self._wake_origin_coords is not None:
+            if self._wake_origin_coords.distance_to(coords) >= 2.0:
+                self._wake_clicks_sent = 0
+                self._wake_check_tap_pending = False
+                self._wake_origin_coords = None
+                self._wake_cooldown_until = 0.0
+                self.nav.stuck_zero_move_wake_needed = False
+        if not self.nav.stuck_zero_move_wake_needed or frame.has_open_ui_window() or now < self._wake_cooldown_until:
+            return None
+        if self._wake_check_tap_pending and (now - self._last_wake_click_ts) >= 0.85:
+            self._wake_check_tap_pending = False
+            return [TapKeyIntent(key="w", hold_ms=180, reason="stuck_wake_tap_w")]
+        max_clicks = max(1, int(self.cfg.navigation.get("dead_wake_double_click_max", 3)))
+        if (now - self._last_wake_click_ts) >= 2.0:
+            if self._wake_clicks_sent >= max_clicks:
+                self._wake_clicks_sent = 0
+                self._wake_check_tap_pending = False
+                self._wake_origin_coords = None
+                self.nav.stuck_zero_move_wake_needed = False
+                self._wake_cooldown_until = now + 8.0
+                return None
+            if is_real and coords is not None and self._wake_origin_coords is None:
+                self._wake_origin_coords = coords
+            self._last_wake_click_ts = now
+            self._wake_clicks_sent += 1
+            self._wake_check_tap_pending = True
+            return self.nav.release_walk("stop_w_before_wake") + [
+                DoubleClickIntent(
+                    x=self.cfg.screen_width // 2,
+                    y=self.cfg.screen_height // 2,
+                    hold_ms=75,
+                    reason="dead_double_left_click_respawn",
+                )
+            ]
+        return []
 
     def notify_inputs_released(self, now: float) -> None:
         """Synchronize Python flags after external RELEASE_ALL (F9 pause, focus loss, black screen, or AHK respawn)."""
@@ -616,6 +665,9 @@ class BotHFSM:
             return []
 
         if self.state == BotState.MAINTENANCE_WALK_MERCHANT:
+            wake_acts = self._step_stuck_wake_in_city_or_travel(frame, now, coords)
+            if wake_acts is not None:
+                return wake_acts
             if (now - self.state_entered_ts) >= 75.0:
                 self.arm_maintenance_backoff(now)
                 stop = self.nav.release_walk("merchant_walk_timeout_abort")
@@ -696,6 +748,9 @@ class BotHFSM:
             return intents
 
         if self.state == BotState.TRAVEL_WASD_TO_SPOT:
+            wake_acts = self._step_stuck_wake_in_city_or_travel(frame, now, coords)
+            if wake_acts is not None:
+                return wake_acts
             mode_intents = self.nav.ensure_mode("keyboard", now, frame)
             if mode_intents or not self.nav.is_mode_ready("keyboard", now, frame):
                 return mode_intents
@@ -724,6 +779,9 @@ class BotHFSM:
             em_acts = self._step_farming_emergency_heal(frame, now, [], release_walk_when_active=True)
             if em_acts is not None:
                 return em_acts
+            wake_acts = self._step_stuck_wake_in_city_or_travel(frame, now, coords)
+            if wake_acts is not None:
+                return wake_acts
             leash_return_r = float(self.cfg.navigation.get("leash_return_radius", 25.0))
             resume_mob_r = float(self.cfg.navigation.get("leash_monster_resume_radius", 50.0))
             if coords is not None:

@@ -482,7 +482,35 @@ class PerceptionPipeline:
                                 if int((navy.sum(axis=0) >= 1).sum()) < 24:
                                     return None
                         cyan_ratio = cand
-        return cyan_ratio
+        if cyan_ratio is not None:
+            return cyan_ratio
+
+        # 3. Verified empty bottom-left HP bar (0.0 = dead) ONLY when HUD panel border + bright white '0 / ...' digits exist
+        for rx1, ry1, rx2, ry2 in red_rois:
+            if fh < ry2 or fw < rx2 or ry1 < 2 or ry2 + 2 > fh:
+                continue
+            rroi = bgr[ry1:ry2, rx1:rx2]
+            if rroi.shape[0] < 12 or rroi.shape[1] < 80:
+                continue
+            rb = rroi[:, :, 0].astype(np.int16)
+            rg = rroi[:, :, 1].astype(np.int16)
+            rr = rroi[:, :, 2].astype(np.int16)
+            if int(((rr > 120) & (rg < 80) & (rb < 80)).sum()) >= 6:
+                continue
+            interior = rroi[3:14, 4:78]
+            dark_frac = float((interior.max(axis=2) <= 55).mean()) if interior.size else 0.0
+            if dark_frac < 0.85:
+                continue
+            # Require real white HP readout glyphs ('0 / max') inside the bar region AND warm gold HUD border above/below
+            white_px = int(((rr > 165) & (rg > 165) & (rb > 165)).sum())
+            border = np.vstack([bgr[ry1 - 2 : ry1, rx1:rx2], bgr[ry2 : ry2 + 2, rx1:rx2]])
+            b_b = border[:, :, 0].astype(np.int16)
+            b_g = border[:, :, 1].astype(np.int16)
+            b_r = border[:, :, 2].astype(np.int16)
+            gold_px = int(((b_r > 75) & (b_g > 55) & (b_b < 70)).sum())
+            if white_px >= 14 and gold_px >= 25:
+                return 0.0
+        return None
 
     def analyze_archer_signals(
         self,

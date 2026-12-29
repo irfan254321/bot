@@ -6,7 +6,14 @@ from ryl_ai_bot.archer.combat_archer import ArcherCombatController, ArcherPhase
 from ryl_ai_bot.brain.hfsm import BotHFSM
 from ryl_ai_bot.config import BotConfig
 from ryl_ai_bot.db.database import BotDatabase
-from ryl_ai_bot.input.intents import ActionIntent, ChatCommandIntent, ClickIntent, KeySequenceIntent, TapKeyIntent
+from ryl_ai_bot.input.intents import (
+    ActionIntent,
+    ChatCommandIntent,
+    ClickIntent,
+    DoubleClickIntent,
+    KeySequenceIntent,
+    TapKeyIntent,
+)
 from ryl_ai_bot.models import BotState, PerceptionFrame, Point2D
 
 
@@ -25,9 +32,95 @@ class ArcherHFSM(BotHFSM):
         self._pending_emergency_heal_ts: float | None = None
         self._em_heal_retry_used: bool = False
         self._low_hp_streak: int = 0
+        self._zero_hp_streak: int = 0
+        self._wake_clicks_sent: int = 0
+        self._last_wake_click_ts: float = -999.0
+        self._wake_check_tap_pending: bool = False
+        self._wake_origin_coords: Point2D | None = None
+        self._wake_cooldown_until: float = 0.0
         self._drift_streak: int = 0
         self.total_buffs: int = 0
         self.total_heals: int = 0
+
+    def notify_inputs_released(self, now: float) -> None:
+        super().notify_inputs_released(now)
+        self._drift_streak = 0
+
+    def transition(self, new_state: BotState, now: float, reason: str = "") -> None:
+        if new_state != self.state:
+            self._drift_streak = 0
+        super().transition(new_state, now, reason)
+
+    def _reset_wake_state(self) -> None:
+        self._wake_clicks_sent = 0
+        self._wake_check_tap_pending = False
+        self._wake_origin_coords = None
+        self._wake_cooldown_until = 0.0
+        self.nav.stuck_zero_move_wake_needed = False
+
+    def _step_zero_move_or_dead_wakeup(
+        self,
+        frame: PerceptionFrame,
+        now: float,
+        coords: Point2D | None,
+        is_real_coord: bool,
+        stop_prefix: list[ActionIntent],
+        stop_e_on_wake: bool = False,
+    ) -> list[ActionIntent] | None:
+        """Stand up from death in town/field via center DoubleClick + WASD W tap (zero ESC mode-flip loops)."""
+        if is_real_coord and coords is not None and self._wake_origin_coords is not None:
+            if self._wake_origin_coords.distance_to(coords) >= 2.0:
+                self._reset_wake_state()
+
+        if frame.self_hp_ratio is not None and frame.self_hp_ratio == 0.0:
+            self._zero_hp_streak += 1
+        else:
+            self._zero_hp_streak = 0
+            if frame.self_hp_ratio is not None and frame.self_hp_ratio > 0.10 and not self.nav.stuck_zero_move_wake_needed:
+                self._wake_clicks_sent = 0
+                self._wake_check_tap_pending = False
+                self._wake_origin_coords = None
+
+        need_wake = self.nav.stuck_zero_move_wake_needed or self._zero_hp_streak >= 3
+        if not need_wake or frame.has_open_ui_window():
+            return None
+        if now < self._wake_cooldown_until:
+            return None
+
+        prefix = "assassin" if self.cfg.is_assassin_mode else "archer"
+        full_prefix = list(stop_prefix) + (self._set_auto_loot_e(False, f"{prefix}_stop_e_wake") if stop_e_on_wake else [])
+        if self._wake_check_tap_pending and (now - self._last_wake_click_ts) >= 0.85:
+            self._wake_check_tap_pending = False
+            return full_prefix + [TapKeyIntent(key="w", hold_ms=180, reason=f"{prefix}_wake_tap_w")]
+
+        max_clicks = max(1, int(self.cfg.navigation.get("dead_wake_double_click_max", 3)))
+        if (now - self._last_wake_click_ts) >= 2.0:
+            if self._wake_clicks_sent >= max_clicks:
+                self._wake_clicks_sent = 0
+                self._wake_check_tap_pending = False
+                self._wake_origin_coords = None
+                self.nav.stuck_zero_move_wake_needed = False
+                self._wake_cooldown_until = now + 8.0
+                return None
+            if is_real_coord and coords is not None and self._wake_origin_coords is None:
+                self._wake_origin_coords = coords
+            self._last_wake_click_ts = now
+            self._wake_clicks_sent += 1
+            self._wake_check_tap_pending = True
+            self.combat._release_lock(now, ignore_sec=0.0, clear_evade_pause=True)
+            return (
+                full_prefix
+                + self.nav.release_walk(f"{prefix}_stop_w_before_wake")
+                + [
+                    DoubleClickIntent(
+                        x=self.cfg.screen_width // 2,
+                        y=self.cfg.screen_height // 2,
+                        hold_ms=75,
+                        reason="dead_double_left_click_respawn",
+                    )
+                ]
+            )
+        return full_prefix
 
     def _maintenance_due(self, frame: PerceptionFrame) -> tuple[bool, str]:
         # Stage A focuses purely on kill loop; town repair route will be wired in Stage 2
@@ -207,6 +300,12 @@ class ArcherHFSM(BotHFSM):
 
         if self.state == BotState.TRAVEL_WASD_TO_SPOT:
             stop_e = self._set_auto_loot_e(False, "archer_stop_e_travel")
+            wake_acts = self._step_zero_move_or_dead_wakeup(frame, now, coords, is_real_coord, stop_e)
+            if wake_acts is not None:
+                return wake_acts
+            em_acts = self._step_emergency_heal(frame, now, stop_e, allow_relock=False, release_walk_when_active=True)
+            if em_acts is not None:
+                return em_acts
             radius = float(self.cfg.navigation.get("travel_arrival_radius", 8.0))
             if is_real_coord and coords is not None and coords.distance_to(self._spot_center()) <= radius:
                 stop_w = self.nav.release_walk("archer_arrived_spot_center")
@@ -239,6 +338,9 @@ class ArcherHFSM(BotHFSM):
         # Drift return via Keyboard Mode WASD back to (880, 2671) whenever |dx| > 40 or |dy| > 40
         if self.state == BotState.LEASH_RETURN_WASD:
             stop_e = self._set_auto_loot_e(False, "archer_stop_e_return")
+            wake_acts = self._step_zero_move_or_dead_wakeup(frame, now, coords, is_real_coord, stop_e)
+            if wake_acts is not None:
+                return wake_acts
             # NEVER call self.nav.release_walk() eagerly here — wiping _holding_w / _heading_anchor_pos blinds compass & makes W run straight forever!
             em_acts = self._step_emergency_heal(frame, now, stop_e, allow_relock=False, release_walk_when_active=True)
             if em_acts is not None:
@@ -247,7 +349,7 @@ class ArcherHFSM(BotHFSM):
             anchor = self._spot_center()
             if is_real_coord and coords is not None and coords.distance_to(anchor) <= arrival_r:
                 stop_w = self.nav.release_walk("archer_returned_to_anchor")
-                self._pending_emergency_heal_ts = None
+                # Preserve _pending_emergency_heal_ts so FARM_MOUSE finishes queued vanish+heal!
                 self.transition(BotState.FARM_MOUSE, now, "archer_anchor_reached")
                 return stop_e + stop_w
 
@@ -264,6 +366,16 @@ class ArcherHFSM(BotHFSM):
         # Active Solo Kill State (Mouse Mode, passive E macro only — zero loot walking/picking, 0% Anti-KS)
         if self.state == BotState.FARM_MOUSE:
             auto_e_on = bool(self.cfg.archer.get("auto_press_e", False))
+            wake_acts = self._step_zero_move_or_dead_wakeup(
+                frame,
+                now,
+                coords,
+                is_real_coord,
+                [],
+                stop_e_on_wake=True,
+            )
+            if wake_acts is not None:
+                return wake_acts
             if is_real_coord and coords is not None and self._is_drifted(coords):
                 self._drift_streak += 1
                 if self._drift_streak >= 2:

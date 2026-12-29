@@ -46,6 +46,10 @@ maintenance:
 navigation:
   require_teleport_from_city: false
   force_keyboard_wasd_on_boot: false
+  use_wasd_to_enter_keyboard: true
+  dead_wake_double_click_max: 3
+  esc_reprobe_max: 2
+  esc_reprobe_backoff_sec: 15.0
   lock_keyboard_mode: false
   auto_anchor_on_boot: false
   city_spawn: [1080.0, 2633.0]

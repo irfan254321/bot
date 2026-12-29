@@ -50,6 +50,10 @@ class NavigationController:
         self._unverified_yaw_steps: int = 0
         self._pre_turn_heading_deg: float | None = None
         self._non_rotating_streak: int = 0
+        self.stuck_zero_move_wake_needed: bool = False
+        self._esc_blind_failures: int = 0
+        self._esc_reprobe_count: int = 0
+        self._esc_backoff_until: float = 0.0
         self.travel_wp_index: int = 0
 
     @property
@@ -123,6 +127,8 @@ class NavigationController:
                 self._unsolicited_banner_mode = None
                 self._unsolicited_banner_streak = 0
                 self._non_rotating_streak = 0
+                self._esc_blind_failures = 0
+                self._esc_backoff_until = 0.0
             elif (
                 not self._holding_w
                 and detected_mode != self.known_interface_mode
@@ -137,6 +143,8 @@ class NavigationController:
                     self.known_interface_mode = detected_mode
                     self._unsolicited_banner_mode = None
                     self._unsolicited_banner_streak = 0
+                    self._esc_blind_failures = 0
+                    self._esc_backoff_until = 0.0
             else:
                 self._unsolicited_banner_mode = None
                 self._unsolicited_banner_streak = 0
@@ -144,9 +152,13 @@ class NavigationController:
             self._unsolicited_banner_mode = None
             self._unsolicited_banner_streak = 0
             if self.awaiting_mode_banner_until > 0.0 and frame.timestamp >= self.awaiting_mode_banner_until:
-                if self._pending_mode_after_esc is not None:
+                self._esc_blind_failures += 1
+                max_backoff = float(self.cfg.navigation.get("esc_reprobe_backoff_sec", 15.0))
+                backoff = 6.0 if self._esc_blind_failures == 1 else max_backoff
+                self._esc_backoff_until = max(self._esc_backoff_until, frame.timestamp + backoff)
+                if self._pending_mode_after_esc is not None and self._esc_blind_failures == 1:
                     self.known_interface_mode = self._pending_mode_after_esc
-                    self._pending_mode_after_esc = None
+                self._pending_mode_after_esc = None
                 self.awaiting_mode_banner_until = 0.0
 
         if frame.coords is None or frame.coords.is_predicted:
@@ -202,6 +214,18 @@ class NavigationController:
             self.awaiting_mode_banner_until = 0.0
             return [TapKeyIntent(key="w", hold_ms=110, reason="boot_wasd_ensure_keyboard")]
 
+        if (
+            target_mode == "keyboard"
+            and self.known_interface_mode is None
+            and bool(self.cfg.navigation.get("use_wasd_to_enter_keyboard", False))
+            and (frame is None or not frame.has_open_ui_window())
+        ):
+            # Enter Keyboard Mode via WASD tap instead of blind ESC (never accidentally flips Keyboard -> Mouse!)
+            self.known_interface_mode = "keyboard"
+            self._pending_mode_after_esc = None
+            self.awaiting_mode_banner_until = 0.0
+            return [TapKeyIntent(key="w", hold_ms=120, reason="wasd_enter_keyboard")]
+
         if frame is not None and frame.has_open_ui_window():
             if target_mode == "mouse" and self.known_interface_mode is None:
                 return []
@@ -213,7 +237,7 @@ class NavigationController:
                 ]
             return []
 
-        if now < self.awaiting_mode_banner_until:
+        if now < self.awaiting_mode_banner_until or now < self._esc_backoff_until:
             return []
 
         if self._pending_mode_after_esc is not None:
@@ -223,15 +247,21 @@ class NavigationController:
                 return []
 
         if (now - self._last_mode_toggle_ts) >= 2.40:
-            self._last_mode_toggle_ts = now
-            self.awaiting_mode_banner_until = now + 2.20
-            prefix = self.release_walk("stop_walk_for_mode_switch")
+            max_reprobe = max(1, int(self.cfg.navigation.get("esc_reprobe_max", 2)))
+            backoff_sec = float(self.cfg.navigation.get("esc_reprobe_backoff_sec", 15.0))
             if self.known_interface_mode is None:
+                self._esc_reprobe_count += 1
+                if self._esc_reprobe_count > max_reprobe:
+                    self._esc_backoff_until = now + backoff_sec
+                    return []
                 self._pending_mode_after_esc = None
                 reason = "probe_mode_esc"
             else:
                 self._pending_mode_after_esc = target_mode
                 reason = f"switch_to_{target_mode}"
+            self._last_mode_toggle_ts = now
+            self.awaiting_mode_banner_until = now + 2.20
+            prefix = self.release_walk("stop_walk_for_mode_switch")
             return prefix + [TapKeyIntent(key="esc", hold_ms=55, reason=reason)]
         return []
 
@@ -332,12 +362,13 @@ class NavigationController:
         if dist <= arrival_radius:
             return (self.release_walk(f"arrived_{target_name}"), True)
 
-        # Closed-loop guard: preserve Keyboard Mode when locked so travel never halts for fake mode reprobes!
+        # Closed-loop guard: never wipe known_interface_mode (blind ESC flips Keyboard -> Mouse endlessly on dead bodies!).
         keep_kb = bool(self.cfg.navigation.get("lock_keyboard_mode", False))
         if self._non_rotating_streak >= 2:
             self._non_rotating_streak = 0
-            stop = self.release_walk("non_rotating_mode_desync_reprobe")
-            self.invalidate_after_respawn(now, settle_sec=0.15 if keep_kb else 0.25, preserve_mode=keep_kb)
+            self.stuck_zero_move_wake_needed = True
+            stop = self.release_walk("non_rotating_zero_move_wake")
+            self.invalidate_after_respawn(now, settle_sec=0.15 if keep_kb else 0.25, preserve_mode=True)
             return (stop, False)
 
         intents: list[ActionIntent] = []
@@ -383,17 +414,23 @@ class NavigationController:
             self._stuck_anchor_ts = now
             self._unstick_count = 0
             self._zero_move_origin = coords
+            self.stuck_zero_move_wake_needed = False
+            self._esc_reprobe_count = 0
+            self._esc_blind_failures = 0
+            self._esc_backoff_until = 0.0
         elif self._holding_w and self._stuck_anchor_pos is not None and (now - self._stuck_anchor_ts) >= stuck_timeout:
             self._stuck_anchor_ts = now
             self._unstick_count += 1
-            # Only suspect mode-desync if total displacement is near-zero (<1.0u) AND we already tried >=3 unstick stages
-            # outside city (or >=5 stages in city after backing up S!)
+            # Zero total displacement after unstick stages (dead in town or wedged): request double-click wake-up
+            # and keep known_interface_mode intact (never wipe mode -> ESC Keyboard <-> Mouse infinite loop!).
             desync_stage = 5 if in_city else 3
             if self._unstick_count >= desync_stage and (
                 self._zero_move_origin is None or self._zero_move_origin.distance_to(coords) < 1.0
             ):
-                stop = self.release_walk("zero_move_mode_desync_reprobe")
-                self.invalidate_after_respawn(now, settle_sec=0.20 if keep_kb else 0.35, preserve_mode=keep_kb)
+                self._unstick_count = 0
+                self.stuck_zero_move_wake_needed = True
+                stop = self.release_walk("zero_move_wake_requested")
+                self.invalidate_after_respawn(now, settle_sec=0.20 if keep_kb else 0.35, preserve_mode=True)
                 return (stop, False)
 
             stage = ((self._unstick_count - 1) % 4) + 1

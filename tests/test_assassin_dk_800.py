@@ -38,6 +38,10 @@ def test_assassin_config_defaults_and_model_load():
     assert cfg.maintenance["enabled"] is False
     assert cfg.navigation["require_teleport_from_city"] is False
     assert cfg.navigation["auto_anchor_on_boot"] is False
+    assert cfg.navigation["use_wasd_to_enter_keyboard"] is True
+    assert cfg.navigation["dead_wake_double_click_max"] == 3
+    assert cfg.navigation["esc_reprobe_max"] == 2
+    assert cfg.navigation["esc_reprobe_backoff_sec"] == 15.0
     assert cfg.navigation["spot_center"] == [1304.0, 2860.0]
     assert cfg.navigation["max_axis_drift"] == 60.0
     assert len(cfg.travel_waypoints) == 8
@@ -353,6 +357,84 @@ def test_assassin_emergency_heal_234_buff_678_and_red_hp_roi(tmp_path: Path):
         db.close()
 
 
+def test_dead_in_town_zero_move_wakes_with_double_click_no_esc_loop(tmp_path: Path):
+    from ryl_ai_bot.input.intents import DoubleClickIntent, HoldKeyIntent
+
+    cfg = load_config("config/assassin_dk_800x600.yaml")
+    pipe = PerceptionPipeline(cfg)
+
+    # 1. Synthetic empty HP bar with gold HUD border + white '0 / 6195' glyphs -> returns 0.0 (NOT None!)
+    dead_img = np.zeros((600, 800, 3), dtype=np.uint8)
+    dead_img[531:533, 16:104] = (30, 120, 140)   # top warm gold border
+    dead_img[551:553, 16:104] = (30, 120, 140)   # bottom warm gold border
+    dead_img[535:548, 18:99] = (18, 18, 18)     # empty dark HP track
+    dead_img[538:544, 24:30] = (230, 230, 230)  # white '0 / ...' digits (36px)
+    assert pipe.read_archer_self_hp_ratio(dead_img) == 0.0
+    # Unbordered black frame still returns None (never falsely declares loading screen dead!)
+    assert pipe.read_archer_self_hp_ratio(np.zeros((600, 800, 3), dtype=np.uint8)) is None
+
+    db = BotDatabase(tmp_path / "sin_dead_town.sqlite3")
+    try:
+        engine = BotRuntimeEngine(cfg=cfg, db=db, live=False)
+        hfsm = engine.hfsm
+        assert isinstance(hfsm, ArcherHFSM)
+
+        # Boot dead in Caernarvon city (1080, 2633) with unknown mode: MUST tap W (NOT blind ESC!)
+        hfsm.step(PerceptionFrame(timestamp=1.0, coords=CoordReading(1080, 2633, 0.99), mean_luma=75.0))
+        assert hfsm.state == BotState.TRAVEL_WASD_TO_SPOT
+        acts_enter = hfsm.step(PerceptionFrame(timestamp=1.2, coords=CoordReading(1080, 2633, 0.99), mean_luma=75.0))
+        assert any(isinstance(a, TapKeyIntent) and a.key == "w" and a.reason == "wasd_enter_keyboard" for a in acts_enter)
+        assert not any(isinstance(a, TapKeyIntent) and a.key == "esc" for a in acts_enter)
+        assert hfsm.nav.known_interface_mode == "keyboard"
+
+        # Stay completely motionless (dead) across 5 unstick stages -> MUST double-click (400,300) + tap W, ZERO ESC!
+        all_acts = []
+        t = 1.5
+        for _ in range(16):
+            all_acts.extend(hfsm.step(PerceptionFrame(timestamp=t, coords=CoordReading(1080, 2633, 0.99), mean_luma=75.0)))
+            t += 2.1
+        assert not any(isinstance(a, TapKeyIntent) and a.key == "esc" for a in all_acts)
+        assert any(isinstance(a, DoubleClickIntent) and a.x == 400 and a.y == 300 and a.reason == "dead_double_left_click_respawn" for a in all_acts)
+        assert any(isinstance(a, TapKeyIntent) and a.key == "w" and a.reason == "assassin_wake_tap_w" for a in all_acts)
+        assert hfsm.nav.known_interface_mode == "keyboard"
+
+        # Once revived and moving >= 2.0u, wake flag clears cleanly
+        hfsm.step(PerceptionFrame(timestamp=t + 0.5, coords=CoordReading(1076, 2638, 0.99), mean_luma=75.0))
+        assert hfsm.nav.stuck_zero_move_wake_needed is False
+
+        # Blind ESC reprobe backoff (never loops every 2.4s if banner never appears!)
+        cfg_gold = load_config("config/bot_800x600.yaml")
+        hfsm_g = BotHFSM(cfg_gold, db)
+        e1 = hfsm_g.nav.ensure_mode("keyboard", 10.0)
+        assert any(isinstance(a, TapKeyIntent) and a.key == "esc" for a in e1)
+        hfsm_g.nav.observe_frame(PerceptionFrame(timestamp=12.5))  # 1st banner miss -> 6s backoff
+        assert hfsm_g.nav.ensure_mode("keyboard", 15.0) == []
+        e2 = hfsm_g.nav.ensure_mode("keyboard", 19.0)
+        assert any(isinstance(a, TapKeyIntent) and a.key == "esc" for a in e2)
+        hfsm_g.nav.observe_frame(PerceptionFrame(timestamp=21.5))  # 2nd banner miss -> 15s backoff
+        assert hfsm_g.nav.ensure_mode("keyboard", 26.0) == []
+        assert hfsm_g.nav.ensure_mode("keyboard", 30.0) == []
+        # GOLD dead inside city_box wakes with DoubleClick instead of ESC loop!
+        hfsm_g.transition(BotState.MAINTENANCE_WALK_MERCHANT, 40.0)
+        hfsm_g.nav.known_interface_mode = "keyboard"
+        hfsm_g.nav.stuck_zero_move_wake_needed = True
+        g_wake = hfsm_g.step(PerceptionFrame(timestamp=40.5, coords=CoordReading(1080, 2633, 0.99)))
+        assert any(isinstance(a, DoubleClickIntent) and a.reason == "dead_double_left_click_respawn" for a in g_wake)
+        assert not any(isinstance(a, TapKeyIntent) and a.key == "esc" for a in g_wake)
+
+        # Archer/SIN LEASH_RETURN_WASD reaching anchor preserves _pending_emergency_heal_ts until heal fires!
+        hfsm.transition(BotState.LEASH_RETURN_WASD, 50.0)
+        hfsm._pending_emergency_heal_ts = 50.2
+        hfsm.step(PerceptionFrame(timestamp=50.1, coords=CoordReading(1304, 2860, 0.99), mean_luma=75.0))
+        assert hfsm._pending_emergency_heal_ts == 50.2
+        acts_em = hfsm.step(PerceptionFrame(timestamp=50.3, coords=CoordReading(1304, 2860, 0.99), mean_luma=75.0))
+        assert any(isinstance(a, KeySequenceIntent) and a.reason == "assassin_emergency_heal" for a in acts_em)
+        hfsm.step(PerceptionFrame(timestamp=50.4, coords=CoordReading(1304, 2860, 0.99), mean_luma=75.0))
+        assert hfsm.state == BotState.FARM_MOUSE
+    finally:
+        db.close()
+
+
 def test_ui_assassin_profile_tab_violet_accent(tmp_path: Path):
     tk = pytest.importorskip("tkinter")
     from ryl_ai_bot.ui import studio
@@ -368,6 +450,8 @@ def test_ui_assassin_profile_tab_violet_accent(tmp_path: Path):
         assert app.is_assassin is True and app.accent == studio.VIOLET
         assert "SIN" in app.root.title()
         assert app._profile_badge() == "SIN 0% E / AKS"
-        assert list(app.profile_btns.keys()) == ["gold", "archer", "assassin", "mobber", "drill"]
+        assert list(app.profile_btns.keys()) == ["gold", "archer", "assassin"]
+        assert str(app.btn_repair["state"]) == "disabled"
+        assert app.btn_repair["text"] == "REPAIR OFF"
     finally:
         app.on_close()
