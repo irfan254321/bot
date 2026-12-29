@@ -354,6 +354,26 @@ class BotHFSM:
         )
         return not standing_self
 
+    def _next_state_after_city_maintenance(
+        self,
+        now: float,
+        reason: str,
+        coords: Point2D | None = None,
+    ) -> None:
+        """Route to Addon Keep teleporter when required (GOLD 800), else walk overland back to spot (ARCHER/SIN)."""
+        if bool(self.cfg.navigation.get("require_teleport_from_city", True)):
+            self.transition(BotState.TELEPORT_ADDON_KEEP, now, reason)
+            return
+        self.nav.heading_deg = None
+        self._weather_pending_after_travel = True
+        self.transition(BotState.TRAVEL_WASD_TO_SPOT, now, f"{reason}_walk_overland")
+        if coords is not None and self.cfg.travel_waypoints:
+            if self.cfg.is_archer_mode:
+                self.nav.travel_wp_index = self.nav.select_forward_travel_wp_index(coords, self.cfg.travel_waypoints)
+            else:
+                # SIN 800 exits cleanly through caernarvon_north_gate (wp 0) when walking out from merchant plaza
+                self.nav.travel_wp_index = 0
+
     def _route_outside_city_after_calib_or_recover(self, coords: Point2D, now: float, reason_prefix: str) -> None:
         hard_leash_r = float(self.cfg.navigation.get("hard_leash_radius", 145.0))
         if self.nav.is_in_city(coords):
@@ -671,7 +691,7 @@ class BotHFSM:
             if (now - self.state_entered_ts) >= 75.0:
                 self.arm_maintenance_backoff(now)
                 stop = self.nav.release_walk("merchant_walk_timeout_abort")
-                self.transition(BotState.TELEPORT_ADDON_KEEP, now, "merchant_walk_timeout_to_teleporter")
+                self._next_state_after_city_maintenance(now, "merchant_walk_timeout_to_teleporter", coords=coords)
                 return stop
             mode_intents = self.nav.ensure_mode("keyboard", now, frame)
             if mode_intents or not self.nav.is_mode_ready("keyboard", now, frame):
@@ -693,7 +713,7 @@ class BotHFSM:
             if self.maint.need_abort_to_teleporter:
                 self.maint.need_abort_to_teleporter = False
                 self.arm_maintenance_backoff(now)
-                self.transition(BotState.TELEPORT_ADDON_KEEP, now, "abort_merchant_to_teleporter")
+                self._next_state_after_city_maintenance(now, "abort_merchant_to_teleporter", coords=coords)
                 return intents
             if opened:
                 self.transition(BotState.MAINTENANCE_REPAIR_ALL, now, "merchant_shop_opened")
@@ -718,7 +738,7 @@ class BotHFSM:
                 if self.cfg.buy_gold_enabled and repair_ok:
                     self.transition(BotState.MAINTENANCE_BUY_GOLD_1B, now, "repair_done_check_gold")
                 else:
-                    self.transition(BotState.TELEPORT_ADDON_KEEP, now, "repair_done_go_teleport")
+                    self._next_state_after_city_maintenance(now, "repair_done_go_teleport", coords=coords)
             return intents
 
         if self.state == BotState.MAINTENANCE_BUY_GOLD_1B:
@@ -736,7 +756,7 @@ class BotHFSM:
                     self.maintenance_backoff_until = 0.0
                 else:
                     self.arm_maintenance_backoff(now)
-                self.transition(BotState.TELEPORT_ADDON_KEEP, now, "maintenance_finished")
+                self._next_state_after_city_maintenance(now, "maintenance_finished", coords=coords)
             return intents
 
         if self.state == BotState.TELEPORT_ADDON_KEEP:

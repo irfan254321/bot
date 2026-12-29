@@ -49,6 +49,11 @@ class ArcherHFSM(BotHFSM):
     def transition(self, new_state: BotState, now: float, reason: str = "") -> None:
         if new_state != self.state:
             self._drift_streak = 0
+        if new_state in (BotState.RECALL_SUICIDE_KILL, BotState.MAINTENANCE_WALK_MERCHANT):
+            # Dying in /kill clears buffs & weather; re-apply cleanly on return to spot!
+            self.last_buff_ts = -999.0
+            self._pending_emergency_heal_ts = None
+            self._weather_pending_after_travel = True
         super().transition(new_state, now, reason)
 
     def _reset_wake_state(self) -> None:
@@ -284,6 +289,38 @@ class ArcherHFSM(BotHFSM):
         coords = Point2D(frame.coords.x, frame.coords.y) if frame.coords is not None else None
         is_real_coord = frame.coords is not None and not frame.coords.is_predicted
 
+        # Global F7 "Recall + Repair Now" interrupt (active only when maintenance.enabled=true)
+        if (
+            bool(self.cfg.maintenance.get("enabled", False))
+            and self.force_maintenance_requested
+            and self.state not in (BotState.RECALL_SUICIDE_KILL, BotState.DEAD_RESPAWN)
+        ):
+            self.maintenance_backoff_until = 0.0
+            if self.state in (
+                BotState.MAINTENANCE_WALK_MERCHANT,
+                BotState.MAINTENANCE_OPEN_MERCHANT,
+                BotState.MAINTENANCE_REPAIR_ALL,
+                BotState.MAINTENANCE_BUY_GOLD_1B,
+            ):
+                self.force_maintenance_requested = False
+            elif self.nav.is_in_city(coords) or self.state in (BotState.TOWN_DECIDER, BotState.PK_COOLDOWN_10M):
+                cleanup = self._set_auto_loot_e(False, "f7_town_stop_e") + self.nav.release_walk("f7_town_stop_walk")
+                if frame.has_open_ui_window():
+                    self.nav.notify_ui_closed_with_esc(now)
+                    cleanup.append(TapKeyIntent(key="esc", hold_ms=55, reason="f7_close_open_ui"))
+                self.pk_cooldown_until = 0.0
+                self.transition(BotState.MAINTENANCE_WALK_MERCHANT, now, "manual_f7")
+                return cleanup
+            elif self.state in (BotState.FARM_MOUSE, BotState.TRAVEL_WASD_TO_SPOT, BotState.LEASH_RETURN_WASD):
+                self.maint.trigger_reason = "manual_f7"
+                brake = (
+                    self.combat.brake_ground_walk("f7_brake_before_kill")
+                    if self.nav.known_interface_mode == "mouse"
+                    else []
+                )
+                self.transition(BotState.RECALL_SUICIDE_KILL, now, "manual_f7")
+                return self._set_auto_loot_e(False, "f7_stop_e_before_kill") + self.nav.release_walk("f7_recall_stop") + brake
+
         if self.state == BotState.BOOT_CALIBRATE:
             if coords is None or not is_real_coord:
                 return []
@@ -365,6 +402,16 @@ class ArcherHFSM(BotHFSM):
 
         # Active Solo Kill State (Mouse Mode, passive E macro only — zero loot walking/picking, 0% Anti-KS)
         if self.state == BotState.FARM_MOUSE:
+            due, m_reason = self._maintenance_due(frame)
+            if due:
+                self.maint.trigger_reason = m_reason
+                brake = (
+                    self.combat.brake_ground_walk("stop_walk_before_kill")
+                    if self.nav.known_interface_mode == "mouse"
+                    else []
+                )
+                self.transition(BotState.RECALL_SUICIDE_KILL, now, m_reason)
+                return self._set_auto_loot_e(False, "stop_e_before_kill") + self.nav.release_walk("recall_stop") + brake
             auto_e_on = bool(self.cfg.archer.get("auto_press_e", False))
             wake_acts = self._step_zero_move_or_dead_wakeup(
                 frame,

@@ -74,7 +74,10 @@ def test_ahk_key_seq_wire_format_and_bridge_handler():
     assert cfg.models["pov_pitch_cnn"]["daytime_sky_veto"] is False
     assert cfg.navigation["spot_center"] == [880.0, 2671.0]
     assert cfg.navigation["max_axis_drift"] == 40.0
-    assert cfg.maintenance["enabled"] is False
+    assert cfg.maintenance["enabled"] is True
+    assert cfg.maintenance["interval_hours"] == 3.0
+    assert cfg.maintenance["enable_buy_gold_1b"] is False
+    assert cfg.models["npc_world"]["path"] == "models/onnx/yolo_world.onnx"
     assert cfg.archer["buff_interval_sec"] == 120.0
     assert cfg.archer["buff_switch_delay_ms"] == 1000
     assert cfg.archer["buff_key_gap_ms"] == 1000
@@ -477,6 +480,9 @@ def test_archer_hfsm_walk_from_town_2m_buff_and_vanish_heal_123(tmp_path: Path):
         assert isinstance(engine.hfsm, ArcherHFSM)
         hfsm = engine.hfsm
         assert hfsm._maintenance_due(PerceptionFrame(timestamp=100.0)) == (False, "")
+        hfsm.force_maintenance_requested = True
+        assert hfsm._maintenance_due(PerceptionFrame(timestamp=100.0)) == (True, "manual_f7")
+        hfsm.force_maintenance_requested = False
 
         # 1. Boot inside Caernarvon (1078, 2625) -> walks via waypoints (NO teleport, NO buff while walking!)
         hfsm.nav.known_interface_mode = "keyboard"
@@ -621,8 +627,8 @@ def test_ui_archer_profile_teal_accent_and_capture_dir(tmp_path: Path):
         assert "ARCHER" in app.root.title()
         assert list(app.tab_labels.keys()) == ["deck", "capture", "history"]
         assert list(app.profile_btns.keys()) == ["gold", "archer", "assassin"]
-        assert str(app.btn_repair["state"]) == "disabled"
-        assert app.btn_repair["text"] == "REPAIR OFF"
+        assert str(app.btn_repair["state"]) == "normal"
+        assert app.btn_repair["text"] == "REPAIR F7"
         cat_names = [c for c, _ in app.capture_categories]
         assert "W1_mobs" in cat_names and "W2_combat_drop" in cat_names
         assert not any("gold" in c or "npc" in c or "loot" in c for c in cat_names)

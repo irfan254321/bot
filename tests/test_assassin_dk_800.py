@@ -35,7 +35,10 @@ def test_assassin_config_defaults_and_model_load():
     assert cfg.models["yolo_world"]["path"] == "models/onnx_assassin/yolo_world_assassin.onnx"
     assert cfg.models["pov_pitch_cnn"]["path"] == "models/onnx_assassin/pov_pitch_assassin.onnx"
     assert cfg.models["yolo_world"]["player_conf"] == 0.62
-    assert cfg.maintenance["enabled"] is False
+    assert cfg.maintenance["enabled"] is True
+    assert cfg.maintenance["interval_hours"] == 3.0
+    assert cfg.maintenance["enable_buy_gold_1b"] is False
+    assert cfg.models["npc_world"]["path"] == "models/onnx/yolo_world.onnx"
     assert cfg.navigation["require_teleport_from_city"] is False
     assert cfg.navigation["auto_anchor_on_boot"] is False
     assert cfg.navigation["use_wasd_to_enter_keyboard"] is True
@@ -92,7 +95,7 @@ def test_assassin_uses_archer_hfsm_fast_core_with_melee_chase_anti_ks_and_zero_a
         hfsm = engine.hfsm
         assert hfsm._maintenance_due(PerceptionFrame(timestamp=10.0)) == (False, "")
         hfsm.force_maintenance_requested = True
-        assert hfsm._maintenance_due(PerceptionFrame(timestamp=10.0)) == (False, "")
+        assert hfsm._maintenance_due(PerceptionFrame(timestamp=10.0)) == (True, "manual_f7")
         hfsm.force_maintenance_requested = False
 
         # Boot in Caernarvon city (1080, 2633) -> TRAVEL_WASD_TO_SPOT (NEVER TELEPORT_ADDON_KEEP!)
@@ -435,6 +438,80 @@ def test_dead_in_town_zero_move_wakes_with_double_click_no_esc_loop(tmp_path: Pa
         db.close()
 
 
+def test_archer_and_sin_3h_repair_walks_overland_no_teleport(tmp_path: Path):
+    from ryl_ai_bot.models import UIClass
+
+    for cfg_path, spot_xy, expect_wp in [
+        ("config/archer_800x600.yaml", (880, 2671), 2),
+        ("config/assassin_dk_800x600.yaml", (1304, 2860), 0),
+    ]:
+        cfg = load_config(cfg_path)
+        db = BotDatabase(tmp_path / f"{cfg.bot_mode}_rep.sqlite3")
+        try:
+            engine = BotRuntimeEngine(cfg=cfg, db=db, live=False)
+            assert engine.perception.npc_world is not None
+            hfsm = engine.hfsm
+            assert isinstance(hfsm, ArcherHFSM)
+            # Push checkpoint 3h+ into the past so timer_3h triggers naturally in FARM_MOUSE
+            t_start = 20_000.0
+            hfsm.transition(BotState.FARM_MOUSE, t_start - 10.0, "test_farm")
+            hfsm.nav.known_interface_mode = "mouse"
+            hfsm.last_buff_ts = t_start - 5.0
+            db.update_maintenance_checkpoint(now=t_start - 10_900.0, gold_balance=0)
+
+            hfsm.step(PerceptionFrame(timestamp=t_start, coords=CoordReading(spot_xy[0], spot_xy[1], 0.99), mean_luma=50.0))
+            assert hfsm.state == BotState.RECALL_SUICIDE_KILL
+            assert hfsm.last_buff_ts == -999.0  # resets buff so pots re-fire on return!
+            acts_k = hfsm.step(PerceptionFrame(timestamp=t_start + 1.0, coords=CoordReading(spot_xy[0], spot_xy[1], 0.99)))
+            assert any(isinstance(a, ChatCommandIntent) and a.command == "/kill" for a in acts_k)
+
+            # Arrive in Caernarvon -> TOWN_DECIDER -> MAINTENANCE_WALK_MERCHANT (never TELEPORT_ADDON_KEEP!)
+            hfsm.step(PerceptionFrame(timestamp=t_start + 16.0, coords=CoordReading(1078, 2631, 0.99)))
+            assert hfsm.state == BotState.TOWN_DECIDER
+            hfsm.step(PerceptionFrame(timestamp=t_start + 16.2, coords=CoordReading(1078, 2631, 0.99)))
+            assert hfsm.state == BotState.MAINTENANCE_WALK_MERCHANT
+
+            # Arrive at General Merchant (990, 2671) -> OPEN -> REPAIR_ALL -> confirm Yes -> ESC -> TRAVEL_WASD_TO_SPOT
+            hfsm.nav.known_interface_mode = "keyboard"
+            hfsm.step(PerceptionFrame(timestamp=t_start + 25.0, coords=CoordReading(990, 2671, 0.99)))
+            assert hfsm.state == BotState.MAINTENANCE_OPEN_MERCHANT
+            hfsm.step(
+                PerceptionFrame(
+                    timestamp=t_start + 26.0,
+                    coords=CoordReading(990, 2671, 0.99),
+                    ui_detections=[Detection(UIClass.BTN_REPAIR_ALL.value, 0.95, BBox(200, 400, 300, 440))],
+                )
+            )
+            assert hfsm.state == BotState.MAINTENANCE_REPAIR_ALL
+            hfsm.step(
+                PerceptionFrame(
+                    timestamp=t_start + 27.0,
+                    coords=CoordReading(990, 2671, 0.99),
+                    ui_detections=[Detection(UIClass.BTN_REPAIR_ALL.value, 0.95, BBox(200, 400, 300, 440))],
+                )
+            )
+            acts_done = hfsm.step(
+                PerceptionFrame(
+                    timestamp=t_start + 28.0,
+                    coords=CoordReading(990, 2671, 0.99),
+                    ui_detections=[Detection(UIClass.BTN_CONFIRM_YES.value, 0.95, BBox(350, 300, 420, 330))],
+                )
+            )
+            assert any(isinstance(a, ClickIntent) and a.reason == "confirm_repair_yes" for a in acts_done)
+            acts_close = hfsm.step(
+                PerceptionFrame(
+                    timestamp=t_start + 29.0,
+                    coords=CoordReading(990, 2671, 0.99),
+                )
+            )
+            assert any(isinstance(a, TapKeyIntent) and a.key == "esc" for a in acts_close)
+            assert hfsm.state == BotState.TRAVEL_WASD_TO_SPOT  # NEVER TELEPORT_ADDON_KEEP!
+            assert hfsm.nav.travel_wp_index == expect_wp
+            assert hfsm._weather_pending_after_travel is True
+        finally:
+            db.close()
+
+
 def test_ui_assassin_profile_tab_violet_accent(tmp_path: Path):
     tk = pytest.importorskip("tkinter")
     from ryl_ai_bot.ui import studio
@@ -451,7 +528,7 @@ def test_ui_assassin_profile_tab_violet_accent(tmp_path: Path):
         assert "SIN" in app.root.title()
         assert app._profile_badge() == "SIN 0% E / AKS"
         assert list(app.profile_btns.keys()) == ["gold", "archer", "assassin"]
-        assert str(app.btn_repair["state"]) == "disabled"
-        assert app.btn_repair["text"] == "REPAIR OFF"
+        assert str(app.btn_repair["state"]) == "normal"
+        assert app.btn_repair["text"] == "REPAIR F7"
     finally:
         app.on_close()

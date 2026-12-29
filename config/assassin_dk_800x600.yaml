@@ -34,6 +34,14 @@ models:
     conf_threshold: 0.60
     threads: 1
     daytime_sky_veto: false
+  npc_world:
+    path: "models/onnx/yolo_world.onnx"
+    imgsz: [608, 800]
+    conf_threshold: 0.40
+    npc_conf: 0.45
+    iou_threshold: 0.45
+    threads: 1
+    backend: "onnxruntime"
 
 database:
   path: "data/assassin_state.sqlite3"
@@ -41,7 +49,10 @@ database:
   dataset_capture_dir: "dataset/raw_assassin_dk_800x600"
 
 maintenance:
-  enabled: false
+  # Repair-only every 3h in Caernarvon (General Merchant 990,2671 -> Repair All -> walk overland back, NO Addon Keep teleport)
+  enabled: true
+  interval_hours: 3.0
+  enable_buy_gold_1b: false
 
 navigation:
   require_teleport_from_city: false

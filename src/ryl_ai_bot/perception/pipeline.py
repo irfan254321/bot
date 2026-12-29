@@ -129,6 +129,24 @@ class PerceptionPipeline:
             },
         )
         yui = m["yolo_ui"]
+        nw = m.get("npc_world")
+        self.npc_world: OpenVinoYoloDetector | None = (
+            OpenVinoYoloDetector(
+                model_path=nw["path"],
+                class_names=WORLD_CLASSES,
+                imgsz_hw=tuple(nw.get("imgsz", [608, 800])),
+                conf_threshold=float(nw.get("conf_threshold", 0.40)),
+                iou_threshold=float(nw.get("iou_threshold", 0.45)),
+                threads=int(nw.get("threads", 1)),
+                backend=str(nw.get("backend", "onnxruntime")),
+                class_thresholds={
+                    WorldClass.NPC_MERCHANT.value: float(nw.get("npc_conf", 0.45)),
+                    WorldClass.NPC_TELEPORTER.value: float(nw.get("npc_conf", 0.45)),
+                },
+            )
+            if isinstance(nw, dict) and nw.get("path")
+            else None
+        )
         banner_low_conf = float(yui.get("banner_conf", 0.20))
         self.yolo_ui = OpenVinoYoloDetector(
             model_path=yui["path"],
@@ -732,28 +750,32 @@ class PerceptionPipeline:
 
         world_dets: list[Detection] = []
         if not fast_mode_probe and state in WORLD_ACTIVE_STATES:
-            raw_world = self.yolo_world.detect(bgr)
-            if self.cfg.is_archer_mode or self.cfg.is_assassin_mode:
-                raw_world = self._cross_class_mob_nms(raw_world, iou_thr=0.45)
-            raw_world = self._supplement_native_hp_bars(bgr, raw_world)
-            if want_zoom_loot:
-                yw_cfg = self.cfg.models["yolo_world"]
-                p_center = tuple(
-                    self.cfg.farming.get(
-                        "player_center",
-                        [int(round(400 * self.cfg.scale_x)), int(round(312 * self.cfg.scale_y))],
+            if state == BotState.MAINTENANCE_OPEN_MERCHANT and self.npc_world is not None:
+                # Specialized Archer/SIN models lack npc_merchant -> lazy-load town detector only during Merchant open
+                world_dets = self.npc_world.detect(bgr)
+            else:
+                raw_world = self.yolo_world.detect(bgr)
+                if self.cfg.is_archer_mode or self.cfg.is_assassin_mode:
+                    raw_world = self._cross_class_mob_nms(raw_world, iou_thr=0.45)
+                raw_world = self._supplement_native_hp_bars(bgr, raw_world)
+                if want_zoom_loot:
+                    yw_cfg = self.cfg.models["yolo_world"]
+                    p_center = tuple(
+                        self.cfg.farming.get(
+                            "player_center",
+                            [int(round(400 * self.cfg.scale_x)), int(round(312 * self.cfg.scale_y))],
+                        )
                     )
-                )
-                focus_xy = zoom_focus_xy if zoom_focus_xy is not None else (int(p_center[0]), int(p_center[1]))
-                crop_hw = tuple(yw_cfg.get("zoom_crop_size", [360, 520]))
-                zoom_bags = self.yolo_world.detect_zoom_crop(
-                    bgr,
-                    center_xy=(int(focus_xy[0]), int(focus_xy[1])),
-                    crop_hw=(int(crop_hw[0]), int(crop_hw[1])),
-                    target_labels={WorldClass.GOLD_BAG.value},
-                )
-                raw_world = self._merge_world_and_zoom_bags(raw_world, zoom_bags)
-            world_dets = self.tracker.update(raw_world, now)
+                    focus_xy = zoom_focus_xy if zoom_focus_xy is not None else (int(p_center[0]), int(p_center[1]))
+                    crop_hw = tuple(yw_cfg.get("zoom_crop_size", [360, 520]))
+                    zoom_bags = self.yolo_world.detect_zoom_crop(
+                        bgr,
+                        center_xy=(int(focus_xy[0]), int(focus_xy[1])),
+                        crop_hw=(int(crop_hw[0]), int(crop_hw[1])),
+                        target_labels={WorldClass.GOLD_BAG.value},
+                    )
+                    raw_world = self._merge_world_and_zoom_bags(raw_world, zoom_bags)
+                world_dets = self.tracker.update(raw_world, now)
 
         ui_dets: list[Detection] = []
         if not skip_ui and state in UI_ACTIVE_STATES:
