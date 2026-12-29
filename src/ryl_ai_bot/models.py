@@ -154,6 +154,8 @@ class PerceptionFrame:
     under_attack: bool = False
     red_marked_mob_ids: set[int] = field(default_factory=set)
     exp_kill_event: bool = False
+    wrong_npc_popup: bool = False
+    verified_merchant_xy: tuple[int, int] | None = None
 
     def find_world(self, label: str | WorldClass) -> list[Detection]:
         key = label.value if isinstance(label, Enum) else label

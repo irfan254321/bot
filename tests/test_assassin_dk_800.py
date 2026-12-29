@@ -604,6 +604,68 @@ def test_town_repair_hardening_no_orbit_no_tab_toggle_and_yes_verify(tmp_path: P
         db.close()
 
 
+def test_merchant_nameplate_lock_and_wrong_green_popup_guard(tmp_path: Path):
+    import cv2
+    from ryl_ai_bot.input.intents import NpcClickIntent
+    from ryl_ai_bot.perception.merchant_verifier import find_general_merchant_nameplate, is_wrong_green_npc_popup
+
+    u2 = cv2.imread("dataset/raw_800x600/U2_repair_ui/U2_repair_ui_1797065251638.png")
+    w4 = cv2.imread("dataset/raw_800x600/W4_npc_and_obstacles/W4_npc_and_obstacles_1797063146109.png")
+    u1 = cv2.imread("dataset/raw_800x600/U1_npc_dialogs/U1_npc_dialogs_1797065053007.png")
+    assert u2 is not None and w4 is not None and u1 is not None
+
+    m_u2 = find_general_merchant_nameplate(u2)
+    m_w4 = find_general_merchant_nameplate(w4)
+    assert m_u2 is not None and abs(m_u2[1][0] - 408) <= 3 and abs(m_u2[1][1] - 259) <= 3
+    assert m_w4 is not None and abs(m_w4[1][0] - 481) <= 3 and abs(m_w4[1][1] - 326) <= 3
+    assert find_general_merchant_nameplate(u1) is None
+    assert is_wrong_green_npc_popup(u2) is False
+    assert is_wrong_green_npc_popup(u1) is False
+
+    # Synthetic 'Talk / Imperial Tribute' green popup (copied Talk header + dark box + green action letters)
+    talk_tmpl = cv2.imread("src/ryl_ai_bot/perception/assets/npc_talk_header_800.png")
+    assert talk_tmpl is not None
+    syn = np.zeros((600, 800, 3), dtype=np.uint8)
+    syn[180 : 180 + talk_tmpl.shape[0], 380 : 380 + talk_tmpl.shape[1]] = talk_tmpl
+    syn[204:210, 355:445] = (14, 155, 14)  # bright green lower action text on dark popup background
+    assert is_wrong_green_npc_popup(syn) is True
+
+    cfg = load_config("config/assassin_dk_800x600.yaml")
+    db = BotDatabase(tmp_path / "m_guard.sqlite3")
+    try:
+        engine = BotRuntimeEngine(cfg=cfg, db=db, live=False)
+        tm = engine.hfsm.maint
+        engine.hfsm.nav.known_interface_mode = "keyboard"
+
+        # 1. Rejects low-conf Imperial Treasurer (0.56) when nameplate is not verified (never clicks wrong NPC!)
+        treasurer = Detection(WorldClass.NPC_MERCHANT.value, 0.56, BBox(220, 320, 270, 390))
+        assert tm._select_merchant_npc(PerceptionFrame(timestamp=1.0, world_detections=[treasurer])) is None
+
+        # 2. Verified General Items Merchant nameplate wins over any other NPC detection & clicks exact (vx, vy)
+        other_high = Detection(WorldClass.NPC_MERCHANT.value, 0.85, BBox(220, 320, 270, 390))
+        gen_det = Detection(WorldClass.NPC_MERCHANT.value, 0.96, BBox(458, 297, 504, 343))
+        acts_ok, _ = tm.step_open_merchant(
+            PerceptionFrame(
+                timestamp=2.0,
+                coords=CoordReading(990, 2671, 0.99),
+                world_detections=[other_high, gen_det],
+                verified_merchant_xy=(481, 326),
+            )
+        )
+        npc_clicks = [a for a in acts_ok if isinstance(a, NpcClickIntent)]
+        assert len(npc_clicks) == 1 and (npc_clicks[0].x, npc_clicks[0].y) == (481, 326)
+
+        # 3. Wrong green popup closes immediately with ESC, blacklists last clicked spot 25s, and refuses re-clicking it!
+        tm.last_npc_click_xy = (245, 362)
+        acts_esc, _ = tm.step_open_merchant(
+            PerceptionFrame(timestamp=2.5, coords=CoordReading(990, 2671, 0.99), wrong_npc_popup=True)
+        )
+        assert any(isinstance(a, TapKeyIntent) and a.key == "esc" and a.reason == "close_wrong_npc_green_popup" for a in acts_esc)
+        assert tm._select_merchant_npc(PerceptionFrame(timestamp=3.0, world_detections=[other_high])) is None
+    finally:
+        db.close()
+
+
 def test_ui_assassin_profile_tab_violet_accent(tmp_path: Path):
     tk = pytest.importorskip("tkinter")
     from ryl_ai_bot.ui import studio

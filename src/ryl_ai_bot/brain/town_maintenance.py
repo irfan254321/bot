@@ -54,6 +54,8 @@ class TownMaintenanceController:
         self.merchant_find_misses: int = 0
         self.teleport_find_misses: int = 0
         self.locked_merchant_cx: float | None = None
+        self.wrong_npc_spots: list[tuple[int, int, float]] = []
+        self.last_npc_click_xy: tuple[int, int] | None = None
 
     def reset_maintenance(self, trigger_reason: str = "timer_3h", keep_rewalk_flag: bool = False) -> None:
         self.last_action_ts = -999.0
@@ -83,6 +85,8 @@ class TownMaintenanceController:
         self.need_rewalk_merchant = False
         self.merchant_find_misses = 0
         self.locked_merchant_cx = None
+        self.wrong_npc_spots = []
+        self.last_npc_click_xy = None
         if not keep_rewalk_flag:
             self.rewalk_attempt_used = False
             self.trigger_reason = trigger_reason
@@ -204,27 +208,48 @@ class TownMaintenanceController:
                 ty = int(round(b.cy))
         return (tx, ty)
 
+    def _is_blacklisted_npc_xy(self, x: float, y: float, now: float) -> bool:
+        self.wrong_npc_spots = [(bx, by, exp) for (bx, by, exp) in self.wrong_npc_spots if exp > now]
+        r_sq = (48.0 * self.cfg.scale_x) ** 2
+        return any(((x - bx) ** 2 + (y - by) ** 2) <= r_sq for (bx, by, _) in self.wrong_npc_spots)
+
     def _select_merchant_npc(self, frame: PerceptionFrame) -> Detection | None:
-        """Pick high-conf Merchant NPC (real W4 height 43..50px) and stay locked instead of hopping to wrong NPCs."""
+        """Pick verified General Items Merchant nameplate first; reject blacklisted/low-conf wrong NPCs."""
         candidates = frame.find_world(WorldClass.NPC_MERCHANT)
         if not candidates:
             return None
-        near = [c for c in candidates if c.bbox.height >= (40.0 * self.cfg.scale_y)]
-        pool = near if near else candidates
-        high_conf = [c for c in pool if c.confidence >= 0.70]
+        if frame.verified_merchant_xy is not None:
+            vx, vy = frame.verified_merchant_xy
+            chosen = min(candidates, key=lambda c: (c.bbox.cx - vx) ** 2 + (c.bbox.cy - vy) ** 2)
+            self.locked_merchant_cx = chosen.bbox.cx
+            return chosen
+        now = frame.timestamp
+        safe = [
+            c
+            for c in candidates
+            if not self._is_blacklisted_npc_xy(c.bbox.cx, c.bbox.y1 + c.bbox.height * 0.60, now)
+        ]
+        if not safe:
+            return None
+        near = [c for c in safe if c.bbox.height >= (40.0 * self.cfg.scale_y)]
+        pool = near if near else safe
+        high_conf = [c for c in pool if c.confidence >= 0.72]
         if high_conf:
             pool = high_conf
+        elif not self.cfg.is_drill_mode:
+            # In W4 Caernarvon, wrong NPCs (Imperial Treasurer/Loyalist/Medal Shop) score 0.50..0.67 while Merchant scores >=0.72
+            return None
         if self.locked_merchant_cx is not None:
             locked_cx = self.locked_merchant_cx
             matches = [c for c in pool if abs(c.bbox.cx - locked_cx) <= (130.0 * self.cfg.scale_x)]
             if matches:
                 chosen = min(matches, key=lambda c: abs(c.bbox.cx - locked_cx))
-                if chosen.confidence >= 0.70:
+                if chosen.confidence >= 0.72:
                     self.locked_merchant_cx = chosen.bbox.cx
                 return chosen
         cx_mid = self.cfg.screen_width * 0.5
         chosen = min(pool, key=lambda c: abs(c.bbox.cx - cx_mid))
-        if chosen.confidence >= 0.70:
+        if chosen.confidence >= 0.72:
             self.locked_merchant_cx = chosen.bbox.cx
         return chosen
 
@@ -263,7 +288,28 @@ class TownMaintenanceController:
             self.need_abort_to_teleporter = True
             return (cleanup, False)
 
-        if (now - self.last_action_ts) < 0.75:
+        # Immediately dismiss wrong-NPC green popup ('Talk / Imperial Tribute', etc.) & blacklist that clicked spot
+        if frame.wrong_npc_popup:
+            if self.last_npc_click_xy is not None:
+                lx, ly = self.last_npc_click_xy
+                self.wrong_npc_spots.append((lx, ly, now + 25.0))
+                logger.warning("Wrong NPC popup detected (e.g. Imperial Tribute); blacklisting (%d,%d) 25s and closing with ESC.", lx, ly)
+            else:
+                logger.warning("Wrong NPC popup detected (e.g. Imperial Tribute); closing with ESC.")
+            self.last_npc_click_xy = None
+            self.locked_merchant_cx = None
+            self.ui_menu_click_retries = 0
+            self.trade_clicked_ts = -999.0
+            self.last_action_ts = now - 0.10
+            self.nav.notify_ui_closed_with_esc(now)
+            return ([TapKeyIntent(key="esc", hold_ms=50, reason="close_wrong_npc_green_popup")], False)
+
+        has_trade_or_ok = (
+            frame.best_ui(UIClass.DIALOG_OK_BTN) is not None
+            or frame.best_ui(UIClass.MENU_NPC_TRADE) is not None
+        )
+        min_gap = 0.75 if has_trade_or_ok else 0.45
+        if (now - self.last_action_ts) < min_gap:
             return ([], False)
 
         # Accidental 'Talk' popup -> try OK click first (zero Tab toggle-off!), then Enter fallback if still visible
@@ -425,9 +471,19 @@ class TownMaintenanceController:
                     [MmbYawIntent(dx=rot_dx, sx=sx_mid, sy=sy_mid, steps=4, reason=f"rotate_clear_merchant_angle#{self.npc_retries}")],
                     False,
                 )
-            spiral_offsets = [(0, 0), (0, -6), (6, 0), (-6, 0), (0, 6)] if already_close_and_clear else [(0, 0), (0, -8), (8, 0), (-8, 0), (0, 8)]
+            spiral_offsets = (
+                [(0, 0), (0, -4), (0, 5), (5, 0), (-5, 0)]
+                if frame.verified_merchant_xy is not None
+                else ([(0, 0), (0, -6), (6, 0), (-6, 0), (0, 6)] if already_close_and_clear else [(0, 0), (0, -8), (8, 0), (-8, 0), (0, 8)])
+            )
             ox, oy = spiral_offsets[(self.npc_retries - 1) % len(spiral_offsets)]
-            torso_y = int(round(npc.bbox.y1 + npc.bbox.height * 0.60))
+            if frame.verified_merchant_xy is not None:
+                click_x = int(frame.verified_merchant_xy[0]) + ox
+                click_y = int(frame.verified_merchant_xy[1]) + oy
+            else:
+                click_x = int(round(npc.bbox.cx)) + ox
+                click_y = int(round(npc.bbox.y1 + npc.bbox.height * 0.60)) + oy
+            self.last_npc_click_xy = (click_x, click_y)
             tab_prefix: list[ActionIntent] = []
             need_rearm_tab = (self.npc_retries == 8) if already_close_and_clear else (self.npc_retries > 0 and self.npc_retries % 7 == 0)
             if self.nav.known_interface_mode == "keyboard" and (
@@ -439,8 +495,8 @@ class TownMaintenanceController:
                 tab_prefix
                 + [
                     NpcClickIntent(
-                        x=int(round(npc.bbox.cx)) + ox,
-                        y=torso_y + oy,
+                        x=click_x,
+                        y=click_y,
                         hover_ms=int(self.cfg.ahk.get("npc_hover_settle_ms", 85)),
                         hold_ms=int(self.cfg.ahk.get("npc_click_hold_ms", 95)),
                         hold_shift=False,

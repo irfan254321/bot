@@ -9,6 +9,11 @@ from ryl_ai_bot.models import BBox, BotState, Detection, PerceptionFrame, POVCla
 from ryl_ai_bot.perception.bytetrack import ByteTracker
 from ryl_ai_bot.perception.capture import GauntletCursorDetector, compute_mean_luma
 from ryl_ai_bot.perception.hud_reader import OpenVinoHudOcr
+from ryl_ai_bot.perception.merchant_verifier import (
+    find_general_merchant_nameplate,
+    is_trade_bbox_green_popup,
+    is_wrong_green_npc_popup,
+)
 from ryl_ai_bot.perception.openvino_yolo import UI_CLASSES, WORLD_CLASSES, OpenVinoYoloDetector
 from ryl_ai_bot.perception.pov_classifier import OpenVinoPovClassifier
 
@@ -749,17 +754,32 @@ class PerceptionPipeline:
         coords = None if fast_mode_probe else self.hud_ocr.read_coords(bgr, now)
 
         world_dets: list[Detection] = []
+        verified_merchant_xy: tuple[int, int] | None = None
         if not fast_mode_probe and state in WORLD_ACTIVE_STATES:
-            if state == BotState.MAINTENANCE_OPEN_MERCHANT and self.npc_world is not None:
-                # Specialized Archer/SIN models lack npc_merchant -> lazy-load town detector only during Merchant open
+            if state == BotState.MAINTENANCE_OPEN_MERCHANT and self.cfg.screen_width < 1400:
+                # 10ms exact 'General Items Merchant' nameplate lock (avoids clicking Imperial Treasurer / Medal Shop & skips ~187-500ms npc_world!)
+                m_hit = find_general_merchant_nameplate(bgr)
+                if m_hit is not None:
+                    m_det, verified_merchant_xy = m_hit
+                    world_dets = [m_det]
+                elif self.npc_world is not None:
+                    world_dets = self.npc_world.detect(bgr)
+                else:
+                    world_dets = self.yolo_world.detect(bgr)
+            elif state == BotState.MAINTENANCE_OPEN_MERCHANT and self.npc_world is not None:
                 world_dets = self.npc_world.detect(bgr)
-            elif state == BotState.MAINTENANCE_WALK_MERCHANT and self.npc_world is not None:
-                # Skip combat YOLO while walking in town; run npc_world only once near Merchant (<=14u) for early open
+            elif state == BotState.MAINTENANCE_WALK_MERCHANT and (self.npc_world is not None or self.cfg.screen_width < 1400):
+                # Skip combat YOLO while walking in town; probe nameplate (10ms) or npc_world only once near Merchant (<=14u)
                 gm = self.cfg.navigation.get("general_merchant")
                 if coords is not None and isinstance(gm, (list, tuple)) and len(gm) >= 2:
                     dist_m = ((coords.x - float(gm[0])) ** 2 + (coords.y - float(gm[1])) ** 2) ** 0.5
                     if dist_m <= 14.0:
-                        world_dets = self.npc_world.detect(bgr)
+                        m_hit = find_general_merchant_nameplate(bgr) if self.cfg.screen_width < 1400 else None
+                        if m_hit is not None:
+                            m_det, verified_merchant_xy = m_hit
+                            world_dets = [m_det]
+                        elif self.npc_world is not None:
+                            world_dets = self.npc_world.detect(bgr)
             else:
                 raw_world = self.yolo_world.detect(bgr)
                 if self.cfg.is_archer_mode or self.cfg.is_assassin_mode:
@@ -785,8 +805,17 @@ class PerceptionPipeline:
                 world_dets = self.tracker.update(raw_world, now)
 
         ui_dets: list[Detection] = []
+        wrong_npc_popup = False
         if not skip_ui and state in UI_ACTIVE_STATES:
             ui_dets = self.detect_ui_verified(bgr)
+            if state == BotState.MAINTENANCE_OPEN_MERCHANT and self.cfg.screen_width < 1400:
+                wrong_npc_popup = is_wrong_green_npc_popup(bgr, ui_dets)
+                if wrong_npc_popup:
+                    ui_dets = [
+                        d
+                        for d in ui_dets
+                        if not (d.label == UIClass.MENU_NPC_TRADE.value and is_trade_bbox_green_popup(bgr, d.bbox))
+                    ]
 
         pov = POVClass.UNKNOWN
         pov_conf = 0.0
@@ -864,4 +893,6 @@ class PerceptionPipeline:
             under_attack=False,
             red_marked_mob_ids=set(),
             exp_kill_event=exp_kill_event,
+            wrong_npc_popup=wrong_npc_popup,
+            verified_merchant_xy=verified_merchant_xy,
         )
