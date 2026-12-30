@@ -54,6 +54,8 @@ class NavigationController:
         self._esc_blind_failures: int = 0
         self._esc_reprobe_count: int = 0
         self._esc_backoff_until: float = 0.0
+        self._outdoor_resync_done: bool = False
+        self._last_banner_confirmed_ts: float = -999.0
         self.travel_wp_index: int = 0
 
     @property
@@ -129,6 +131,7 @@ class NavigationController:
                 self._non_rotating_streak = 0
                 self._esc_blind_failures = 0
                 self._esc_backoff_until = 0.0
+                self._last_banner_confirmed_ts = frame.timestamp
             elif (
                 not self._holding_w
                 and detected_mode != self.known_interface_mode
@@ -145,6 +148,7 @@ class NavigationController:
                     self._unsolicited_banner_streak = 0
                     self._esc_blind_failures = 0
                     self._esc_backoff_until = 0.0
+                    self._last_banner_confirmed_ts = frame.timestamp
             else:
                 self._unsolicited_banner_mode = None
                 self._unsolicited_banner_streak = 0
@@ -152,12 +156,24 @@ class NavigationController:
             self._unsolicited_banner_mode = None
             self._unsolicited_banner_streak = 0
             if self.awaiting_mode_banner_until > 0.0 and frame.timestamp >= self.awaiting_mode_banner_until:
-                self._esc_blind_failures += 1
-                max_backoff = float(self.cfg.navigation.get("esc_reprobe_backoff_sec", 15.0))
-                backoff = 6.0 if self._esc_blind_failures == 1 else max_backoff
-                self._esc_backoff_until = max(self._esc_backoff_until, frame.timestamp + backoff)
-                if self._pending_mode_after_esc is not None and self._esc_blind_failures == 1:
+                cur_pt = Point2D(frame.coords.x, frame.coords.y) if frame.coords is not None else None
+                alive_outdoor = (
+                    self._pending_mode_after_esc is not None
+                    and (cur_pt is None or not self.is_in_city(cur_pt))
+                    and frame.self_hp_ratio is not None
+                    and frame.self_hp_ratio > 0.10
+                )
+                if alive_outdoor:
+                    # Never drop _pending_mode_after_esc or freeze 15s when an alive outdoor character misses a banner!
                     self.known_interface_mode = self._pending_mode_after_esc
+                    self._esc_backoff_until = max(self._esc_backoff_until, frame.timestamp + 0.65)
+                else:
+                    self._esc_blind_failures += 1
+                    max_backoff = float(self.cfg.navigation.get("esc_reprobe_backoff_sec", 15.0))
+                    backoff = 6.0 if self._esc_blind_failures == 1 else max_backoff
+                    self._esc_backoff_until = max(self._esc_backoff_until, frame.timestamp + backoff)
+                    if self._pending_mode_after_esc is not None and self._esc_blind_failures == 1:
+                        self.known_interface_mode = self._pending_mode_after_esc
                 self._pending_mode_after_esc = None
                 self.awaiting_mode_banner_until = 0.0
 
@@ -246,7 +262,13 @@ class NavigationController:
             if self.known_interface_mode == target_mode:
                 return []
 
-        if (now - self._last_mode_toggle_ts) >= 2.40:
+        # Allow snappy 0.90s turnaround when switching between confirmed modes (keep 2.40s guard for blind reprobes)
+        toggle_cd = (
+            0.90
+            if (self.known_interface_mode is not None and not self.is_awaiting_mode_banner and self._last_banner_confirmed_ts > 0.0)
+            else 2.40
+        )
+        if (now - self._last_mode_toggle_ts) >= toggle_cd:
             max_reprobe = max(1, int(self.cfg.navigation.get("esc_reprobe_max", 2)))
             backoff_sec = float(self.cfg.navigation.get("esc_reprobe_backoff_sec", 15.0))
             if self.known_interface_mode is None:
@@ -260,7 +282,7 @@ class NavigationController:
                 self._pending_mode_after_esc = target_mode
                 reason = f"switch_to_{target_mode}"
             self._last_mode_toggle_ts = now
-            self.awaiting_mode_banner_until = now + 2.20
+            self.awaiting_mode_banner_until = now + 1.50
             prefix = self.release_walk("stop_walk_for_mode_switch")
             return prefix + [TapKeyIntent(key="esc", hold_ms=55, reason=reason)]
         return []
@@ -362,10 +384,25 @@ class NavigationController:
         if dist <= arrival_radius:
             return (self.release_walk(f"arrived_{target_name}"), True)
 
-        # Closed-loop guard: never wipe known_interface_mode (blind ESC flips Keyboard -> Mouse endlessly on dead bodies!).
+        # Closed-loop guard: keep DoubleClick wake-up for dead/town frames; for a provably alive outdoor character,
+        # run 1 verified ESC mode re-sync instead of double-clicking empty grass for 14s!
         keep_kb = bool(self.cfg.navigation.get("lock_keyboard_mode", False))
+        alive_outdoor_now = (
+            not self.is_in_city(coords)
+            and not keep_kb
+            and frame is not None
+            and frame.self_hp_ratio is not None
+            and frame.self_hp_ratio > 0.10
+        )
         if self._non_rotating_streak >= 2:
             self._non_rotating_streak = 0
+            if alive_outdoor_now and not self._outdoor_resync_done:
+                self._outdoor_resync_done = True
+                self._last_mode_toggle_ts = now
+                self._pending_mode_after_esc = "keyboard"
+                self.awaiting_mode_banner_until = now + 1.50
+                stop = self.release_walk("non_rotating_mode_resync")
+                return (stop + [TapKeyIntent(key="esc", hold_ms=55, reason="switch_to_keyboard_resync")], False)
             self.stuck_zero_move_wake_needed = True
             stop = self.release_walk("non_rotating_zero_move_wake")
             self.invalidate_after_respawn(now, settle_sec=0.15 if keep_kb else 0.25, preserve_mode=True)
@@ -418,16 +455,25 @@ class NavigationController:
             self._esc_reprobe_count = 0
             self._esc_blind_failures = 0
             self._esc_backoff_until = 0.0
+            self._outdoor_resync_done = False
         elif self._holding_w and self._stuck_anchor_pos is not None and (now - self._stuck_anchor_ts) >= stuck_timeout:
             self._stuck_anchor_ts = now
             self._unstick_count += 1
-            # Zero total displacement after unstick stages (dead in town or wedged): request double-click wake-up
-            # and keep known_interface_mode intact (never wipe mode -> ESC Keyboard <-> Mouse infinite loop!).
+            # Zero total displacement after unstick stages:
+            # - Dead/in-city/unknown-HP: DoubleClick wake-up (never ESC loop on dead corpse in town!)
+            # - Alive outdoors (HP > 10%): try 1x verified ESC mode re-sync (escapes Mouse Mode trap cleanly!)
             desync_stage = 5 if in_city else 3
             if self._unstick_count >= desync_stage and (
                 self._zero_move_origin is None or self._zero_move_origin.distance_to(coords) < 1.0
             ):
                 self._unstick_count = 0
+                if alive_outdoor_now and not self._outdoor_resync_done:
+                    self._outdoor_resync_done = True
+                    self._last_mode_toggle_ts = now
+                    self._pending_mode_after_esc = "keyboard"
+                    self.awaiting_mode_banner_until = now + 1.50
+                    stop = self.release_walk("zero_move_alive_mode_resync")
+                    return (stop + [TapKeyIntent(key="esc", hold_ms=55, reason="switch_to_keyboard_resync")], False)
                 self.stuck_zero_move_wake_needed = True
                 stop = self.release_walk("zero_move_wake_requested")
                 self.invalidate_after_respawn(now, settle_sec=0.20 if keep_kb else 0.35, preserve_mode=True)

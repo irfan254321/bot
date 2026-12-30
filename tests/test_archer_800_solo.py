@@ -607,6 +607,53 @@ def test_archer_hfsm_walk_from_town_2m_buff_and_vanish_heal_123(tmp_path: Path):
         db.close()
 
 
+def test_archer_alive_outdoor_mode_switch_no_15s_freeze_and_resync_esc(tmp_path: Path):
+    from ryl_ai_bot.input.intents import TapKeyIntent
+
+    cfg = load_config("config/archer_800x600.yaml")
+    db = BotDatabase(tmp_path / "archer_mode_fix.sqlite3")
+    try:
+        hfsm = ArcherHFSM(cfg, db)
+        nav = hfsm.nav
+        nav.known_interface_mode = "mouse"
+        nav._last_banner_confirmed_ts = 1.0
+
+        # 1. Snappy 0.90s turnaround when switching between confirmed modes (not 2.40s idle wait)
+        nav._last_mode_toggle_ts = 10.0
+        assert nav.ensure_mode("keyboard", 10.8) == []
+        e_kb = nav.ensure_mode("keyboard", 11.0, PerceptionFrame(timestamp=11.0, coords=CoordReading(930, 2671, 0.99), self_hp_ratio=0.90))
+        assert any(isinstance(a, TapKeyIntent) and a.key == "esc" and a.reason == "switch_to_keyboard" for a in e_kb)
+
+        # 2. Two consecutive missed banners while alive outdoors NEVER drop _pending_mode_after_esc or freeze 6s/15s!
+        nav.observe_frame(PerceptionFrame(timestamp=12.6, coords=CoordReading(930, 2671, 0.99), self_hp_ratio=0.90))
+        assert nav.known_interface_mode == "keyboard"
+        assert nav.is_mode_ready("keyboard", 13.3) is True
+
+        e_m = nav.ensure_mode("mouse", 13.4, PerceptionFrame(timestamp=13.4, coords=CoordReading(880, 2671, 0.99), self_hp_ratio=0.90))
+        assert any(isinstance(a, TapKeyIntent) and a.key == "esc" and a.reason == "switch_to_mouse" for a in e_m)
+        nav.observe_frame(PerceptionFrame(timestamp=15.0, coords=CoordReading(880, 2671, 0.99), self_hp_ratio=0.90))
+        assert nav.known_interface_mode == "mouse"
+        assert nav.is_mode_ready("mouse", 15.8) is True
+
+        # 3. Alive outdoor LEASH_RETURN_WASD stuck in wrong mode (<1u after 3 unstick stages) fires 1x verified ESC resync (NO dead double-click!)
+        hfsm.transition(BotState.LEASH_RETURN_WASD, 20.0, "test_stuck_mouse")
+        nav.known_interface_mode = "keyboard"
+        nav._outdoor_resync_done = False
+        f_base = PerceptionFrame(timestamp=20.1, coords=CoordReading(930, 2671, 0.99), self_hp_ratio=0.92)
+        hfsm.step(f_base)
+        acts_esc_resync = []
+        t = 22.8
+        for _ in range(4):
+            acts_step = hfsm.step(PerceptionFrame(timestamp=t, coords=CoordReading(930, 2671, 0.99), self_hp_ratio=0.92))
+            acts_esc_resync.extend(acts_step)
+            t += 2.7
+        assert any(isinstance(a, TapKeyIntent) and a.key == "esc" and a.reason == "switch_to_keyboard_resync" for a in acts_esc_resync)
+        assert not any(a.reason == "dead_double_left_click_respawn" for a in acts_esc_resync)
+        assert nav._outdoor_resync_done is True
+    finally:
+        db.close()
+
+
 def test_ui_archer_profile_teal_accent_and_capture_dir(tmp_path: Path):
     import numpy as np
 

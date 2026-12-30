@@ -426,7 +426,7 @@ class BotRuntimeEngine:
                 # Wait past initial fade-in (~0.26s) and require 2 agreeing reads so alpha~0.5 grass never misreads Mouse as Keyboard
                 last_burst_mode: str | None = None
                 burst_agree = 0
-                for burst_idx in range(6):
+                for burst_idx in range(8):
                     if self._is_killed() or self.hfsm.paused:
                         return []
                     time.sleep(0.26 if burst_idx == 0 else 0.13)
