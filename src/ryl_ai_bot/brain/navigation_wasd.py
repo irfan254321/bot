@@ -56,6 +56,11 @@ class NavigationController:
         self._esc_backoff_until: float = 0.0
         self._outdoor_resync_done: bool = False
         self._last_banner_confirmed_ts: float = -999.0
+        self._last_real_hp: float | None = None
+        self._last_real_hp_ts: float = -999.0
+        self._last_real_coords: Point2D | None = None
+        self._last_real_coords_ts: float = -999.0
+        self._last_walk_moved_ts: float = -999.0
         self.travel_wp_index: int = 0
 
     @property
@@ -102,7 +107,27 @@ class NavigationController:
         half_w = self.cfg.screen_width * 0.5
         return abs(det.bbox.cx - half_w) <= 220.0 and 42.0 <= det.bbox.cy <= 190.0
 
+    def _is_alive_outdoor(self, frame: PerceptionFrame | None, now: float) -> bool:
+        """True when character is provably alive outside city (uses <=6s cached HP/coords during fast_mode_probe)."""
+        if bool(self.cfg.navigation.get("lock_keyboard_mode", False)):
+            return False
+        cur_pt = Point2D(frame.coords.x, frame.coords.y) if (frame is not None and frame.coords is not None) else None
+        if cur_pt is None and self._last_real_coords is not None and (now - self._last_real_coords_ts) <= 6.0:
+            cur_pt = self._last_real_coords
+        if cur_pt is not None and self.is_in_city(cur_pt):
+            return False
+        hp = frame.self_hp_ratio if (frame is not None and frame.self_hp_ratio is not None) else None
+        if hp is None and self._last_real_hp is not None and (now - self._last_real_hp_ts) <= 6.0:
+            hp = self._last_real_hp
+        return hp is not None and hp > 0.10
+
     def observe_frame(self, frame: PerceptionFrame) -> None:
+        if frame.self_hp_ratio is not None:
+            self._last_real_hp = float(frame.self_hp_ratio)
+            self._last_real_hp_ts = frame.timestamp
+        if frame.coords is not None and not frame.coords.is_predicted:
+            self._last_real_coords = Point2D(frame.coords.x, frame.coords.y)
+            self._last_real_coords_ts = frame.timestamp
         raw_mouse = frame.best_ui(UIClass.BANNER_MODE_MOUSE)
         raw_kb = frame.best_ui(UIClass.BANNER_MODE_KEYBOARD)
         mouse_banner = raw_mouse if self._is_valid_banner_box(raw_mouse) else None
@@ -156,13 +181,7 @@ class NavigationController:
             self._unsolicited_banner_mode = None
             self._unsolicited_banner_streak = 0
             if self.awaiting_mode_banner_until > 0.0 and frame.timestamp >= self.awaiting_mode_banner_until:
-                cur_pt = Point2D(frame.coords.x, frame.coords.y) if frame.coords is not None else None
-                alive_outdoor = (
-                    self._pending_mode_after_esc is not None
-                    and (cur_pt is None or not self.is_in_city(cur_pt))
-                    and frame.self_hp_ratio is not None
-                    and frame.self_hp_ratio > 0.10
-                )
+                alive_outdoor = self._pending_mode_after_esc is not None and self._is_alive_outdoor(frame, frame.timestamp)
                 if alive_outdoor:
                     # Never drop _pending_mode_after_esc or freeze 15s when an alive outdoor character misses a banner!
                     self.known_interface_mode = self._pending_mode_after_esc
@@ -186,6 +205,7 @@ class NavigationController:
             else:
                 dist = self._heading_anchor_pos.distance_to(cur)
                 if dist >= 3.2:
+                    self._last_walk_moved_ts = frame.timestamp
                     measured = world_bearing_deg(self._heading_anchor_pos, cur)
                     if self._unverified_yaw_steps >= 2 and self._pre_turn_heading_deg is not None:
                         actual_turn = abs(wrap_angle_deg(measured - self._pre_turn_heading_deg))
@@ -385,28 +405,27 @@ class NavigationController:
             return (self.release_walk(f"arrived_{target_name}"), True)
 
         # Closed-loop guard: keep DoubleClick wake-up for dead/town frames; for a provably alive outdoor character,
-        # run 1 verified ESC mode re-sync instead of double-clicking empty grass for 14s!
+        # never press ESC while actively walking (low mouse sensitivity) & never double-click grass on a live body!
         keep_kb = bool(self.cfg.navigation.get("lock_keyboard_mode", False))
-        alive_outdoor_now = (
-            not self.is_in_city(coords)
-            and not keep_kb
-            and frame is not None
-            and frame.self_hp_ratio is not None
-            and frame.self_hp_ratio > 0.10
-        )
+        alive_outdoor_now = self._is_alive_outdoor(frame, now)
         if self._non_rotating_streak >= 2:
             self._non_rotating_streak = 0
-            if alive_outdoor_now and not self._outdoor_resync_done:
-                self._outdoor_resync_done = True
-                self._last_mode_toggle_ts = now
-                self._pending_mode_after_esc = "keyboard"
-                self.awaiting_mode_banner_until = now + 1.50
-                stop = self.release_walk("non_rotating_mode_resync")
-                return (stop + [TapKeyIntent(key="esc", hold_ms=55, reason="switch_to_keyboard_resync")], False)
-            self.stuck_zero_move_wake_needed = True
-            stop = self.release_walk("non_rotating_zero_move_wake")
-            self.invalidate_after_respawn(now, settle_sec=0.15 if keep_kb else 0.25, preserve_mode=True)
-            return (stop, False)
+            if alive_outdoor_now:
+                if not self._outdoor_resync_done and (now - self._last_walk_moved_ts) >= 2.0:
+                    self._outdoor_resync_done = True
+                    self._last_mode_toggle_ts = now
+                    self._pending_mode_after_esc = "keyboard"
+                    self.awaiting_mode_banner_until = now + 1.50
+                    stop = self.release_walk("non_rotating_mode_resync")
+                    return (stop + [TapKeyIntent(key="esc", hold_ms=55, reason="switch_to_keyboard_resync")], False)
+                # Character is genuinely moving (low mouse sensitivity): force clean re-measure instead of ESC/dead wake!
+                self.heading_deg = None
+                self._unverified_yaw_steps = 0
+            else:
+                self.stuck_zero_move_wake_needed = True
+                stop = self.release_walk("non_rotating_zero_move_wake")
+                self.invalidate_after_respawn(now, settle_sec=0.15 if keep_kb else 0.25, preserve_mode=True)
+                return (stop, False)
 
         intents: list[ActionIntent] = []
 
@@ -461,23 +480,26 @@ class NavigationController:
             self._unstick_count += 1
             # Zero total displacement after unstick stages:
             # - Dead/in-city/unknown-HP: DoubleClick wake-up (never ESC loop on dead corpse in town!)
-            # - Alive outdoors (HP > 10%): try 1x verified ESC mode re-sync (escapes Mouse Mode trap cleanly!)
-            desync_stage = 5 if in_city else 3
+            # - Alive outdoors (HP > 10%): try 1x verified ESC mode re-sync at stage 2, then keep running all 4 unstick stages (d/a/w/s)!
+            desync_stage = 5 if in_city else (2 if alive_outdoor_now else 3)
             if self._unstick_count >= desync_stage and (
                 self._zero_move_origin is None or self._zero_move_origin.distance_to(coords) < 1.0
             ):
-                self._unstick_count = 0
-                if alive_outdoor_now and not self._outdoor_resync_done:
-                    self._outdoor_resync_done = True
-                    self._last_mode_toggle_ts = now
-                    self._pending_mode_after_esc = "keyboard"
-                    self.awaiting_mode_banner_until = now + 1.50
-                    stop = self.release_walk("zero_move_alive_mode_resync")
-                    return (stop + [TapKeyIntent(key="esc", hold_ms=55, reason="switch_to_keyboard_resync")], False)
-                self.stuck_zero_move_wake_needed = True
-                stop = self.release_walk("zero_move_wake_requested")
-                self.invalidate_after_respawn(now, settle_sec=0.20 if keep_kb else 0.35, preserve_mode=True)
-                return (stop, False)
+                if alive_outdoor_now:
+                    if not self._outdoor_resync_done:
+                        self._unstick_count = 0
+                        self._outdoor_resync_done = True
+                        self._last_mode_toggle_ts = now
+                        self._pending_mode_after_esc = "keyboard"
+                        self.awaiting_mode_banner_until = now + 1.50
+                        stop = self.release_walk("zero_move_alive_mode_resync")
+                        return (stop + [TapKeyIntent(key="esc", hold_ms=55, reason="switch_to_keyboard_resync")], False)
+                else:
+                    self._unstick_count = 0
+                    self.stuck_zero_move_wake_needed = True
+                    stop = self.release_walk("zero_move_wake_requested")
+                    self.invalidate_after_respawn(now, settle_sec=0.20 if keep_kb else 0.35, preserve_mode=True)
+                    return (stop, False)
 
             stage = ((self._unstick_count - 1) % 4) + 1
             if in_city:
@@ -563,8 +585,8 @@ class NavigationController:
                     )
                 )
 
-        # Pivot tightly in place on turns > 55 deg so character never orbits around small arrival circles
-        if self.heading_deg is None or abs(err) <= 55.0:
+        # Pivot in place only on sharp near-U-turns (>85 deg) so steering curves smoothly instead of stopping repeatedly
+        if self.heading_deg is None or abs(err) <= 85.0:
             if not self._holding_w or (now - self._last_w_refresh_ts) >= 1.5:
                 self._holding_w = True
                 self._last_w_refresh_ts = now

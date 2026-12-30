@@ -39,6 +39,7 @@ class ArcherHFSM(BotHFSM):
         self._wake_origin_coords: Point2D | None = None
         self._wake_cooldown_until: float = 0.0
         self._drift_streak: int = 0
+        self._coords_lost_since_ts: float | None = None
         self.total_buffs: int = 0
         self.total_heals: int = 0
 
@@ -49,6 +50,9 @@ class ArcherHFSM(BotHFSM):
     def transition(self, new_state: BotState, now: float, reason: str = "") -> None:
         if new_state != self.state:
             self._drift_streak = 0
+            self._coords_lost_since_ts = None
+            if new_state == BotState.FARM_MOUSE:
+                self.nav._outdoor_resync_done = False
         if new_state in (BotState.RECALL_SUICIDE_KILL, BotState.MAINTENANCE_WALK_MERCHANT):
             # Dying in /kill clears buffs & weather; re-apply cleanly on return to spot!
             self.last_buff_ts = -999.0
@@ -362,7 +366,12 @@ class ArcherHFSM(BotHFSM):
                 self.nav.travel_wp_index = idx + 1
                 wp = wps[self.nav.travel_wp_index]
             if coords is None:
-                return stop_e + self.nav.release_walk("archer_pause_w_coords_lost")
+                if self._coords_lost_since_ts is None:
+                    self._coords_lost_since_ts = now
+                if (now - self._coords_lost_since_ts) >= 0.75:
+                    return stop_e + self.nav.release_walk("archer_pause_w_coords_lost")
+                return stop_e
+            self._coords_lost_since_ts = None
             intents, arrived = self.nav.steer_toward(coords, wp.point, wp.name, now, radius, frame=frame)
             if arrived:
                 if self.nav.travel_wp_index + 1 < len(wps):
@@ -394,7 +403,12 @@ class ArcherHFSM(BotHFSM):
             if mode_intents or not self.nav.is_mode_ready("keyboard", now, frame):
                 return stop_e + mode_intents
             if coords is None:
-                return stop_e + self.nav.release_walk("archer_pause_w_coords_lost")
+                if self._coords_lost_since_ts is None:
+                    self._coords_lost_since_ts = now
+                if (now - self._coords_lost_since_ts) >= 0.75:
+                    return stop_e + self.nav.release_walk("archer_pause_w_coords_lost")
+                return stop_e
+            self._coords_lost_since_ts = None
             intents, arrived = self.nav.steer_toward(coords, anchor, "archer_spot_anchor", now, arrival_r, frame=frame)
             if arrived:
                 self.transition(BotState.FARM_MOUSE, now, "archer_anchor_reached")

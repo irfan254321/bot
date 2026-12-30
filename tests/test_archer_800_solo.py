@@ -621,34 +621,52 @@ def test_archer_alive_outdoor_mode_switch_no_15s_freeze_and_resync_esc(tmp_path:
         # 1. Snappy 0.90s turnaround when switching between confirmed modes (not 2.40s idle wait)
         nav._last_mode_toggle_ts = 10.0
         assert nav.ensure_mode("keyboard", 10.8) == []
-        e_kb = nav.ensure_mode("keyboard", 11.0, PerceptionFrame(timestamp=11.0, coords=CoordReading(930, 2671, 0.99), self_hp_ratio=0.90))
+        f_kb = PerceptionFrame(timestamp=11.0, coords=CoordReading(930, 2671, 0.99), self_hp_ratio=0.90)
+        nav.observe_frame(f_kb)
+        e_kb = nav.ensure_mode("keyboard", 11.0, f_kb)
         assert any(isinstance(a, TapKeyIntent) and a.key == "esc" and a.reason == "switch_to_keyboard" for a in e_kb)
 
-        # 2. Two consecutive missed banners while alive outdoors NEVER drop _pending_mode_after_esc or freeze 6s/15s!
-        nav.observe_frame(PerceptionFrame(timestamp=12.6, coords=CoordReading(930, 2671, 0.99), self_hp_ratio=0.90))
+        # 2. Two consecutive missed banners during fast_mode_probe=True (coords=None, self_hp_ratio=None!)
+        #    use cached alive-outdoor HP/coords and NEVER drop _pending_mode_after_esc or freeze 6s/15s!
+        nav.observe_frame(PerceptionFrame(timestamp=12.6, coords=None, self_hp_ratio=None))
         assert nav.known_interface_mode == "keyboard"
         assert nav.is_mode_ready("keyboard", 13.3) is True
 
-        e_m = nav.ensure_mode("mouse", 13.4, PerceptionFrame(timestamp=13.4, coords=CoordReading(880, 2671, 0.99), self_hp_ratio=0.90))
+        f_m = PerceptionFrame(timestamp=13.4, coords=CoordReading(880, 2671, 0.99), self_hp_ratio=0.90)
+        nav.observe_frame(f_m)
+        e_m = nav.ensure_mode("mouse", 13.4, f_m)
         assert any(isinstance(a, TapKeyIntent) and a.key == "esc" and a.reason == "switch_to_mouse" for a in e_m)
-        nav.observe_frame(PerceptionFrame(timestamp=15.0, coords=CoordReading(880, 2671, 0.99), self_hp_ratio=0.90))
+        nav.observe_frame(PerceptionFrame(timestamp=15.0, coords=None, self_hp_ratio=None))
         assert nav.known_interface_mode == "mouse"
         assert nav.is_mode_ready("mouse", 15.8) is True
 
-        # 3. Alive outdoor LEASH_RETURN_WASD stuck in wrong mode (<1u after 3 unstick stages) fires 1x verified ESC resync (NO dead double-click!)
+        # 3. Single-frame OCR blip (coords=None) in LEASH_RETURN_WASD keeps W held (0.75s grace) so heading calibration completes!
+        hfsm.transition(BotState.LEASH_RETURN_WASD, 16.0, "test_ocr_blip")
+        nav.known_interface_mode = "keyboard"
+        hfsm.step(PerceptionFrame(timestamp=16.1, coords=CoordReading(925, 2671, 0.99), self_hp_ratio=0.92))
+        assert nav._holding_w is True
+        blip_acts = hfsm.step(PerceptionFrame(timestamp=16.3, coords=None, self_hp_ratio=0.92))
+        assert nav._holding_w is True and not any(a.reason == "archer_pause_w_coords_lost" for a in blip_acts)
+        # Sustained loss >= 0.75s releases W safely
+        lost_acts = hfsm.step(PerceptionFrame(timestamp=17.2, coords=None, self_hp_ratio=0.92))
+        assert nav._holding_w is False and any(a.reason == "archer_pause_w_coords_lost" for a in lost_acts)
+
+        # 4. Alive outdoor LEASH_RETURN_WASD stuck in wrong mode (<1u after 2 unstick stages) fires 1x verified ESC resync (NO dead double-click!);
+        #    and if genuinely stuck on a wall afterward, continues running unstick stages d/a/w/s without dead double-clicking grass!
         hfsm.transition(BotState.LEASH_RETURN_WASD, 20.0, "test_stuck_mouse")
         nav.known_interface_mode = "keyboard"
         nav._outdoor_resync_done = False
-        f_base = PerceptionFrame(timestamp=20.1, coords=CoordReading(930, 2671, 0.99), self_hp_ratio=0.92)
-        hfsm.step(f_base)
+        nav._last_walk_moved_ts = -999.0
+        hfsm.step(PerceptionFrame(timestamp=20.1, coords=CoordReading(930, 2671, 0.99), self_hp_ratio=0.92))
         acts_esc_resync = []
         t = 22.8
-        for _ in range(4):
+        for _ in range(8):
             acts_step = hfsm.step(PerceptionFrame(timestamp=t, coords=CoordReading(930, 2671, 0.99), self_hp_ratio=0.92))
             acts_esc_resync.extend(acts_step)
             t += 2.7
-        assert any(isinstance(a, TapKeyIntent) and a.key == "esc" and a.reason == "switch_to_keyboard_resync" for a in acts_esc_resync)
+        assert sum(1 for a in acts_esc_resync if isinstance(a, TapKeyIntent) and a.key == "esc" and a.reason == "switch_to_keyboard_resync") == 1
         assert not any(a.reason == "dead_double_left_click_respawn" for a in acts_esc_resync)
+        assert any("unstick_s_space" in a.reason for a in acts_esc_resync)
         assert nav._outdoor_resync_done is True
     finally:
         db.close()

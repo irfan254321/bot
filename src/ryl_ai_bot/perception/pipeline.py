@@ -780,6 +780,11 @@ class PerceptionPipeline:
                             world_dets = [m_det]
                         elif self.npc_world is not None:
                             world_dets = self.npc_world.detect(bgr)
+            elif state in (BotState.TRAVEL_WASD_TO_SPOT, BotState.LEASH_RETURN_WASD) and (
+                self.cfg.is_archer_mode or self.cfg.is_assassin_mode
+            ):
+                # Archer/SIN never use world detections or EXP chat while walking; skip YOLO to make LEASH_RETURN 3-5x faster in VM!
+                world_dets = []
             else:
                 raw_world = self.yolo_world.detect(bgr)
                 if self.cfg.is_archer_mode or self.cfg.is_assassin_mode:
@@ -872,10 +877,15 @@ class PerceptionPipeline:
 
         self_hp_ratio: float | None = None
         exp_kill_event = False
-        if not fast_mode_probe and state in WORLD_ACTIVE_STATES and (self.cfg.is_archer_mode or self.cfg.is_assassin_mode):
-            # Probe self red/cyan HP bar for emergency heal (Archer 1-2-3 & Assassin 2-3-4)
+        if (
+            not fast_mode_probe
+            and state in WORLD_ACTIVE_STATES
+            and (self.cfg.is_archer_mode or self.cfg.is_assassin_mode)
+        ):
+            # Probe self red/cyan HP bar for emergency heal & alive-outdoor mode guard
             self_hp_ratio = self.read_archer_self_hp_ratio(bgr)
-            exp_kill_event = self.detect_exp_gain_chat(bgr, scan_all_4_lines=self.cfg.is_assassin_mode)
+            if state == BotState.FARM_MOUSE:
+                exp_kill_event = self.detect_exp_gain_chat(bgr, scan_all_4_lines=self.cfg.is_assassin_mode)
 
         return PerceptionFrame(
             timestamp=now,
