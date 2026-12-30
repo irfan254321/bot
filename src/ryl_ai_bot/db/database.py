@@ -90,6 +90,11 @@ class BotDatabase:
                     FOREIGN KEY (session_id) REFERENCES farming_sessions(session_id)
                 );
 
+                CREATE TABLE IF NOT EXISTS bot_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_death_logs_cause_ts
                     ON death_logs(cause, timestamp);
                 """
@@ -267,4 +272,16 @@ class BotDatabase:
                 VALUES (?, ?, ?, ?, ?, ?)
                 """,
                 (session_id, timestamp, state_name, failure_type, float(top_confidence), png_rel_path),
+            )
+
+    def get_setting(self, key: str, default: str | None = None) -> str | None:
+        row = self.conn.execute("SELECT value FROM bot_settings WHERE key = ?", (str(key),)).fetchone()
+        return str(row["value"]) if row is not None else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO bot_settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (str(key), str(value)),
             )

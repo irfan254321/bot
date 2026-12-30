@@ -43,6 +43,9 @@ class BotRuntimeEngine:
     ) -> None:
         self.cfg = cfg
         self.db = db or BotDatabase(cfg.database["path"])
+        saved_repair = self.db.get_setting("auto_repair_enabled")
+        if saved_repair in ("0", "1"):
+            self.cfg.raw.setdefault("maintenance", {})["enabled"] = saved_repair == "1"
         self.live = live
         self.capture = FrameCapture(
             width=int(cfg.vm_display.get("width", 800)),
@@ -112,7 +115,8 @@ class BotRuntimeEngine:
             self.hfsm.notify_inputs_released(self._now())
             self.driver.release_all()
         elif action == "force_maint":
-            self.hfsm.force_maintenance_requested = True
+            if bool(self.cfg.maintenance.get("enabled", True)):
+                self.hfsm.force_maintenance_requested = True
 
     # ---- thread-safe controls used by the Tk UI (same effect as F9 / F7 / F10) ----
     def toggle_pause(self) -> None:
@@ -122,7 +126,19 @@ class BotRuntimeEngine:
         self.driver.release_all()
         logger.info("Bot paused=%s (UI)", self.hfsm.paused)
 
+    def set_auto_repair_enabled(self, enabled: bool) -> None:
+        on = bool(enabled)
+        self.cfg.raw.setdefault("maintenance", {})["enabled"] = on
+        self.db.set_setting("auto_repair_enabled", "1" if on else "0")
+        if not on:
+            self.hfsm.force_maintenance_requested = False
+            self.hfsm.pending_death_repair = False
+        logger.info("Auto Repair = %s (UI)", "ON" if on else "OFF")
+
     def request_force_maintenance(self) -> None:
+        if not bool(self.cfg.maintenance.get("enabled", True)):
+            logger.info("Recall + Repair ignored: Auto Repair is OFF")
+            return
         self.hfsm.force_maintenance_requested = True
         logger.info("Recall + Repair Now requested (UI)")
 
@@ -501,9 +517,12 @@ class BotRuntimeEngine:
                     beep_cue(660 if self.hfsm.paused else 990, 90)
                     logger.info("Bot paused=%s", self.hfsm.paused)
                 if "force_maint" in triggers:
-                    self.hfsm.force_maintenance_requested = True
-                    beep_cue(1100, 100)
-                    logger.info("F7 Recall + Repair Now triggered! (3h automatic schedule stays active)")
+                    if bool(self.cfg.maintenance.get("enabled", True)):
+                        self.hfsm.force_maintenance_requested = True
+                        beep_cue(1100, 100)
+                        logger.info("F7 Recall + Repair Now triggered! (3h automatic schedule stays active)")
+                    else:
+                        logger.info("F7 ignored: Auto Repair is OFF")
 
                 require_focus = bool(self.cfg.vm_display.get("require_focus", True))
                 focused = (not self.live) or (not require_focus) or self.window_guard.is_game_focused()

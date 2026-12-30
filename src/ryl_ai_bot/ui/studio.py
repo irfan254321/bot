@@ -159,6 +159,9 @@ class StudioApp:
 
         self.var_live = tk.BooleanVar(value=live)
         self.var_auto_mini = tk.BooleanVar(value=True)
+        init_repair = self._load_auto_repair_pref()
+        self.cfg.raw.setdefault("maintenance", {})["enabled"] = init_repair
+        self.var_auto_repair = tk.BooleanVar(value=init_repair)
 
         self._build_profile_bar()
         self._build_tabs()
@@ -251,6 +254,9 @@ class StudioApp:
         )
         self._last_hist_ts = 0.0
         self._pipeline_drawn = None
+        repair_on = self._load_auto_repair_pref()
+        self.cfg.raw.setdefault("maintenance", {})["enabled"] = repair_on
+        self.var_auto_repair.set(repair_on)
         self._apply_profile_theme()
         self.bus.push_log(f"{time.strftime('%H:%M:%S')} [INFO] Profil aktif: {PROFILE_MAP[key][0]}")
         if self.history.winfo_ismapped():
@@ -272,13 +278,7 @@ class StudioApp:
         self.lbl_badge.configure(text=self._profile_badge(), fg=self.accent)
         self.tab_rule.configure(bg=self.accent)
         self.banner.configure(highlightbackground=self.accent)
-        maint_on = bool(self.cfg.maintenance.get("enabled", True))
-        self.btn_repair.configure(
-            text="REPAIR F7" if maint_on else "REPAIR OFF",
-            fg=self.accent if maint_on else MUTED,
-            highlightbackground=self.accent if maint_on else "#2d303c",
-            state="normal" if maint_on else "disabled",
-        )
+        self._sync_repair_controls()
         for b in (self.btn_start, self.btn_pause, self.btn_stop):
             b.configure(highlightbackground=self.accent)
         self.cap_top.configure(highlightbackground=self.accent)
@@ -289,7 +289,6 @@ class StudioApp:
         self._update_capture_labels()
         self.hist_text.tag_configure("head", foreground=self.accent)
         self.mini.configure(highlightbackground=self.accent)
-        self.mini_repair_btn.configure(fg=self.accent if maint_on else MUTED, state="normal" if maint_on else "disabled")
         for k, lb in self.tab_labels.items():
             is_active = (
                 (k == "deck" and self.deck.winfo_ismapped())
@@ -378,11 +377,16 @@ class StudioApp:
 
         opts = tk.Frame(self.deck, bg=BG)
         opts.pack(fill="x")
-        for text, var in (("Live (kirim input)", self.var_live), ("Auto mini-bar saat START", self.var_auto_mini)):
+        for text, var, cmd in (
+            ("Live (input)", self.var_live, None),
+            ("Auto mini-bar", self.var_auto_mini, None),
+            ("Auto Repair", self.var_auto_repair, self.on_toggle_auto_repair),
+        ):
             tk.Checkbutton(
                 opts,
                 text=text,
                 variable=var,
+                command=cmd,
                 bg=BG,
                 fg=MUTED,
                 selectcolor=PANEL,
@@ -674,7 +678,48 @@ class StudioApp:
         if self.running and self.engine is not None:
             self.engine.toggle_pause()
 
+    def _ensure_hist_db(self) -> BotDatabase:
+        if self._hist_db is None:
+            self._hist_db = BotDatabase(self.cfg.database["path"])
+        return self._hist_db
+
+    def _load_auto_repair_pref(self) -> bool:
+        default = bool(self.cfg.maintenance.get("enabled", True))
+        saved = self._ensure_hist_db().get_setting("auto_repair_enabled")
+        if saved in ("0", "1"):
+            return saved == "1"
+        return default
+
+    def _sync_repair_controls(self) -> None:
+        maint_on = bool(self.cfg.maintenance.get("enabled", True))
+        self.btn_repair.configure(
+            text="REPAIR F7" if maint_on else "REPAIR OFF",
+            fg=self.accent if maint_on else MUTED,
+            highlightbackground=self.accent if maint_on else "#2d303c",
+            state="normal" if maint_on else "disabled",
+        )
+        self.mini_repair_btn.configure(
+            fg=self.accent if maint_on else MUTED,
+            state="normal" if maint_on else "disabled",
+        )
+        if not maint_on:
+            self.tiles["timer"].configure(text="OFF", fg=MUTED)
+        elif not self.running:
+            self.tiles["timer"].configure(text="--", fg=TEXT)
+
+    def on_toggle_auto_repair(self) -> None:
+        enabled = bool(self.var_auto_repair.get())
+        self.cfg.raw.setdefault("maintenance", {})["enabled"] = enabled
+        if self.running and self.engine is not None:
+            self.engine.set_auto_repair_enabled(enabled)
+        else:
+            self._ensure_hist_db().set_setting("auto_repair_enabled", "1" if enabled else "0")
+        self._sync_repair_controls()
+        self.bus.push_log(f"{time.strftime('%H:%M:%S')} [INFO] Auto Repair: {'ON' if enabled else 'OFF'}")
+
     def on_repair(self) -> None:
+        if not bool(self.cfg.maintenance.get("enabled", True)):
+            return
         if self.running and self.engine is not None:
             self.engine.request_force_maintenance()
 
@@ -817,6 +862,7 @@ class StudioApp:
             tag = "B9" if self._burst_on else "CAP"
             self.mini_lbl.configure(text=f"{tag} {cat_name[:10]} ({self.count_category_files(cat_name)})")
 
+        self._sync_repair_controls()
         if self.deck.winfo_ismapped():
             self._set_text(self.log, self.bus.tail_logs(6))
         elif self.history.winfo_ismapped():
@@ -827,13 +873,11 @@ class StudioApp:
         if (now - self._last_hist_ts) < 5.0:
             return
         self._last_hist_ts = now
-        if self._hist_db is None:
-            self._hist_db = BotDatabase(self.cfg.database["path"])
         w = self.hist_text
         w.configure(state="normal")
         w.delete("1.0", "end")
         w.insert("end", f"REPAIR TERAKHIR ({PROFILE_MAP[self.profile_key][0]})\n", "head")
-        rows = self._hist_db.recent_maintenance(8)
+        rows = self._ensure_hist_db().recent_maintenance(8)
         if not rows:
             w.insert("end", "  (belum ada)\n")
         for r in rows:

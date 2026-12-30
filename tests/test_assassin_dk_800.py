@@ -684,5 +684,44 @@ def test_ui_assassin_profile_tab_violet_accent(tmp_path: Path):
         assert list(app.profile_btns.keys()) == ["gold", "archer", "assassin"]
         assert str(app.btn_repair["state"]) == "normal"
         assert app.btn_repair["text"] == "REPAIR F7"
+        assert bool(app.var_auto_repair.get()) is True
+
+        # Toggle Auto Repair OFF -> disables button/timer, persists to SQLite, blocks F7 & death_respawn_repair
+        app.var_auto_repair.set(False)
+        app.on_toggle_auto_repair()
+        assert cfg.maintenance["enabled"] is False
+        assert str(app.btn_repair["state"]) == "disabled"
+        assert app.btn_repair["text"] == "REPAIR OFF"
+        assert app.tiles["timer"]["text"] == "OFF"
+        assert app._ensure_hist_db().get_setting("auto_repair_enabled") == "0"
+
+        fresh_cfg = load_config("config/assassin_dk_800x600.yaml")
+        assert fresh_cfg.maintenance["enabled"] is True
+        eng = BotRuntimeEngine(cfg=fresh_cfg, db=app._ensure_hist_db(), live=False)
+        assert eng.cfg.maintenance["enabled"] is False
+        eng.hfsm.force_maintenance_requested = True
+        eng.hfsm.pending_death_repair = True
+        eng.set_auto_repair_enabled(False)
+        assert eng.hfsm.force_maintenance_requested is False
+        assert eng.hfsm.pending_death_repair is False
+        eng.request_force_maintenance()
+        assert eng.hfsm.force_maintenance_requested is False
+        eng.hfsm.transition(BotState.TOWN_DECIDER, 10.0)
+        eng.hfsm.step(PerceptionFrame(timestamp=10.1, coords=CoordReading(1077, 2630, 0.99)))
+        assert eng.hfsm.state == BotState.TRAVEL_WASD_TO_SPOT
+
+        # Toggle back ON -> restores button, SQLite pref, and F7
+        app.var_auto_repair.set(True)
+        app.on_toggle_auto_repair()
+        assert cfg.maintenance["enabled"] is True
+        assert str(app.btn_repair["state"]) == "normal"
+        assert app.btn_repair["text"] == "REPAIR F7"
+        assert app._ensure_hist_db().get_setting("auto_repair_enabled") == "1"
+        fresh_cfg_on = load_config("config/assassin_dk_800x600.yaml")
+        fresh_cfg_on.raw["maintenance"]["enabled"] = False
+        eng_on = BotRuntimeEngine(cfg=fresh_cfg_on, db=app._ensure_hist_db(), live=False)
+        assert eng_on.cfg.maintenance["enabled"] is True
+        eng_on.request_force_maintenance()
+        assert eng_on.hfsm.force_maintenance_requested is True
     finally:
         app.on_close()
