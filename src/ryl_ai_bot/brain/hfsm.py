@@ -68,6 +68,10 @@ class BotHFSM:
         self._wake_check_tap_pending: bool = False
         self._wake_origin_coords: Point2D | None = None
         self._wake_cooldown_until: float = 0.0
+        self._wake_ui_esc_sent: int = 0
+        self._last_wake_ui_esc_ts: float = -999.0
+        self._chat_may_be_open: bool = False
+        self._last_chat_cmd_ts: float = -999.0
         self.paused: bool = False
 
     def _reset_loop_watchdog(self, coords: Point2D | None, now: float) -> None:
@@ -134,8 +138,19 @@ class BotHFSM:
                 self._wake_check_tap_pending = False
                 self._wake_origin_coords = None
                 self._wake_cooldown_until = 0.0
+                self._wake_ui_esc_sent = 0
+                self._chat_may_be_open = False
                 self.nav.stuck_zero_move_wake_needed = False
-        if not self.nav.stuck_zero_move_wake_needed or frame.has_open_ui_window() or now < self._wake_cooldown_until:
+        if not self.nav.stuck_zero_move_wake_needed or now < self._wake_cooldown_until:
+            return None
+        if frame.has_open_ui_window():
+            if self._wake_ui_esc_sent < 2 and (now - self._last_wake_ui_esc_ts) >= 1.5 and (
+                frame.self_hp_ratio == 0.0 or self._has_any_corpse_near_center(frame)
+            ):
+                self._wake_ui_esc_sent += 1
+                self._last_wake_ui_esc_ts = now
+                self.nav.notify_ui_closed_with_esc(now)
+                return [TapKeyIntent(key="esc", hold_ms=55, reason="dead_close_ui_before_respawn")]
             return None
         if self._wake_check_tap_pending and (now - self._last_wake_click_ts) >= 0.85:
             self._wake_check_tap_pending = False
@@ -146,15 +161,30 @@ class BotHFSM:
                 self._wake_clicks_sent = 0
                 self._wake_check_tap_pending = False
                 self._wake_origin_coords = None
+                self._wake_ui_esc_sent = 0
+                self._chat_may_be_open = False
                 self.nav.stuck_zero_move_wake_needed = False
                 self._wake_cooldown_until = now + 8.0
                 return None
             if is_real and coords is not None and self._wake_origin_coords is None:
                 self._wake_origin_coords = coords
+            chat_recent = self._last_chat_cmd_ts >= 0.0 and (now - self._last_chat_cmd_ts) <= 8.0
+            send_enter = self._chat_may_be_open or chat_recent or self._wake_clicks_sent >= 1
+            enter_reason = (
+                "dead_clear_chat_enter"
+                if (self._chat_may_be_open or chat_recent or self._wake_clicks_sent == 1)
+                else "dead_close_chat_enter_parity"
+            )
+            if self._chat_may_be_open or chat_recent:
+                self._chat_may_be_open = False
+                self._last_chat_cmd_ts = -999.0
             self._last_wake_click_ts = now
             self._wake_clicks_sent += 1
             self._wake_check_tap_pending = True
-            return self.nav.release_walk("stop_w_before_wake") + [
+            enter_act: list[ActionIntent] = (
+                [TapKeyIntent(key="enter", hold_ms=45, reason=enter_reason)] if send_enter else []
+            )
+            return self.nav.release_walk("stop_w_before_wake") + enter_act + [
                 DoubleClickIntent(
                     x=self.cfg.screen_width // 2,
                     y=self.cfg.screen_height // 2,
@@ -183,6 +213,8 @@ class BotHFSM:
             buff_cd = float(self.cfg.farming.get("buff_interval_sec", 120.0))
             self.total_buffs = max(0, self.total_buffs - 1)
             self.last_buff_ts = now - buff_cd + 5.0
+        elif isinstance(intent, ChatCommandIntent):
+            self._chat_may_be_open = True
 
     def _step_farming_buff(self, now: float) -> KeySequenceIntent | None:
         """Scheduled X-bar buff sequence for farming.buff_enabled (e.g. SIN 800: x -> 1s -> 6,7,8 -> z every 120s)."""
@@ -663,7 +695,21 @@ class BotHFSM:
             if (now - self.last_respawn_click_ts) >= 2.0:
                 self.last_respawn_click_ts = now
                 self._dead_clicks_sent += 1
-                return self._set_auto_loot_e(False, "dead_click_stop_e") + [
+                chat_recent = self._last_chat_cmd_ts >= 0.0 and (now - self._last_chat_cmd_ts) <= 8.0
+                send_enter = self._chat_may_be_open or chat_recent or self._dead_clicks_sent in (3, 4, 5)
+                enter_prefix: list[ActionIntent] = []
+                if frame.has_open_ui_window() and self._wake_ui_esc_sent < 2 and (now - self._last_wake_ui_esc_ts) >= 1.5:
+                    self._wake_ui_esc_sent += 1
+                    self._last_wake_ui_esc_ts = now
+                    self.nav.notify_ui_closed_with_esc(now)
+                    enter_prefix.append(TapKeyIntent(key="esc", hold_ms=55, reason="dead_close_ui_before_respawn"))
+                if send_enter:
+                    if self._chat_may_be_open or chat_recent:
+                        self._chat_may_be_open = False
+                        self._last_chat_cmd_ts = -999.0
+                    e_reason = "dead_close_chat_enter_parity" if self._dead_clicks_sent in (4,) else "dead_clear_chat_enter"
+                    enter_prefix.append(TapKeyIntent(key="enter", hold_ms=45, reason=e_reason))
+                return self._set_auto_loot_e(False, "dead_click_stop_e") + enter_prefix + [
                     DoubleClickIntent(
                         x=self.cfg.screen_width // 2,
                         y=self.cfg.screen_height // 2,
@@ -943,6 +989,7 @@ class BotHFSM:
                         prefix.append(TapKeyIntent(key="esc", hold_ms=55, reason="close_ui_from_inverted_kill_chat"))
                     prefix.append(TapKeyIntent(key="enter", hold_ms=55, reason="fix_chat_enter_phase"))
                 self._kill_cmd_attempts += 1
+                self._last_chat_cmd_ts = now
                 return prefix + [
                     ChatCommandIntent(command=cmd, reason="3h_maintenance_recall_kill")
                 ]

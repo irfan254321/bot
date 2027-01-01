@@ -130,12 +130,15 @@ def test_obstacle_unstick_alternates_d_and_a_with_space():
         assert not any(isinstance(a, UnstickStrafeJumpIntent) for a in acts_early)
 
         acts_u1 = hfsm.step(PerceptionFrame(timestamp=4.1, coords=CoordReading(1408, 1778, 0.99)))
-        assert any(isinstance(a, UnstickStrafeJumpIntent) and a.strafe_key == "d" for a in acts_u1)
+        assert any(isinstance(a, UnstickStrafeJumpIntent) and a.strafe_key == "s" for a in acts_u1)
 
-        # Resume walking & still stuck -> alternates to 'a' + space
-        hfsm.step(PerceptionFrame(timestamp=5.0, coords=CoordReading(1408, 1778, 0.99)))
-        acts_u2 = hfsm.step(PerceptionFrame(timestamp=7.1, coords=CoordReading(1408, 1778, 0.99)))
-        assert any(isinstance(a, UnstickStrafeJumpIntent) and a.strafe_key == "a" for a in acts_u2)
+        # Resume walking with 1.2u jostle against rock -> escalates S -> D -> A -> W
+        hfsm.step(PerceptionFrame(timestamp=5.0, coords=CoordReading(1409.2, 1778, 0.99)))
+        acts_u2 = hfsm.step(PerceptionFrame(timestamp=7.1, coords=CoordReading(1409.2, 1778, 0.99)))
+        assert any(isinstance(a, UnstickStrafeJumpIntent) and a.strafe_key == "d" for a in acts_u2)
+        hfsm.step(PerceptionFrame(timestamp=8.0, coords=CoordReading(1409.2, 1778, 0.99)))
+        acts_u3 = hfsm.step(PerceptionFrame(timestamp=10.1, coords=CoordReading(1409.2, 1778, 0.99)))
+        assert any(isinstance(a, UnstickStrafeJumpIntent) and a.strafe_key == "a" for a in acts_u3)
     finally:
         db.close()
 
@@ -264,16 +267,16 @@ def test_post_kill_respawn_settle_zero_move_self_heal_and_pov_2frame_consensus()
         # Predicted Kalman drift must NEVER reset stuck timer
         pred_frame = PerceptionFrame(timestamp=11.2, coords=CoordReading(1075.0, 2638.0, 0.45, is_predicted=True))
         hfsm2.nav.steer_toward(Point2D(1075.0, 2638.0), target, "merchant", 11.2, 4.5, frame=pred_frame)
-        # Stages 1..4 in city -> w (forward jump), d (right jump), a (left jump), s (back-up + turn)
+        # Stages 1..4 in city -> s (back-up + alternating turn), d (right jump), a (left jump), w (forward jump)
         a1, _ = hfsm2.nav.steer_toward(pos, target, "merchant", 12.2, 4.5)
         a2, _ = hfsm2.nav.steer_toward(pos, target, "merchant", 14.4, 4.5)
         a3, _ = hfsm2.nav.steer_toward(pos, target, "merchant", 16.6, 4.5)
         a4, _ = hfsm2.nav.steer_toward(pos, target, "merchant", 18.8, 4.5)
         assert [next(a.strafe_key for a in acts if isinstance(a, UnstickStrafeJumpIntent)) for acts in (a1, a2, a3, a4)] == [
-            "w",
+            "s",
             "d",
             "a",
-            "s",
+            "w",
         ]
         # Stage 5 with < 1.0 total move -> releases W, preserves known_interface_mode (NO blind ESC flip loop!), flags wake-up!
         a5, _ = hfsm2.nav.steer_toward(pos, target, "merchant", 21.0, 4.5)

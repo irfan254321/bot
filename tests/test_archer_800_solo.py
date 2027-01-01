@@ -672,6 +672,91 @@ def test_archer_alive_outdoor_mode_switch_no_15s_freeze_and_resync_esc(tmp_path:
         db.close()
 
 
+def test_s_first_unstick_dead_enter_recovery_and_p0_chat_mode_kalman(tmp_path: Path):
+    import cv2
+    import numpy as np
+    from ryl_ai_bot.input.intents import ChatCommandIntent, DoubleClickIntent, MouseLookIntent, TapKeyIntent, UnstickStrafeJumpIntent
+    from ryl_ai_bot.models import UIClass
+    from ryl_ai_bot.perception.hud_reader import CoordKalman2D
+    from ryl_ai_bot.perception.pipeline import PerceptionPipeline
+
+    cfg = load_config("config/archer_800x600.yaml")
+    db = BotDatabase(tmp_path / "batch1_verify.sqlite3")
+    try:
+        hfsm = ArcherHFSM(cfg, db)
+        nav = hfsm.nav
+        nav.known_interface_mode = "keyboard"
+
+        # 1. City S-first unstick with alternating yaw (+110 -> -110) before D/A/W
+        nav.heading_deg = 270.0
+        nav._holding_w = True
+        nav.steer_toward(Point2D(1040, 2635), Point2D(990, 2671), "merchant", 1.0, 5.0)
+        s1 = nav.steer_toward(Point2D(1040, 2635), Point2D(990, 2671), "merchant", 3.2, 5.0)[0]
+        assert any(isinstance(a, UnstickStrafeJumpIntent) and a.strafe_key == "s" and a.hold_ms == 720 for a in s1)
+        assert any(isinstance(a, MouseLookIntent) and a.dx == 110 for a in s1)
+        # Skip through D, A, W with 1.2u building-jostle (< min_move=2.2u, >= 1.0u zero-move guard) -> stage 5 S flips yaw to -110!
+        yaw_s = [110]
+        t = 5.4
+        for _ in range(4):
+            acts_u = nav.steer_toward(Point2D(1041.2, 2635), Point2D(990, 2671), "merchant", t, 5.0)[0]
+            for a in acts_u:
+                if isinstance(a, UnstickStrafeJumpIntent) and a.strafe_key == "s":
+                    yaw_s.extend(m.dx for m in acts_u if isinstance(m, MouseLookIntent))
+            t += 2.2
+        assert -110 in yaw_s
+
+        # 2. Dead + open UI closes UI with 1x ESC (max 2x), then Try #1 has NO Enter, Try #2 clears Enter, Try #3 parity-closes Enter!
+        hfsm.transition(BotState.FARM_MOUSE, 20.0)
+        ui_inv = Detection(UIClass.BTN_REPAIR_ALL.value, 0.95, BBox(380, 520, 430, 550))
+        for dt in (20.1, 20.2, 20.3):
+            a_ui = hfsm.step(PerceptionFrame(timestamp=dt, coords=CoordReading(880, 2671, 0.99), self_hp_ratio=0.0, ui_detections=[ui_inv]))
+        assert any(isinstance(a, TapKeyIntent) and a.key == "esc" and a.reason == "dead_close_ui_before_respawn" for a in a_ui)
+
+        t1 = hfsm.step(PerceptionFrame(timestamp=22.5, coords=CoordReading(880, 2671, 0.99), self_hp_ratio=0.0))
+        assert not any(isinstance(a, TapKeyIntent) and a.key == "enter" for a in t1)
+        assert any(isinstance(a, DoubleClickIntent) for a in t1)
+        w1 = hfsm.step(PerceptionFrame(timestamp=23.5, coords=CoordReading(880, 2671, 0.99), self_hp_ratio=0.0))
+        assert any(isinstance(a, TapKeyIntent) and a.key == "w" for a in w1)
+
+        t2 = hfsm.step(PerceptionFrame(timestamp=24.8, coords=CoordReading(880, 2671, 0.99), self_hp_ratio=0.0))
+        assert any(isinstance(a, TapKeyIntent) and a.key == "enter" and "clear_chat_enter" in a.reason for a in t2)
+        assert any(isinstance(a, DoubleClickIntent) for a in t2)
+        hfsm.step(PerceptionFrame(timestamp=25.8, coords=CoordReading(880, 2671, 0.99), self_hp_ratio=0.0))
+
+        t3 = hfsm.step(PerceptionFrame(timestamp=27.1, coords=CoordReading(880, 2671, 0.99), self_hp_ratio=0.0))
+        assert any(isinstance(a, TapKeyIntent) and a.key == "enter" and "close_chat_enter_parity" in a.reason for a in t3)
+        assert any(isinstance(a, DoubleClickIntent) for a in t3)
+
+        # Failed CHAT_CMD arms _chat_may_be_open so Try #1 immediately taps Enter!
+        hfsm._reset_wake_state()
+        hfsm.notify_intent_failed(ChatCommandIntent(command="/setweather 50", reason="archer_set_night_weather_50"), 30.0)
+        assert hfsm._chat_may_be_open is True
+        hfsm.nav.stuck_zero_move_wake_needed = True
+        hfsm._last_wake_click_ts = -999.0
+        t_chat = hfsm.step(PerceptionFrame(timestamp=30.5, coords=CoordReading(880, 2671, 0.99), self_hp_ratio=0.0))
+        assert any(isinstance(a, TapKeyIntent) and a.key == "enter" for a in t_chat)
+
+        # 3. P0: Stale Kalman resets after >=8.0s silence (never locks out fresh OCR coords >120u away!)
+        kal = CoordKalman2D(max_jump_units=120.0)
+        kal.update(CoordReading(1077.0, 2630.0, 0.99), now=10.0)
+        r_fresh = kal.update(CoordReading(880.0, 2671.0, 0.96), now=19.0)
+        assert r_fresh is not None and not r_fresh.is_predicted and r_fresh.x == 880.0
+
+        # 4. P0: 'Press ESC key to play in Mouse Mode.' chat line detector (new line -> 'keyboard', static repeat -> None)
+        pipe = PerceptionPipeline(cfg)
+        esc_img = cv2.imread("dataset/hard_negatives_archer/hn_1798406840025_LEASH_RETURN_WASD_coords_unread.png")
+        w2_img = cv2.imread("dataset/raw_800x600/W2_combat_drop/W2_combat_drop_1797063678234.png")
+        assert esc_img is not None
+        assert pipe.detect_chat_keyboard_mode_notice(np.full((600, 800, 3), 10, dtype=np.uint8)) is None
+        assert pipe.detect_chat_keyboard_mode_notice(esc_img) == "keyboard"
+        assert pipe.detect_chat_keyboard_mode_notice(esc_img) is None  # static history ignored
+        if w2_img is not None:
+            assert pipe.detect_chat_keyboard_mode_notice(w2_img) is None
+        assert pipe.read_archer_self_hp_ratio(esc_img) == 1.0  # expanded drawer ROI y=533..551 works on Archer too!
+    finally:
+        db.close()
+
+
 def test_ui_archer_profile_teal_accent_and_capture_dir(tmp_path: Path):
     import numpy as np
 

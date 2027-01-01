@@ -156,6 +156,7 @@ class PerceptionFrame:
     exp_kill_event: bool = False
     wrong_npc_popup: bool = False
     verified_merchant_xy: tuple[int, int] | None = None
+    chat_mode_event: str | None = None
 
     def find_world(self, label: str | WorldClass) -> list[Detection]:
         key = label.value if isinstance(label, Enum) else label

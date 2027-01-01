@@ -204,6 +204,8 @@ class PerceptionPipeline:
         self._prev_exp_bottom: np.ndarray | None = None
         self._prev_exp_upper: np.ndarray | None = None
         self._prev_exp_4_bands: list[np.ndarray] | None = None
+        self._esc_notice_tmpl: np.ndarray | None = None
+        self._prev_esc_notice_bottom: np.ndarray | None = None
         self._exp_tpl: np.ndarray | None = None
         self._exp_tpl_tried: bool = False
         self._prev_self_hp_ratio: float | None = None
@@ -415,15 +417,13 @@ class PerceptionPipeline:
         hp_cfg = self.cfg.archer if (self.cfg.is_archer_mode or self.cfg.is_assassin_mode) else self.cfg.farming
         full_self_w = max(24.0, float(hp_cfg.get("self_full_hp_width_px", 68.0 * self.cfg.scale_x)))
         red_full = max(40.0, float(hp_cfg.get("self_red_full_hp_width_px", 81.0)))
-        # 1. Bottom-left red HP bar (expanded drawer y=533..551 on SIN 800; collapsed y=564..584 on Archer 800)
+        # 1. Bottom-left red HP bar (check expanded drawer y=533..551 first on BOTH Archer & SIN, then collapsed y=564..584)
         red_rois: list[tuple[int, int, int, int]] = []
-        if self.cfg.is_assassin_mode:
+        if self.cfg.is_assassin_mode or self.cfg.is_archer_mode:
             custom_roi = hp_cfg.get("self_red_hp_roi", [16, 533, 104, 551])
             if isinstance(custom_roi, (list, tuple)) and len(custom_roi) == 4:
                 red_rois.append(tuple(int(v) for v in custom_roi))  # type: ignore[arg-type]
-            red_rois.append((16, 564, 104, 584))
-        else:
-            red_rois.append((16, 564, 104, 584))
+        red_rois.append((16, 564, 104, 584))
         red_ratio: float | None = None
         for rx1, ry1, rx2, ry2 in red_rois:
             if fh < ry2 or fw < rx2:
@@ -738,6 +738,37 @@ class PerceptionPipeline:
                 return True
         return False
 
+    def detect_chat_keyboard_mode_notice(self, bgr: np.ndarray) -> str | None:
+        """Detect a newly printed 'Press ESC key to play in Mouse Mode.' line (<1ms, 0 FP vs W2/U2)."""
+        if bgr.ndim != 3 or bgr.shape[0] != 600 or bgr.shape[1] != 800 or int(bgr.max()) == 0:
+            return None
+        if self._esc_notice_tmpl is None:
+            from pathlib import Path
+            import cv2
+
+            p = Path(__file__).resolve().parent / "assets" / "chat_press_esc_mouse_800.png"
+            if not p.is_file():
+                return None
+            self._esc_notice_tmpl = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)
+            if self._esc_notice_tmpl is None:
+                return None
+        import cv2
+
+        band = self._green_excess_u8(bgr[564:585, 236:455])
+        prev = self._prev_esc_notice_bottom
+        self._prev_esc_notice_bottom = band
+        if prev is None or prev.shape != band.shape:
+            return None
+        if band.shape[0] < self._esc_notice_tmpl.shape[0] or band.shape[1] < self._esc_notice_tmpl.shape[1]:
+            return None
+        if int((np.abs(band.astype(np.int16) - prev.astype(np.int16)) >= 28).sum()) < 22:
+            return None
+        res = cv2.matchTemplate(band, self._esc_notice_tmpl, cv2.TM_CCOEFF_NORMED)
+        _, mx, _, _ = cv2.minMaxLoc(res)
+        if np.isfinite(mx) and float(mx) >= 0.78:
+            return "keyboard"
+        return None
+
     def process(
         self,
         bgr: np.ndarray,
@@ -877,6 +908,7 @@ class PerceptionPipeline:
 
         self_hp_ratio: float | None = None
         exp_kill_event = False
+        chat_mode_event: str | None = None
         if (
             not fast_mode_probe
             and state in WORLD_ACTIVE_STATES
@@ -886,6 +918,8 @@ class PerceptionPipeline:
             self_hp_ratio = self.read_archer_self_hp_ratio(bgr)
             if state == BotState.FARM_MOUSE:
                 exp_kill_event = self.detect_exp_gain_chat(bgr, scan_all_4_lines=self.cfg.is_assassin_mode)
+            if state in (BotState.FARM_MOUSE, BotState.LEASH_RETURN_WASD, BotState.TRAVEL_WASD_TO_SPOT):
+                chat_mode_event = self.detect_chat_keyboard_mode_notice(bgr)
 
         return PerceptionFrame(
             timestamp=now,
@@ -905,4 +939,5 @@ class PerceptionPipeline:
             exp_kill_event=exp_kill_event,
             wrong_npc_popup=wrong_npc_popup,
             verified_merchant_xy=verified_merchant_xy,
+            chat_mode_event=chat_mode_event,
         )

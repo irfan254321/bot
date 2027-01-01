@@ -38,6 +38,10 @@ class ArcherHFSM(BotHFSM):
         self._wake_check_tap_pending: bool = False
         self._wake_origin_coords: Point2D | None = None
         self._wake_cooldown_until: float = 0.0
+        self._wake_ui_esc_sent: int = 0
+        self._last_wake_ui_esc_ts: float = -999.0
+        self._chat_may_be_open: bool = False
+        self._last_chat_cmd_ts: float = -999.0
         self._drift_streak: int = 0
         self._coords_lost_since_ts: float | None = None
         self.total_buffs: int = 0
@@ -65,6 +69,8 @@ class ArcherHFSM(BotHFSM):
         self._wake_check_tap_pending = False
         self._wake_origin_coords = None
         self._wake_cooldown_until = 0.0
+        self._wake_ui_esc_sent = 0
+        self._chat_may_be_open = False
         self.nav.stuck_zero_move_wake_needed = False
 
     def _step_zero_move_or_dead_wakeup(
@@ -91,7 +97,15 @@ class ArcherHFSM(BotHFSM):
                 self._wake_origin_coords = None
 
         need_wake = self.nav.stuck_zero_move_wake_needed or self._zero_hp_streak >= 3
-        if not need_wake or frame.has_open_ui_window():
+        if not need_wake:
+            return None
+        if frame.has_open_ui_window():
+            # Dead with Inventory/Dialog open: close UI (max 2x ESC) instead of freezing forever!
+            if self._zero_hp_streak >= 3 and self._wake_ui_esc_sent < 2 and (now - self._last_wake_ui_esc_ts) >= 1.5:
+                self._wake_ui_esc_sent += 1
+                self._last_wake_ui_esc_ts = now
+                self.nav.notify_ui_closed_with_esc(now)
+                return list(stop_prefix) + [TapKeyIntent(key="esc", hold_ms=55, reason="dead_close_ui_before_respawn")]
             return None
         if now < self._wake_cooldown_until:
             return None
@@ -108,18 +122,34 @@ class ArcherHFSM(BotHFSM):
                 self._wake_clicks_sent = 0
                 self._wake_check_tap_pending = False
                 self._wake_origin_coords = None
+                self._wake_ui_esc_sent = 0
+                self._chat_may_be_open = False
                 self.nav.stuck_zero_move_wake_needed = False
                 self._wake_cooldown_until = now + 8.0
                 return None
             if is_real_coord and coords is not None and self._wake_origin_coords is None:
                 self._wake_origin_coords = coords
+            chat_recent = self._last_chat_cmd_ts >= 0.0 and (now - self._last_chat_cmd_ts) <= 8.0
+            send_enter = self._chat_may_be_open or chat_recent or self._wake_clicks_sent >= 1
+            enter_reason = (
+                f"{prefix}_dead_clear_chat_enter"
+                if (self._chat_may_be_open or chat_recent or self._wake_clicks_sent == 1)
+                else f"{prefix}_dead_close_chat_enter_parity"
+            )
+            if self._chat_may_be_open or chat_recent:
+                self._chat_may_be_open = False
+                self._last_chat_cmd_ts = -999.0
             self._last_wake_click_ts = now
             self._wake_clicks_sent += 1
             self._wake_check_tap_pending = True
             self.combat._release_lock(now, ignore_sec=0.0, clear_evade_pause=True)
+            enter_act: list[ActionIntent] = (
+                [TapKeyIntent(key="enter", hold_ms=45, reason=enter_reason)] if send_enter else []
+            )
             return (
                 full_prefix
                 + self.nav.release_walk(f"{prefix}_stop_w_before_wake")
+                + enter_act
                 + [
                     DoubleClickIntent(
                         x=self.cfg.screen_width // 2,
@@ -203,6 +233,8 @@ class ArcherHFSM(BotHFSM):
             buff_cd = float(self.cfg.archer.get("buff_interval_sec", 120.0))
             self.total_buffs = max(0, self.total_buffs - 1)
             self.last_buff_ts = now - buff_cd + 5.0
+        elif isinstance(intent, ChatCommandIntent):
+            self._chat_may_be_open = True
 
     def _step_emergency_heal(
         self,
@@ -463,6 +495,7 @@ class ArcherHFSM(BotHFSM):
             weather_cmd = self.should_refresh_weather(frame, now)
             if weather_cmd is not None and (self.last_weather_cmd_ts < 0.0 or self.combat.phase == ArcherPhase.SCAN):
                 self.last_weather_cmd_ts = now
+                self._last_chat_cmd_ts = now
                 self._weather_pending_after_travel = False
                 w_reason = "assassin_set_day_weather_11" if self.cfg.is_assassin_mode else "archer_set_night_weather_50"
                 return self._set_auto_loot_e(False, "archer_stop_e_before_weather") + [

@@ -34,6 +34,7 @@ class NavigationController:
         self._stuck_anchor_pos: Point2D | None = None
         self._stuck_anchor_ts: float = 0.0
         self._unstick_count: int = 0
+        self._s_unstick_flip: int = 1
         self._holding_w: bool = False
         self._last_w_refresh_ts: float = -999.0
         self._last_yaw_ts: float = -999.0
@@ -94,6 +95,7 @@ class NavigationController:
         self._stuck_anchor_pos = None
         self._stuck_anchor_ts = now
         self._unstick_count = 0
+        self._s_unstick_flip = 1
         self._zero_move_origin = None
         self._holding_w = False
         self._unverified_yaw_steps = 0
@@ -143,6 +145,18 @@ class NavigationController:
         elif kb_banner is not None and kb_banner.confidence >= 0.50:
             detected_mode = "keyboard"
             detected_conf = kb_banner.confidence
+
+        if detected_mode is None and frame.chat_mode_event == "keyboard" and not self._holding_w:
+            detected_mode = "keyboard"
+            detected_conf = 0.96
+            self.known_interface_mode = "keyboard"
+            self.awaiting_mode_banner_until = 0.0
+            self._pending_mode_after_esc = None
+            self._unsolicited_banner_mode = None
+            self._unsolicited_banner_streak = 0
+            self._esc_blind_failures = 0
+            self._esc_backoff_until = 0.0
+            self._last_banner_confirmed_ts = frame.timestamp
 
         if detected_mode is not None and not (
             detected_mode == "mouse" and bool(self.cfg.navigation.get("lock_keyboard_mode", False))
@@ -469,6 +483,7 @@ class NavigationController:
             self._stuck_anchor_pos = coords
             self._stuck_anchor_ts = now
             self._unstick_count = 0
+            self._s_unstick_flip = 1
             self._zero_move_origin = coords
             self.stuck_zero_move_wake_needed = False
             self._esc_reprobe_count = 0
@@ -503,18 +518,21 @@ class NavigationController:
 
             stage = ((self._unstick_count - 1) % 4) + 1
             if in_city:
-                # Stage 1: W+Space forward jump (fences/curbs); Stage 2: D+Space; Stage 3: A+Space; Stage 4: S back-up out of house wall!
-                mode_seq = ("w", "d", "a", "s")
-                hold_seq = (520, 820, 1050, 640)
-                yaw_seq = (0, 75, -115, 155)
+                # Stage 1: S back-up + alternating turn away -> 2) D+Space -> 3) A+Space -> 4) W+Space (low fences/curbs)
+                mode_seq = ("s", "d", "a", "w")
+                hold_seq = (720, 820, 980, 520)
+                yaw_seq = (110 * self._s_unstick_flip, 75, -110, 0)
             else:
-                mode_seq = ("d", "a", "w", "s")
-                hold_seq = (650, 850, 520, 620)
-                yaw_seq = (55, -90, 0, 140)
+                # Stage 1: S back-up + alternating turn away -> 2) D+Space -> 3) A+Space -> 4) W+Space
+                mode_seq = ("s", "d", "a", "w")
+                hold_seq = (650, 700, 850, 520)
+                yaw_seq = (105 * self._s_unstick_flip, 60, -90, 0)
 
             strafe = mode_seq[stage - 1]
             hold_ms = hold_seq[stage - 1]
             turn_dx = yaw_seq[stage - 1]
+            if strafe == "s":
+                self._s_unstick_flip *= -1
             self._heading_anchor_pos = None
             self._unverified_yaw_steps = 0
             self._last_w_refresh_ts = now

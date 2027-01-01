@@ -84,7 +84,12 @@ class CoordKalman2D:
             self._set_state(raw.x, raw.y, now)
             return raw
 
-        dt = max(0.02, min(2.0, now - self.last_ts))
+        dt_raw = now - self.last_ts
+        if dt_raw >= 8.0:
+            # Stale position after pause/respawn/black-screen: trust fresh OCR directly instead of rejecting >120u jump!
+            self._set_state(raw.x, raw.y, now)
+            return raw
+        dt = max(0.02, min(2.0, dt_raw))
         dist = ((raw.x - self.x) ** 2 + (raw.y - self.y) ** 2) ** 0.5
         # Guard against single-frame OCR truncated 4-digit Y (e.g. '3288' -> '328') while standing on spot
         if (
@@ -203,6 +208,11 @@ class OpenVinoHudOcr:
         x1, y1, x2, y2 = self.coords_roi
         crop = bgr[y1:y2, x1:x2]
         raw = parse_coord_tokens(self._detect_digits(crop))
+        if raw is None:
+            # Retry once with slightly relaxed confidence before falling back to Kalman prediction
+            raw = parse_coord_tokens(self._detect_digits(crop, conf_threshold=max(0.38, self.min_confidence - 0.15)))
+            if raw is not None and raw.confidence < 0.45:
+                raw = None
         return self.kalman.update(raw, now)
 
     def debug_coords_read(self, bgr: np.ndarray) -> str:
