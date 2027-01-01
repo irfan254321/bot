@@ -757,6 +757,75 @@ def test_s_first_unstick_dead_enter_recovery_and_p0_chat_mode_kalman(tmp_path: P
         db.close()
 
 
+def test_tier1_smooth_mouselook_watchdog_pause_exit_route_and_hn_quota(tmp_path: Path, monkeypatch):
+    import numpy as np
+    from ryl_ai_bot.input import win32_direct
+    from ryl_ai_bot.runtime.engine import BotRuntimeEngine
+
+    # 1. Smoothstep MOUSE_LOOK curve: exact total dx=120, ease-in/out (middle steps >= edge steps)
+    cfg = load_config("config/archer_800x600.yaml")
+    drv = win32_direct.Win32DirectInputDriver(cfg, dry_run=False)
+    sent: list[int] = []
+    monkeypatch.setattr(win32_direct, "_send_mouse_event", lambda flags, dx=0, dy=0: sent.append(int(dx)))
+    monkeypatch.setattr(drv, "_sleep_ms", lambda _ms: None)
+    drv._mouse_rel_steps(120, 0, 6, 0.0)
+    assert sum(sent) == 120 and len(sent) == 6
+    assert sent[2] >= sent[0] and sent[3] >= sent[5]
+
+    db = BotDatabase(tmp_path / "tier1.sqlite3")
+    try:
+        # 2. Watchdog pause shift: pausing 35s inside MAINTENANCE_OPEN_MERCHANT does NOT trigger 45s abort
+        hfsm = ArcherHFSM(cfg, db)
+        hfsm.nav.known_interface_mode = "keyboard"
+        hfsm.transition(BotState.MAINTENANCE_OPEN_MERCHANT, 10.0)
+        hfsm.maint.state_watchdog_start_ts = 10.0
+        hfsm.notify_inputs_released(12.0)
+        hfsm.notify_resumed(47.0)
+        assert abs(hfsm.maint.state_watchdog_start_ts - 45.0) <= 1e-6
+        hfsm.step(PerceptionFrame(timestamp=47.5, coords=CoordReading(990, 2671, 0.99)))
+        assert hfsm.state == BotState.MAINTENANCE_OPEN_MERCHANT
+
+        # 3. Archer exits General Merchant (990, 2671) straight west to fence_gap_entry (skips south tower corner!)
+        hfsm._next_state_after_city_maintenance(50.0, "repair_done", coords=Point2D(990.0, 2671.0))
+        assert hfsm.state == BotState.TRAVEL_WASD_TO_SPOT
+        assert cfg.travel_waypoints[hfsm.nav.travel_wp_index].name == "fence_gap_entry"
+
+        # 4. Hard-negative quota caps coords_unread so valuable low_conf_* combat frames are NEVER evicted!
+        hn_dir = tmp_path / "hn"
+        hn_dir.mkdir()
+        cfg.raw["database"]["hard_negative_dir"] = str(hn_dir)
+        cfg.raw["database"]["max_hard_negatives"] = 10
+        eng = BotRuntimeEngine(cfg=cfg, db=db, live=False)
+        for i in range(6):
+            p = hn_dir / f"hn_{100+i}_FARM_MOUSE_low_conf_dark_knight.png"
+            p.write_bytes(b"x")
+        for i in range(4):
+            p = hn_dir / f"hn_{200+i}_LEASH_RETURN_WASD_coords_unread.png"
+            p.write_bytes(b"x")
+        eng._save_hard_negative(
+            np.zeros((20, 20, 3), dtype=np.uint8),
+            PerceptionFrame(timestamp=999.0),
+            "coords_unread",
+            0.0,
+        )
+        # All 6 combat mob frames survive (oldest coords_unread evicted instead!)
+        assert len(list(hn_dir.glob("*low_conf_dark_knight.png"))) == 6
+
+        # 5. Auto stall snapshot creates PNG + JSON on 5 consecutive coords_unread frames
+        monkeypatch.chdir(tmp_path)
+        eng.hfsm.transition(BotState.LEASH_RETURN_WASD, 100.0)
+        for i in range(5):
+            eng._maybe_save_stall_snapshot(
+                np.zeros((20, 20, 3), dtype=np.uint8),
+                PerceptionFrame(timestamp=101.0 + i, coords=None),
+                101.0 + i,
+            )
+        stalls = list((tmp_path / "logs" / "stalls").glob("stall_*.json"))
+        assert len(stalls) == 1 and stalls[0].with_suffix(".png").exists()
+    finally:
+        db.close()
+
+
 def test_ui_archer_profile_teal_accent_and_capture_dir(tmp_path: Path):
     import numpy as np
 

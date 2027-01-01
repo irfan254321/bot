@@ -76,6 +76,8 @@ class BotRuntimeEngine:
         self._kill_requested = False
         self._black_frames = 0
         self._last_hard_neg_ts = -999.0
+        self._last_stall_snap_ts = -999.0
+        self._coords_unread_streak = 0
         self._last_drill_ui_check_ts = -999.0
         self._last_heartbeat_ts = -999.0
         self._last_focus_log_ts = -999.0
@@ -229,11 +231,24 @@ class BotRuntimeEngine:
         out_dir = Path(self.cfg.database.get("hard_negative_dir", "dataset/hard_negatives"))
         out_dir.mkdir(parents=True, exist_ok=True)
         max_hn = max(1, int(self.cfg.database.get("max_hard_negatives", 500)))
+        # Keep coords_unread capped (<=60) so low-conf combat mob frames are never starved out of the 500-file pool!
+        is_unread = failure_type == "coords_unread"
+        if is_unread:
+            unread_files = sorted(out_dir.glob("hn_*_coords_unread.png"), key=lambda p: p.stat().st_mtime)
+            max_unread = max(1, min(60, max_hn // 5))
+            while len(unread_files) >= max_unread:
+                oldest = unread_files.pop(0)
+                try:
+                    oldest.unlink()
+                except OSError:
+                    break
         existing = sorted(out_dir.glob("hn_*.png"), key=lambda p: p.stat().st_mtime)
         while len(existing) >= max_hn:
-            oldest = existing.pop(0)
+            # Prefer evicting coords_unread before valuable low_conf_* combat frames
+            evict = next((p for p in existing if "coords_unread" in p.name), existing[0])
+            existing.remove(evict)
             try:
-                oldest.unlink()
+                evict.unlink()
             except OSError:
                 break
         fname = f"hn_{int(frame.timestamp * 1000)}_{self.hfsm.state.value}_{failure_type}.png"
@@ -279,6 +294,56 @@ class BotRuntimeEngine:
         if uncertain:
             top = max(uncertain, key=lambda d: d.confidence)
             self._save_hard_negative(bgr, frame, f"low_conf_{top.label}", top.confidence)
+
+    def _maybe_save_stall_snapshot(self, bgr: np.ndarray, frame: PerceptionFrame, now: float) -> None:
+        """Auto-save compact PNG + JSON diagnostics (capped at 20 files) on real VM stalls or unread coords."""
+        if frame.coords is None and self.hfsm.state in (
+            BotState.LEASH_RETURN_WASD,
+            BotState.TRAVEL_WASD_TO_SPOT,
+            BotState.MAINTENANCE_WALK_MERCHANT,
+        ):
+            self._coords_unread_streak += 1
+        else:
+            self._coords_unread_streak = 0
+        walk_stall = (
+            self.hfsm.state in (BotState.LEASH_RETURN_WASD, BotState.MAINTENANCE_WALK_MERCHANT)
+            and (now - self.hfsm.state_entered_ts) >= 12.0
+            and self.hfsm.nav._unstick_count >= 2
+        )
+        reason = ""
+        if self._coords_unread_streak >= 5:
+            reason = f"coords_unread_{self._coords_unread_streak}"
+        elif walk_stall:
+            reason = f"walk_stall_u{self.hfsm.nav._unstick_count}"
+        if not reason or (now - self._last_stall_snap_ts) < 60.0:
+            return
+        self._last_stall_snap_ts = now
+        import json
+        import cv2
+
+        sdir = Path("logs/stalls")
+        sdir.mkdir(parents=True, exist_ok=True)
+        olds = sorted(sdir.glob("stall_*.png"), key=lambda p: p.stat().st_mtime)
+        while len(olds) >= 20:
+            old_png = olds.pop(0)
+            for p in (old_png, old_png.with_suffix(".json")):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+        stem = sdir / f"stall_{int(now * 1000)}_{self.hfsm.state.value}_{reason}"
+        cv2.imwrite(str(stem.with_suffix(".png")), bgr)
+        meta = {
+            "state": self.hfsm.state.value,
+            "mode": self.hfsm.nav.known_interface_mode,
+            "reason": reason,
+            "coords": [frame.coords.x, frame.coords.y] if frame.coords else None,
+            "hp": frame.self_hp_ratio,
+            "pov": frame.pov.value,
+            "unstick_count": self.hfsm.nav._unstick_count,
+        }
+        stem.with_suffix(".json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        logger.warning("Saved stall snapshot: %s", stem.with_suffix(".png"))
 
     def step_once(
         self,
@@ -347,6 +412,7 @@ class BotRuntimeEngine:
 
         if self._is_killed() or self.hfsm.paused:
             return []
+        self.hfsm.notify_resumed(now)
         consume_fn = getattr(self.driver, "consume_restarted", None)
         if callable(consume_fn) and consume_fn():
             self.hfsm.notify_inputs_released(now)
@@ -355,6 +421,7 @@ class BotRuntimeEngine:
         if callable(drill_alive_fn) and getattr(self.hfsm.farm, "drill_active", False) and not drill_alive_fn():
             self.hfsm.farm.drill_active = False
         self._check_and_log_hard_negatives(bgr, frame)
+        self._maybe_save_stall_snapshot(bgr, frame, now)
         if self.hfsm.state == BotState.BOOT_CALIBRATE and frame.coords is None and (now - self._last_boot_diag_ts) >= 6.0:
             self._last_boot_diag_ts = now
             logger.warning(

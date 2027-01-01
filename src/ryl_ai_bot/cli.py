@@ -88,9 +88,16 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("diagnose", help="Step-by-step test of capture, AI models, and AHK inside VM")
 
     args = parser.parse_args(argv)
+    from logging.handlers import RotatingFileHandler
+
+    Path("logs").mkdir(parents=True, exist_ok=True)
+    log_fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    file_h = RotatingFileHandler("logs/bot.log", maxBytes=2_000_000, backupCount=3, encoding="utf-8")
+    file_h.setFormatter(log_fmt)
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        handlers=[logging.StreamHandler(), file_h],
     )
     cfg_path = (
         "config/drill_1920x1080.yaml"

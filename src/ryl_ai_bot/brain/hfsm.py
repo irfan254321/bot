@@ -72,6 +72,7 @@ class BotHFSM:
         self._last_wake_ui_esc_ts: float = -999.0
         self._chat_may_be_open: bool = False
         self._last_chat_cmd_ts: float = -999.0
+        self._pause_started_ts: float | None = None
         self.paused: bool = False
 
     def _reset_loop_watchdog(self, coords: Point2D | None, now: float) -> None:
@@ -201,6 +202,21 @@ class BotHFSM:
         self.nav._holding_w = False
         self.nav._heading_anchor_pos = None
         self.nav._stuck_anchor_ts = now
+        if self._pause_started_ts is None:
+            self._pause_started_ts = now
+
+    def notify_resumed(self, now: float) -> None:
+        """Shift town/walk watchdogs forward by pause/focus-loss duration so resuming F9 never aborts repair."""
+        if self._pause_started_ts is None:
+            return
+        delta = max(0.0, now - self._pause_started_ts)
+        self._pause_started_ts = None
+        if delta <= 0.0:
+            return
+        self.state_entered_ts += delta
+        self.nav._stuck_anchor_ts += delta
+        if self.maint.state_watchdog_start_ts is not None:
+            self.maint.state_watchdog_start_ts += delta
 
     def notify_intent_failed(self, intent: ActionIntent, now: float) -> None:
         """Allow 1 immediate retry on failed emergency heal, or a 5s retry on failed 6-7-8 buff."""
@@ -402,7 +418,17 @@ class BotHFSM:
         self.transition(BotState.TRAVEL_WASD_TO_SPOT, now, f"{reason}_walk_overland")
         if coords is not None and self.cfg.travel_waypoints:
             if self.cfg.is_archer_mode:
-                self.nav.travel_wp_index = self.nav.select_forward_travel_wp_index(coords, self.cfg.travel_waypoints)
+                if coords.x <= 1005.0 and coords.y >= 2658.0:
+                    # From General Items Merchant (990, 2671), exit straight west past fence_gap_entry (avoid dipping south into tower!)
+                    fg_idx = next(
+                        (i for i, wp in enumerate(self.cfg.travel_waypoints) if wp.name == "fence_gap_entry"),
+                        None,
+                    )
+                    self.nav.travel_wp_index = (
+                        fg_idx if fg_idx is not None else self.nav.select_forward_travel_wp_index(coords, self.cfg.travel_waypoints)
+                    )
+                else:
+                    self.nav.travel_wp_index = self.nav.select_forward_travel_wp_index(coords, self.cfg.travel_waypoints)
             else:
                 # SIN 800 exits cleanly through caernarvon_north_gate (wp 0) when walking out from merchant plaza
                 self.nav.travel_wp_index = 0

@@ -411,8 +411,10 @@ HandleCommand(line) {
         prevX := 0
         prevY := 0
         Loop steps {
-            curX := Round((dx * A_Index) / steps)
-            curY := Round((dy * A_Index) / steps)
+            u := A_Index / steps
+            t := u * u * (3.0 - 2.0 * u)
+            curX := Round(dx * t)
+            curY := Round(dy * t)
             stepX := curX - prevX
             stepY := curY - prevY
             prevX := curX
@@ -420,7 +422,7 @@ HandleCommand(line) {
             if (stepX != 0 || stepY != 0) {
                 DllCall("mouse_event", "UInt", 0x0001, "Int", stepX, "Int", stepY, "UInt", 0, "UPtr", 0)
             }
-            Sleep 4
+            Sleep (A_Index = 1 || A_Index = steps ? 5 : 3)
         }
         return "OK|MOUSE_LOOK"
     }

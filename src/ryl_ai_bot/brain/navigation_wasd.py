@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import random
 
 from ryl_ai_bot.config import BotConfig
 from ryl_ai_bot.input.intents import (
@@ -62,6 +63,9 @@ class NavigationController:
         self._last_real_coords: Point2D | None = None
         self._last_real_coords_ts: float = -999.0
         self._last_walk_moved_ts: float = -999.0
+        self._rng = random.Random()
+        self._wp_jitter_key: str = ""
+        self._wp_jitter_xy: tuple[float, float] = (0.0, 0.0)
         self.travel_wp_index: int = 0
 
     @property
@@ -218,7 +222,7 @@ class NavigationController:
                 self._heading_anchor_pos = cur
             else:
                 dist = self._heading_anchor_pos.distance_to(cur)
-                if dist >= 3.2:
+                if dist >= 2.2:
                     self._last_walk_moved_ts = frame.timestamp
                     measured = world_bearing_deg(self._heading_anchor_pos, cur)
                     if self._unverified_yaw_steps >= 2 and self._pre_turn_heading_deg is not None:
@@ -401,6 +405,15 @@ class NavigationController:
             target_idx += 1
         return min(target_idx, len(waypoints) - 1)
 
+    def _soft_target(self, target: Point2D, target_name: str, arrival_radius: float) -> Point2D:
+        """Apply gentle <=1.6u variance on open intermediate waypoints so paths feel organic without clipping walls."""
+        if arrival_radius < 5.8 or "merchant" == target_name or target_name.endswith("spot_anchor") or target_name.endswith("spot_center"):
+            return target
+        if self._wp_jitter_key != target_name:
+            self._wp_jitter_key = target_name
+            self._wp_jitter_xy = (self._rng.uniform(-1.6, 1.6), self._rng.uniform(-1.6, 1.6))
+        return Point2D(target.x + self._wp_jitter_xy[0], target.y + self._wp_jitter_xy[1])
+
     def steer_toward(
         self,
         coords: Point2D | None,
@@ -569,14 +582,15 @@ class NavigationController:
                 intents.append(HoldKeyIntent(key="w", hold=True, reason=f"calibrate_heading->{target_name}"))
             return (intents, False)
 
-        bearing = world_bearing_deg(coords, target)
+        soft_target = self._soft_target(target, target_name, arrival_radius)
+        bearing = world_bearing_deg(coords, soft_target)
         err = wrap_angle_deg(bearing - self.heading_deg)
         yaw_px_per_deg = float(self.cfg.navigation.get("yaw_px_per_deg", 2.2))
         max_turn = int(self.cfg.navigation.get("max_turn_px", 120))
 
         can_send_yaw = not (self._holding_w and self._unverified_yaw_steps >= 2)
-        if can_send_yaw and abs(err) > 8.0 and (now - self._last_yaw_ts) >= 0.16:
-            raw_dx = int(round(err * yaw_px_per_deg * 0.72))
+        if can_send_yaw and abs(err) > 6.0 and (now - self._last_yaw_ts) >= 0.16:
+            raw_dx = int(round(err * yaw_px_per_deg * 0.68))
             dx = max(-max_turn, min(max_turn, raw_dx))
             if abs(dx) >= 4:
                 self._last_yaw_ts = now
@@ -597,7 +611,7 @@ class NavigationController:
                     MouseLookIntent(
                         dx=dx,
                         dy=0,
-                        steps=4,
+                        steps=6,
                         est_yaw_deg=est_yaw,
                         reason=f"steer_mouselook->{target_name} err={err:.1f}",
                     )

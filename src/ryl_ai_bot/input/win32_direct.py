@@ -284,8 +284,11 @@ class Win32DirectInputDriver:
         prev_y = 0
         n = max(1, int(steps))
         for i in range(1, n + 1):
-            cur_x = round((dx * i) / n)
-            cur_y = round((dy * i) / n)
+            u = i / n
+            # Smoothstep ease-in/ease-out curve (hits exact dx, dy at i == n)
+            t = u * u * (3.0 - 2.0 * u)
+            cur_x = round(dx * t)
+            cur_y = round(dy * t)
             sx = cur_x - prev_x
             sy = cur_y - prev_y
             prev_x = cur_x

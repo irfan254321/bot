@@ -442,7 +442,7 @@ def test_archer_and_sin_3h_repair_walks_overland_no_teleport(tmp_path: Path):
     from ryl_ai_bot.models import UIClass
 
     for cfg_path, spot_xy, expect_wp in [
-        ("config/archer_800x600.yaml", (880, 2671), 2),
+        ("config/archer_800x600.yaml", (880, 2671), 3),  # fence_gap_entry (skips merchant_north_pass tower corner!)
         ("config/assassin_dk_800x600.yaml", (1304, 2860), 0),
     ]:
         cfg = load_config(cfg_path)

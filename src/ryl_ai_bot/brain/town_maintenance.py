@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import random
 
 from ryl_ai_bot.brain.navigation_wasd import NavigationController
 from ryl_ai_bot.config import BotConfig
@@ -56,6 +57,8 @@ class TownMaintenanceController:
         self.locked_merchant_cx: float | None = None
         self.wrong_npc_spots: list[tuple[int, int, float]] = []
         self.last_npc_click_xy: tuple[int, int] | None = None
+        self._rng = random.Random()
+        self._merchant_radius_jitter: float = 0.0
 
     def reset_maintenance(self, trigger_reason: str = "timer_3h", keep_rewalk_flag: bool = False) -> None:
         self.last_action_ts = -999.0
@@ -87,6 +90,7 @@ class TownMaintenanceController:
         self.locked_merchant_cx = None
         self.wrong_npc_spots = []
         self.last_npc_click_xy = None
+        self._merchant_radius_jitter = self._rng.uniform(-1.0, 0.8)
         if not keep_rewalk_flag:
             self.rewalk_attempt_used = False
             self.trigger_reason = trigger_reason
@@ -135,7 +139,7 @@ class TownMaintenanceController:
         coords = Point2D(frame.coords.x, frame.coords.y) if frame.coords else None
         m_xy = self.cfg.navigation["general_merchant"]
         final_target = Point2D(float(m_xy[0]), float(m_xy[1]))
-        final_radius = float(self.cfg.navigation.get("merchant_arrival_radius", 5.5))
+        final_radius = max(3.8, float(self.cfg.navigation.get("merchant_arrival_radius", 5.5)) + self._merchant_radius_jitter)
         if coords is not None:
             dist_final = coords.distance_to(final_target)
             if dist_final <= final_radius:
@@ -151,9 +155,10 @@ class TownMaintenanceController:
 
         if coords is not None:
             dist_final = coords.distance_to(final_target)
+            lookahead_r = wp_radius + 2.0
             while self.merchant_wp_idx + 1 < len(wps):
                 wp_name, wp_pt = wps[self.merchant_wp_idx]
-                if coords.distance_to(wp_pt) <= wp_radius:
+                if coords.distance_to(wp_pt) <= lookahead_r:
                     self.merchant_wp_idx += 1
                     continue
                 # Never walk backwards away from Merchant plaza on rewalk retries
@@ -491,14 +496,16 @@ class TownMaintenanceController:
             ):
                 self.merchant_tab_sent = True
                 tab_prefix.append(TapKeyIntent(key="tab", hold_ms=55, reason="tap_tab_once_merchant"))
+            base_hover = int(self.cfg.ahk.get("npc_hover_settle_ms", 85))
+            base_hold = int(self.cfg.ahk.get("npc_click_hold_ms", 95))
             return (
                 tab_prefix
                 + [
                     NpcClickIntent(
                         x=click_x,
                         y=click_y,
-                        hover_ms=int(self.cfg.ahk.get("npc_hover_settle_ms", 85)),
-                        hold_ms=int(self.cfg.ahk.get("npc_click_hold_ms", 95)),
+                        hover_ms=max(60, base_hover + self._rng.randint(-12, 18)),
+                        hold_ms=max(55, base_hold + self._rng.randint(-10, 15)),
                         hold_shift=False,
                         reason=f"hover_click_merchant#{self.npc_retries}",
                     )
@@ -780,7 +787,7 @@ class TownMaintenanceController:
                 else "teleporter_from_spawn_waypoints"
             )
             wps = self._get_town_waypoints(route_key, grass_target, "addon_keep_teleporter")
-            wp_radius = float(self.cfg.navigation.get("town_waypoint_radius", 4.8))
+            wp_radius = float(self.cfg.navigation.get("town_waypoint_radius", 6.0))
             if coords is not None:
                 while self.teleport_wp_idx + 1 < len(wps):
                     _, wp_pt = wps[self.teleport_wp_idx]
