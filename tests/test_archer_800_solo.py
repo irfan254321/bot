@@ -753,6 +753,46 @@ def test_s_first_unstick_dead_enter_recovery_and_p0_chat_mode_kalman(tmp_path: P
         if w2_img is not None:
             assert pipe.detect_chat_keyboard_mode_notice(w2_img) is None
         assert pipe.read_archer_self_hp_ratio(esc_img) == 1.0  # expanded drawer ROI y=533..551 works on Archer too!
+
+        # Regression: stale 'Press ESC' notice after switch_to_mouse / fast_mode_probe must NOT flip Mouse -> Keyboard!
+        esc_shifted = esc_img.copy()
+        esc_shifted[564:585, 236:270] = np.clip(esc_shifted[564:585, 236:270].astype(int) + 60, 0, 255).astype(np.uint8)
+        assert pipe.detect_chat_keyboard_mode_notice(esc_shifted) is None  # prev already had the notice!
+        pipe.reset_esc_notice_cache(esc_img)
+        assert pipe.detect_chat_keyboard_mode_notice(esc_img) is None  # burst-seeded baseline ignores stale line
+        pipe.process(esc_img, now=30.0, state=BotState.FARM_MOUSE, fast_mode_probe=True, skip_ui=True)
+        assert pipe._prev_esc_notice_bottom is None  # fast_mode_probe resets baseline cleanly
+        hfsm2 = ArcherHFSM(cfg, db)
+        hfsm2.nav.known_interface_mode = "keyboard"
+        hfsm2.nav._last_banner_confirmed_ts = 1.0
+        hfsm2.transition(BotState.FARM_MOUSE, 2.0, "anchor")
+        hfsm2.step(PerceptionFrame(timestamp=2.0, coords=CoordReading(880, 2671, 0.99), self_hp_ratio=0.9))
+        hfsm2.nav.observe_frame(
+            PerceptionFrame(
+                timestamp=2.4,
+                ui_detections=[Detection(UIClass.BANNER_MODE_MOUSE.value, 0.95, BBox(320, 80, 480, 120))],
+            )
+        )
+        acts_after_stale = hfsm2.step(
+            PerceptionFrame(
+                timestamp=2.5,
+                coords=CoordReading(880, 2671, 0.99),
+                self_hp_ratio=0.9,
+                chat_mode_event="keyboard",
+            )
+        )
+        assert hfsm2.nav.known_interface_mode == "mouse"
+        assert not any(isinstance(a, TapKeyIntent) and a.key == "esc" for a in acts_after_stale)
+        # Once grace (3.0s) expires, a genuine new keyboard notice STILL updates mode!
+        hfsm2.nav.observe_frame(
+            PerceptionFrame(
+                timestamp=5.5,
+                coords=CoordReading(880, 2671, 0.99),
+                self_hp_ratio=0.9,
+                chat_mode_event="keyboard",
+            )
+        )
+        assert hfsm2.nav.known_interface_mode == "keyboard"
     finally:
         db.close()
 

@@ -448,6 +448,7 @@ class BotRuntimeEngine:
                 self.perception.reset_pov_cache()
             elif self.hfsm.state in (BotState.FARM_MOUSE, BotState.LEASH_RETURN_WASD):
                 self.perception.reset_pov_cache()
+                self.perception.reset_esc_notice_cache(None)
         for intent in intents:
             if self._is_killed() or self.hfsm.paused:
                 return []
@@ -516,6 +517,7 @@ class BotRuntimeEngine:
                     if burst_agree >= 2:
                         self.hfsm.nav.observe_frame(PerceptionFrame(timestamp=self._now(), ui_detections=ui_dets))
                         if not self.hfsm.nav.is_awaiting_mode_banner:
+                            self.perception.reset_esc_notice_cache(burst_img.bgr)
                             logger.info("Mode banner confirmed via fast burst -> %s", self.hfsm.nav.known_interface_mode)
                             break
         if (now - self._last_heartbeat_ts) >= 3.0:

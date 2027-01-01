@@ -58,6 +58,7 @@ class NavigationController:
         self._esc_backoff_until: float = 0.0
         self._outdoor_resync_done: bool = False
         self._last_banner_confirmed_ts: float = -999.0
+        self._last_mouse_banner_confirmed_ts: float = -999.0
         self._last_real_hp: float | None = None
         self._last_real_hp_ts: float = -999.0
         self._last_real_coords: Point2D | None = None
@@ -150,7 +151,17 @@ class NavigationController:
             detected_mode = "keyboard"
             detected_conf = kb_banner.confidence
 
-        if detected_mode is None and frame.chat_mode_event == "keyboard" and not self._holding_w:
+        # Ignore stale chat notice right after confirming Mouse Mode via banner (prevents flip Mouse -> Keyboard!)
+        mouse_recently_confirmed = (
+            self.known_interface_mode == "mouse"
+            and (frame.timestamp - self._last_mouse_banner_confirmed_ts) < 3.0
+        )
+        if (
+            detected_mode is None
+            and frame.chat_mode_event == "keyboard"
+            and not self._holding_w
+            and not mouse_recently_confirmed
+        ):
             detected_mode = "keyboard"
             detected_conf = 0.96
             self.known_interface_mode = "keyboard"
@@ -175,6 +186,8 @@ class NavigationController:
                 self._esc_blind_failures = 0
                 self._esc_backoff_until = 0.0
                 self._last_banner_confirmed_ts = frame.timestamp
+                if detected_mode == "mouse":
+                    self._last_mouse_banner_confirmed_ts = frame.timestamp
             elif (
                 not self._holding_w
                 and detected_mode != self.known_interface_mode
@@ -192,6 +205,8 @@ class NavigationController:
                     self._esc_blind_failures = 0
                     self._esc_backoff_until = 0.0
                     self._last_banner_confirmed_ts = frame.timestamp
+                    if detected_mode == "mouse":
+                        self._last_mouse_banner_confirmed_ts = frame.timestamp
             else:
                 self._unsolicited_banner_mode = None
                 self._unsolicited_banner_streak = 0

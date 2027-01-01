@@ -219,6 +219,19 @@ class PerceptionPipeline:
         self._raw_pov_streak_cnt = 0
         self._stable_pov = (POVClass.UNKNOWN, 0.0)
 
+    def reset_esc_notice_cache(self, bgr: np.ndarray | None = None) -> None:
+        """Clear or re-seed the chat 'Press ESC' baseline across mode switches and skipped probes."""
+        if (
+            bgr is not None
+            and bgr.ndim == 3
+            and bgr.shape[0] == 600
+            and bgr.shape[1] == 800
+            and int(bgr.max()) > 0
+        ):
+            self._prev_esc_notice_bottom = self._green_excess_u8(bgr[564:585, 236:455])
+        else:
+            self._prev_esc_notice_bottom = None
+
     def reset_pov_cache(self) -> None:
         """Clear cached POV classification across teleport / respawn transitions."""
         self.reset_pov_only()
@@ -226,6 +239,7 @@ class PerceptionPipeline:
         self._prev_exp_bottom = None
         self._prev_exp_upper = None
         self._prev_exp_4_bands = None
+        self._prev_esc_notice_bottom = None
         self._prev_self_hp_ratio = None
         self._last_self_hp_drop_ts = -999.0
 
@@ -766,6 +780,11 @@ class PerceptionPipeline:
         res = cv2.matchTemplate(band, self._esc_notice_tmpl, cv2.TM_CCOEFF_NORMED)
         _, mx, _, _ = cv2.minMaxLoc(res)
         if np.isfinite(mx) and float(mx) >= 0.78:
+            # Never re-fire on background flicker / scroll jitter of a notice that was already visible in prev!
+            prev_res = cv2.matchTemplate(prev, self._esc_notice_tmpl, cv2.TM_CCOEFF_NORMED)
+            _, prev_mx, _, _ = cv2.minMaxLoc(prev_res)
+            if np.isfinite(prev_mx) and float(prev_mx) >= 0.78:
+                return None
             return "keyboard"
         return None
 
@@ -920,6 +939,10 @@ class PerceptionPipeline:
                 exp_kill_event = self.detect_exp_gain_chat(bgr, scan_all_4_lines=self.cfg.is_assassin_mode)
             if state in (BotState.FARM_MOUSE, BotState.LEASH_RETURN_WASD, BotState.TRAVEL_WASD_TO_SPOT):
                 chat_mode_event = self.detect_chat_keyboard_mode_notice(bgr)
+            else:
+                self._prev_esc_notice_bottom = None
+        else:
+            self._prev_esc_notice_bottom = None
 
         return PerceptionFrame(
             timestamp=now,
