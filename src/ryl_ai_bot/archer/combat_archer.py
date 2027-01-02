@@ -368,7 +368,11 @@ class ArcherCombatController:
         ks_r = float(self.cfg.farming.get("anti_ks_player_radius_px", 155.0 * self.cfg.scale_x))
         p = self._player_center()
         min_click_y = float(self.cfg.farming.get("min_mob_click_y", 214.0 * self.cfg.scale_y))
+        if frame.pov == POVClass.SKY_TOO_LOW:
+            # Keep stricter ceiling when camera is tilted upward so sky noise is never clicked
+            min_click_y = max(min_click_y, 214.0 * self.cfg.scale_y)
         min_horizon_h = float(self.cfg.farming.get("min_horizon_mob_height", 44.0 * self.cfg.scale_y))
+        horizon_band = 20.0 * self.cfg.scale_y
         max_acq_dist = float(self.cfg.archer.get("max_acquire_dist_px", 230.0)) * self.cfg.scale_x
         close_prio_dist = float(self.cfg.archer.get("close_priority_dist_px", 130.0)) * self.cfg.scale_x
 
@@ -400,7 +404,7 @@ class ArcherCombatController:
             cx, cy = self._click_point(mob)
             if cy < min_click_y:
                 continue
-            if cy < (min_click_y + 12.0 * self.cfg.scale_y) and mob.bbox.height < min_horizon_h:
+            if cy < (min_click_y + horizon_band) and mob.bbox.height < min_horizon_h:
                 continue
             if not self.cfg.is_point_clickable(float(cx), float(cy)):
                 continue

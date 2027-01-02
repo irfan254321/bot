@@ -43,8 +43,8 @@ def test_ahk_key_seq_wire_format_and_bridge_handler():
     assert cfg.farming["weather_command"] == "/setweather 50"
     assert cfg.models["yolo_world"]["threads"] == 2
     assert cfg.models["yolo_world"]["backend"] == "onnxruntime"
-    assert cfg.farming["min_mob_click_y"] == 214.0
-    assert cfg.farming["min_horizon_mob_height"] == 44.0
+    assert cfg.farming["min_mob_click_y"] == 175.0
+    assert cfg.farming["min_horizon_mob_height"] == 40.0
     assert cfg.farming["pov_check_interval_sec"] == 0.15
     assert cfg.farming["pov_instant_confirm_confidence"] == 0.94
     assert cfg.farming["pov_pitch_step_dy"] == 72
@@ -431,14 +431,23 @@ def test_archer_qa_orphan_bar_cross_nms_tracker_range_split_hp_and_2line_exp():
     ctrl.reset()
 
     # 2. Range-first priority: close Elepan (<=230px) beats out-of-range Dark Knight (>230px) EVEN if DK has HP bar!
-    # Also rejects flat corpse boxes & horizon mobs above y=214 (matching GOLD 800)!
+    # Also accepts mid-far mobs on road (cy=175..213, h>=40), rejects sky-edge/tiny specks & flat corpses!
     near_ele = Detection("elepan", 0.90, BBox(410, 240, 450, 290), track_id=1)
     edge_dk = Detection("dark_knight", 0.90, BBox(740, 200, 790, 260), track_id=2, hp_ratio_est=0.6)
-    horizon_dk = Detection("dark_knight", 0.95, BBox(390, 160, 430, 210), track_id=98)  # click_y=186 < 214
+    horizon_dk = Detection("dark_knight", 0.95, BBox(390, 120, 430, 168), track_id=98)  # click_y=145 < 175
+    tiny_far_dk = Detection("dark_knight", 0.95, BBox(390, 165, 420, 200), track_id=96)  # click_y=183 < 195 & h=35 < 40
     corpse_dk = Detection("dark_knight", 0.95, BBox(340, 260, 405, 290), track_id=97)   # 65x30 flat corpse (2.17x)
-    acts_r = ctrl.step(PerceptionFrame(timestamp=2.0, coords=CoordReading(880, 2671, 0.99), world_detections=[horizon_dk, corpse_dk, edge_dk, near_ele]))
+    acts_r = ctrl.step(PerceptionFrame(timestamp=2.0, coords=CoordReading(880, 2671, 0.99), world_detections=[horizon_dk, tiny_far_dk, corpse_dk, edge_dk, near_ele]))
     assert ctrl.locked_mob_id == 1 and any(isinstance(a, ClickIntent) and "mob#1" in a.reason for a in acts_r)
     ctrl.reset()
+    # Mid-far road DK (cy=207, h=53) IS engaged on IDEAL_POV, and rejected while SKY_TOO_LOW!
+    road_far_dk = Detection("dark_knight", 0.88, BBox(220, 180, 270, 233), track_id=95)
+    assert ctrl.has_engageable_target(
+        PerceptionFrame(timestamp=2.2, coords=CoordReading(880, 2671, 0.99), pov=POVClass.IDEAL_POV, world_detections=[road_far_dk])
+    ) is True
+    assert ctrl.has_engageable_target(
+        PerceptionFrame(timestamp=2.3, coords=CoordReading(880, 2671, 0.99), pov=POVClass.SKY_TOO_LOW, world_detections=[road_far_dk])
+    ) is False
     close_dk = Detection("dark_knight", 0.88, BBox(440, 250, 490, 300), track_id=3)
     far_chipped_dk = Detection("dark_knight", 0.92, BBox(620, 240, 670, 290), track_id=4, hp_ratio_est=0.8)
     acts_dk = ctrl.step(PerceptionFrame(timestamp=2.5, coords=CoordReading(880, 2671, 0.99), world_detections=[close_dk, far_chipped_dk]))

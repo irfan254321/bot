@@ -168,8 +168,8 @@ navigation:
 
 farming:
   player_center: [400, 312]
-  min_mob_click_y: 214.0
-  min_horizon_mob_height: 44.0
+  min_mob_click_y: 175.0
+  min_horizon_mob_height: 40.0
   full_hp_bar_width_px: 64.0
   pov_check_interval_sec: 0.15
   pov_instant_confirm_confidence: 0.94
