@@ -508,11 +508,19 @@ class BotRuntimeEngine:
                 executed
                 and self.live
                 and getattr(intent, "key", None) == "esc"
-                and (intent.reason.startswith("switch_to_") or intent.reason.startswith("probe_mode_esc"))
+                and (
+                    intent.reason.startswith("switch_to_")
+                    or intent.reason.startswith("probe_mode_esc")
+                    or intent.reason.startswith("close_open_ui_before_")
+                )
             ):
-                # Wait past initial fade-in (~0.26s) and require 2 agreeing reads so alpha~0.5 grass never misreads Mouse as Keyboard
+                # Wait past initial fade-in (~0.26s) and prefer 2 agreeing Sobel-verified reads;
+                # if slow VM only catches 1 high-conf (>=0.88) Sobel-verified banner before loop end, accept it!
                 last_burst_mode: str | None = None
+                last_burst_conf: float = 0.0
+                last_burst_bgr: np.ndarray | None = None
                 burst_agree = 0
+                confirmed = False
                 for burst_idx in range(8):
                     if self._is_killed() or self.hfsm.paused:
                         return []
@@ -523,22 +531,50 @@ class BotRuntimeEngine:
                     if burst_img.mean_luma < black_thr:
                         continue
                     ui_dets = self.perception.detect_ui_verified(burst_img.bgr)
-                    b_mouse = any(d.label == UIClass.BANNER_MODE_MOUSE.value and d.confidence >= 0.50 for d in ui_dets)
-                    b_kb = any(d.label == UIClass.BANNER_MODE_KEYBOARD.value and d.confidence >= 0.50 for d in ui_dets)
-                    b_mode = "mouse" if b_mouse else ("keyboard" if b_kb else None)
-                    if b_mode is None:
+                    valid_m = [
+                        d for d in ui_dets
+                        if d.label == UIClass.BANNER_MODE_MOUSE.value
+                        and d.confidence >= 0.50
+                        and self.hfsm.nav._is_valid_banner_box(d)
+                    ]
+                    valid_k = [
+                        d for d in ui_dets
+                        if d.label == UIClass.BANNER_MODE_KEYBOARD.value
+                        and d.confidence >= 0.50
+                        and self.hfsm.nav._is_valid_banner_box(d)
+                    ]
+                    m_conf = max((d.confidence for d in valid_m), default=0.0)
+                    k_conf = max((d.confidence for d in valid_k), default=0.0)
+                    if m_conf == 0.0 and k_conf == 0.0:
                         continue
+                    b_mode = "mouse" if m_conf >= k_conf else "keyboard"
+                    b_conf = max(m_conf, k_conf)
                     if b_mode == last_burst_mode:
                         burst_agree += 1
                     else:
                         last_burst_mode = b_mode
                         burst_agree = 1
+                    last_burst_conf = b_conf
+                    last_burst_bgr = burst_img.bgr
                     if burst_agree >= 2:
-                        self.hfsm.nav.observe_frame(PerceptionFrame(timestamp=self._now(), ui_detections=ui_dets))
-                        if not self.hfsm.nav.is_awaiting_mode_banner:
-                            self.perception.reset_esc_notice_cache(burst_img.bgr)
-                            logger.info("Mode banner confirmed via fast burst -> %s", self.hfsm.nav.known_interface_mode)
-                            break
+                        self.hfsm.nav.confirm_banner_mode(b_mode, self._now())
+                        self.perception.reset_esc_notice_cache(burst_img.bgr)
+                        logger.info("Mode banner confirmed via fast burst -> %s", self.hfsm.nav.known_interface_mode)
+                        confirmed = True
+                        break
+                if (
+                    not confirmed
+                    and last_burst_mode is not None
+                    and last_burst_conf >= 0.88
+                    and last_burst_bgr is not None
+                ):
+                    self.hfsm.nav.confirm_banner_mode(last_burst_mode, self._now())
+                    self.perception.reset_esc_notice_cache(last_burst_bgr)
+                    logger.info(
+                        "Mode banner confirmed via single Sobel-verified burst hit -> %s (c=%.2f)",
+                        last_burst_mode,
+                        last_burst_conf,
+                    )
         if (now - self._last_heartbeat_ts) >= 3.0:
             self._last_heartbeat_ts = now
             c_str = f"({int(frame.coords.x)},{int(frame.coords.y)})" if frame.coords else "None"

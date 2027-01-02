@@ -59,6 +59,8 @@ class ArcherCombatController:
         self.total_kills: int = 0
         self.total_loot_presses: int = 0
         self.consecutive_unengaged_timeouts: int = 0
+        self.unengaged_lock_attempts: int = 0
+        self.first_unengaged_lock_ts: float | None = None
 
     def _release_lock(self, now: float, ignore_sec: float = 0.0, clear_evade_pause: bool = True) -> None:
         if ignore_sec > 0.0:
@@ -95,6 +97,8 @@ class ArcherCombatController:
         self.engaged_mob_until.clear()
         self.recent_other_players.clear()
         self.consecutive_unengaged_timeouts = 0
+        self.unengaged_lock_attempts = 0
+        self.first_unengaged_lock_ts = None
 
     def _anti_ks_enabled(self) -> bool:
         return bool(self.cfg.archer.get("anti_ks_enabled", False))
@@ -472,6 +476,9 @@ class ArcherCombatController:
             self.last_hp_drop_ts = now
             self.hp_bar_missing_since_ts = None
             self.missing_since_ts = None
+            self.unengaged_lock_attempts += 1
+            if self.first_unengaged_lock_ts is None:
+                self.first_unengaged_lock_ts = now
             p = self._player_center()
             ck = click_acts[0]
             dist_px = int(round(math.hypot(ck.x - p.x, ck.y - p.y))) if isinstance(ck, ClickIntent) else -1
@@ -519,6 +526,8 @@ class ArcherCombatController:
         if frame.exp_kill_event:
             self.last_exp_kill_ts = now
             self.consecutive_unengaged_timeouts = 0
+            self.unengaged_lock_attempts = 0
+            self.first_unengaged_lock_ts = None
         exp_latched = self.last_exp_kill_ts >= 0.0 and (now - self.last_exp_kill_ts) <= float(a_cfg.get("exp_kill_latch_sec", 1.5))
 
         if self.phase != ArcherPhase.LOCKED_RANGED:
@@ -578,6 +587,8 @@ class ArcherCombatController:
         if locked_bar is not None:
             self.saw_hp_bar = True
             self.consecutive_unengaged_timeouts = 0
+            self.unengaged_lock_attempts = 0
+            self.first_unengaged_lock_ts = None
             if self._anti_ks_enabled() and self.locked_mob_id is not None and self.locked_mob_id >= 0:
                 self.engaged_mob_until[self.locked_mob_id] = now + float(self.cfg.farming.get("engaged_mob_memory_sec", 120.0))
             self.locked_bar_last_pos = Point2D(locked_bar.bbox.cx, locked_bar.bbox.cy)
@@ -654,6 +665,8 @@ class ArcherCombatController:
                 ignore = retry_ignore
             logger.info("Archer BRAKE missed walk mob#%s", mid)
             self.consecutive_unengaged_timeouts = 0
+            self.unengaged_lock_attempts = 0
+            self.first_unengaged_lock_ts = None
             self._release_lock(now, ignore_sec=ignore)
             return self.brake_ground_walk("archer_brake_missed_ground_walk")
 

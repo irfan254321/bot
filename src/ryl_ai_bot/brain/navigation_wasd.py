@@ -74,6 +74,27 @@ class NavigationController:
     def is_awaiting_mode_banner(self) -> bool:
         return self.awaiting_mode_banner_until > 0.0
 
+    def on_chat_command_sent(self, now: float) -> None:
+        """Clear mouse-banner grace & flag mode_unverified because /setweather contains w/a/s if Enter desyncs."""
+        self._last_mouse_banner_confirmed_ts = -999.0
+        self.mode_unverified = True
+
+    def confirm_banner_mode(self, mode: str, now: float) -> None:
+        """Directly apply a Sobel-verified mode banner confirmation (e.g. from ESC burst loop)."""
+        self.known_interface_mode = mode
+        self.awaiting_mode_banner_until = 0.0
+        self._pending_mode_after_esc = None
+        self._unsolicited_banner_mode = None
+        self._unsolicited_banner_streak = 0
+        self._non_rotating_streak = 0
+        self._esc_blind_failures = 0
+        self._esc_reprobe_count = 0
+        self._esc_backoff_until = 0.0
+        self._last_banner_confirmed_ts = now
+        self.mode_unverified = False
+        if mode == "mouse":
+            self._last_mouse_banner_confirmed_ts = now
+
     def notify_ui_closed_with_esc(self, now: float) -> None:
         """Give UI window 0.55s to vanish after ESC so mode switcher does not double-tap ESC."""
         self.ui_close_grace_until = max(self.ui_close_grace_until, now + 0.55)
@@ -156,7 +177,7 @@ class NavigationController:
         # Ignore stale chat notice right after confirming Mouse Mode via banner (prevents flip Mouse -> Keyboard!)
         mouse_recently_confirmed = (
             self.known_interface_mode == "mouse"
-            and (frame.timestamp - self._last_mouse_banner_confirmed_ts) < 3.0
+            and (frame.timestamp - self._last_mouse_banner_confirmed_ts) < 1.5
         )
         if (
             detected_mode is None
@@ -172,6 +193,7 @@ class NavigationController:
             self._unsolicited_banner_mode = None
             self._unsolicited_banner_streak = 0
             self._esc_blind_failures = 0
+            self._esc_reprobe_count = 0
             self._esc_backoff_until = 0.0
             self._last_banner_confirmed_ts = frame.timestamp
             self.mode_unverified = False
@@ -187,6 +209,7 @@ class NavigationController:
                 self._unsolicited_banner_streak = 0
                 self._non_rotating_streak = 0
                 self._esc_blind_failures = 0
+                self._esc_reprobe_count = 0
                 self._esc_backoff_until = 0.0
                 self._last_banner_confirmed_ts = frame.timestamp
                 self.mode_unverified = False
@@ -207,6 +230,7 @@ class NavigationController:
                     self._unsolicited_banner_mode = None
                     self._unsolicited_banner_streak = 0
                     self._esc_blind_failures = 0
+                    self._esc_reprobe_count = 0
                     self._esc_backoff_until = 0.0
                     self._last_banner_confirmed_ts = frame.timestamp
                     self.mode_unverified = False
@@ -358,7 +382,7 @@ class NavigationController:
             self._last_mode_toggle_ts = now
             self.awaiting_mode_banner_until = now + 1.50
             prefix = self.release_walk("stop_walk_for_mode_switch")
-            return prefix + [TapKeyIntent(key="esc", hold_ms=55, reason=reason)]
+            return prefix + [TapKeyIntent(key="esc", hold_ms=75, reason=reason)]
         return []
 
     def start_mode_probe(self, now: float) -> list[ActionIntent]:
@@ -372,7 +396,7 @@ class NavigationController:
         self._last_mode_toggle_ts = now
         self.awaiting_mode_banner_until = now + 1.50
         return self.release_walk("stop_walk_for_mode_probe") + [
-            TapKeyIntent(key="esc", hold_ms=55, reason="probe_mode_esc_unengaged")
+            TapKeyIntent(key="esc", hold_ms=75, reason="probe_mode_esc_unengaged")
         ]
 
     def is_mode_ready(

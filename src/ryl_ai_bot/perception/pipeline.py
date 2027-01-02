@@ -72,8 +72,8 @@ def verify_mode_banner_crop(bgr: np.ndarray, bbox: BBox) -> str | None:
     if inner.shape[1] < 40:
         return None
     gray = cv2.cvtColor(inner, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    # Real INTERFACE TYPE banners always contain bright white/silver glyphs (rejects dark town walls/trees)
-    if float(np.percentile(gray, 98)) < 145.0:
+    # Real INTERFACE TYPE banners contain bright glyphs even mid-fade (e.g. U4_596449 p98=111; rejects dark walls/trees)
+    if float(np.percentile(gray, 98)) < 95.0:
         return None
 
     gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
@@ -206,6 +206,7 @@ class PerceptionPipeline:
         self._prev_exp_4_bands: list[np.ndarray] | None = None
         self._esc_notice_tmpl: np.ndarray | None = None
         self._prev_esc_notice_bottom: np.ndarray | None = None
+        self._prev_esc_4_bands: list[np.ndarray] | None = None
         self._exp_tpl: np.ndarray | None = None
         self._exp_tpl_tried: bool = False
         self._prev_self_hp_ratio: float | None = None
@@ -220,7 +221,7 @@ class PerceptionPipeline:
         self._stable_pov = (POVClass.UNKNOWN, 0.0)
 
     def reset_esc_notice_cache(self, bgr: np.ndarray | None = None) -> None:
-        """Clear or re-seed the chat 'Press ESC' baseline across mode switches and skipped probes."""
+        """Clear or re-seed the 4-line chat 'Press ESC' baseline across mode switches and skipped probes."""
         if (
             bgr is not None
             and bgr.ndim == 3
@@ -228,8 +229,11 @@ class PerceptionPipeline:
             and bgr.shape[1] == 800
             and int(bgr.max()) > 0
         ):
-            self._prev_esc_notice_bottom = self._green_excess_u8(bgr[564:585, 236:455])
+            ge = self._green_excess_u8(bgr[510:585, 236:455])
+            self._prev_esc_4_bands = [ge[6:26, :], ge[22:42, :], ge[38:58, :], ge[54:74, :]]
+            self._prev_esc_notice_bottom = self._prev_esc_4_bands[-1]
         else:
+            self._prev_esc_4_bands = None
             self._prev_esc_notice_bottom = None
 
     def reset_pov_cache(self) -> None:
@@ -239,6 +243,7 @@ class PerceptionPipeline:
         self._prev_exp_bottom = None
         self._prev_exp_upper = None
         self._prev_exp_4_bands = None
+        self._prev_esc_4_bands = None
         self._prev_esc_notice_bottom = None
         self._prev_self_hp_ratio = None
         self._last_self_hp_drop_ts = -999.0
@@ -757,7 +762,7 @@ class PerceptionPipeline:
         return False
 
     def detect_chat_keyboard_mode_notice(self, bgr: np.ndarray) -> str | None:
-        """Detect a newly printed 'Press ESC key to play in Mouse Mode.' line (<1ms, 0 FP vs W2/U2)."""
+        """Detect a newly printed 'Press ESC key to play in Mouse Mode.' across bottom 4 chat lines (anti-scroll)."""
         if bgr.ndim != 3 or bgr.shape[0] != 600 or bgr.shape[1] != 800 or int(bgr.max()) == 0:
             return None
         if self._esc_notice_tmpl is None:
@@ -772,23 +777,33 @@ class PerceptionPipeline:
                 return None
         import cv2
 
-        band = self._green_excess_u8(bgr[564:585, 236:455])
-        prev = self._prev_esc_notice_bottom
-        self._prev_esc_notice_bottom = band
-        if prev is None or prev.shape != band.shape:
+        ge = self._green_excess_u8(bgr[510:585, 236:455])
+        bands = [ge[6:26, :], ge[22:42, :], ge[38:58, :], ge[54:74, :]]
+        prev_bands = self._prev_esc_4_bands
+        self._prev_esc_4_bands = bands
+        self._prev_esc_notice_bottom = bands[-1]
+        if prev_bands is None or len(prev_bands) != 4:
             return None
-        if band.shape[0] < self._esc_notice_tmpl.shape[0] or band.shape[1] < self._esc_notice_tmpl.shape[1]:
-            return None
-        if int((np.abs(band.astype(np.int16) - prev.astype(np.int16)) >= 28).sum()) < 22:
-            return None
-        res = cv2.matchTemplate(band, self._esc_notice_tmpl, cv2.TM_CCOEFF_NORMED)
-        _, mx, _, _ = cv2.minMaxLoc(res)
-        if np.isfinite(mx) and float(mx) >= 0.78:
-            # Never re-fire on background flicker / scroll jitter of a notice that was already visible in prev!
-            prev_res = cv2.matchTemplate(prev, self._esc_notice_tmpl, cv2.TM_CCOEFF_NORMED)
-            _, prev_mx, _, _ = cv2.minMaxLoc(prev_res)
-            if np.isfinite(prev_mx) and float(prev_mx) >= 0.78:
-                return None
+        th, tw = self._esc_notice_tmpl.shape[:2]
+
+        def _changed(cur: np.ndarray, old: np.ndarray) -> bool:
+            return cur.shape == old.shape and int((np.abs(cur.astype(np.int16) - old.astype(np.int16)) >= 28).sum()) >= 22
+
+        def _score(b: np.ndarray) -> float:
+            if b.shape[0] < th or b.shape[1] < tw:
+                return 0.0
+            res = cv2.matchTemplate(b, self._esc_notice_tmpl, cv2.TM_CCOEFF_NORMED)
+            _, mx, _, _ = cv2.minMaxLoc(res)
+            return float(mx) if np.isfinite(mx) else 0.0
+
+        for idx, band in enumerate(bands):
+            if not _changed(band, prev_bands[idx]):
+                continue
+            if _score(band) < 0.78:
+                continue
+            # Ignore stale notice sitting still or scrolling upward from any same/lower chat row
+            if any((not _changed(band, pb)) or _score(pb) >= 0.78 for pb in prev_bands[idx:]):
+                continue
             return "keyboard"
         return None
 
@@ -944,8 +959,10 @@ class PerceptionPipeline:
             if state in (BotState.FARM_MOUSE, BotState.LEASH_RETURN_WASD, BotState.TRAVEL_WASD_TO_SPOT):
                 chat_mode_event = self.detect_chat_keyboard_mode_notice(bgr)
             else:
+                self._prev_esc_4_bands = None
                 self._prev_esc_notice_bottom = None
         else:
+            self._prev_esc_4_bands = None
             self._prev_esc_notice_bottom = None
 
         return PerceptionFrame(

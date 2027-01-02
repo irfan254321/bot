@@ -1003,6 +1003,109 @@ def test_archer_dead_expanded_hp_0_of_4397_and_outdoor_death_recovery(tmp_path: 
         db.close()
 
 
+def test_deep_mode_recovery_faded_banner_4line_chat_weather_and_stalled_attempts(tmp_path: Path):
+    import cv2
+    import numpy as np
+    from ryl_ai_bot.input.intents import TapKeyIntent
+    from ryl_ai_bot.models import UIClass
+    from ryl_ai_bot.perception.pipeline import PerceptionPipeline, verify_mode_banner_crop
+    from ryl_ai_bot.runtime.engine import BotRuntimeEngine
+
+    cfg = load_config("config/archer_800x600.yaml")
+    pipe = PerceptionPipeline(cfg)
+
+    # 1. Faded Keyboard banner (U4_596449 p98=111) MUST verify as 'keyboard' (old p98>=145 rejected it!)
+    u4_faded = Path("dataset/raw_800x600/U4_mode_banners_dura/U4_mode_banners_dura_1797065596449.png")
+    if u4_faded.exists():
+        im_f = cv2.imread(str(u4_faded))
+        dets_f = pipe.detect_ui_verified(im_f)
+        assert any(d.label == UIClass.BANNER_MODE_KEYBOARD.value and d.confidence >= 0.88 for d in dets_f)
+
+    # 2. 4-line anti-scroll chat notice catches Spot 2 'Press ESC...' pushed onto lines 2-4, rejects static & scroll-up!
+    s2_esc = Path("dataset/raw_assassin_dk_800x600/W1_mobs/W1_mobs_1798433714746.png")
+    if s2_esc.exists():
+        im_s2 = cv2.imread(str(s2_esc))
+        pipe.reset_esc_notice_cache(None)
+        assert pipe.detect_chat_keyboard_mode_notice(np.full((600, 800, 3), 10, dtype=np.uint8)) is None
+        assert pipe.detect_chat_keyboard_mode_notice(im_s2) == "keyboard"
+        assert pipe.detect_chat_keyboard_mode_notice(im_s2) is None  # static ignored
+        # Simulated scroll UP by 16px (exact chat line pitch: same notice moved from y=26..39 -> y=10..23) MUST be ignored!
+        scrolled = np.full((600, 800, 3), 10, dtype=np.uint8)
+        scrolled[494:584, :] = im_s2[510:600, :]
+        assert pipe.detect_chat_keyboard_mode_notice(scrolled) is None
+
+    db = BotDatabase(tmp_path / "deep_mode.sqlite3")
+    try:
+        # 3. confirm_banner_mode resets _esc_reprobe_count & on_chat_command_sent clears mouse grace + sets mode_unverified
+        hfsm = ArcherHFSM(cfg, db)
+        hfsm.nav._esc_reprobe_count = 2
+        hfsm.nav.confirm_banner_mode("mouse", 10.0)
+        assert hfsm.nav._esc_reprobe_count == 0 and hfsm.nav.mode_unverified is False
+        assert hfsm.nav._last_mouse_banner_confirmed_ts == pytest.approx(10.0)
+        hfsm.nav.on_chat_command_sent(10.5)
+        assert hfsm.nav.mode_unverified is True and hfsm.nav._last_mouse_banner_confirmed_ts < 0.0
+
+        # 4. Stalled unengaged_lock_attempts triggers probe_mode_esc_unengaged even when mobs walk off-screen (Step 3)!
+        hfsm2 = ArcherHFSM(cfg, db)
+        hfsm2.transition(BotState.FARM_MOUSE, 20.0)
+        hfsm2.nav.confirm_banner_mode("mouse", 20.0)
+        hfsm2.last_weather_cmd_ts = 20.0
+        hfsm2._weather_pending_after_travel = False
+        hfsm2.last_buff_ts = 20.0
+        mob = Detection("dark_knight", 0.95, BBox(480, 240, 530, 300), track_id=11)
+        f_no = lambda t: PerceptionFrame(timestamp=t, coords=CoordReading(880, 2671, 0.99), self_hp_ratio=0.9, world_detections=[])
+        f_yes = lambda t: PerceptionFrame(timestamp=t, coords=CoordReading(880, 2671, 0.99), self_hp_ratio=0.9, world_detections=[mob])
+        # Lock #1 (t=21) -> vanishes (t=23.5) -> Lock #2 (t=25) -> vanishes (t=27.5) -> Lock #3 (t=31.2, span=10.2s)
+        hfsm2.step(f_yes(21.0))
+        hfsm2.step(f_no(21.2))
+        hfsm2.step(f_no(23.6))  # release via Step 3 (mob gone!)
+        hfsm2.step(f_yes(25.0))
+        hfsm2.step(f_no(25.2))
+        hfsm2.step(f_no(27.6))
+        hfsm2.step(f_yes(31.2))
+        acts_p = hfsm2.step(f_yes(31.4))
+        assert any(isinstance(a, TapKeyIntent) and a.key == "esc" and a.reason == "probe_mode_esc_unengaged" for a in acts_p)
+
+        # 5. Engine ESC burst accepts single Sobel-verified (>=0.88) banner on slow VM frame & clears awaiting flag
+        eng = BotRuntimeEngine(cfg=cfg, db=db, live=True)
+        eng.driver.execute = lambda _i: True  # type: ignore[method-assign]
+        eng.hfsm.transition(BotState.FARM_MOUSE, 1.0)
+        eng.hfsm.nav.known_interface_mode = "keyboard"
+        eng.hfsm.nav._last_banner_confirmed_ts = 0.0
+        eng.hfsm.nav._last_mode_toggle_ts = -10.0
+        eng.hfsm.last_weather_cmd_ts = 1.0
+        eng.hfsm._weather_pending_after_travel = False
+        eng.hfsm.last_buff_ts = 1.0
+        calls = {"n": 0}
+        class _FakeImg:
+            mean_luma = 50.0
+            bgr = np.full((600, 800, 3), 20, dtype=np.uint8)
+        def _fake_grab(_x, _y):
+            calls["n"] += 1
+            return _FakeImg()
+        eng.capture.grab_region = _fake_grab  # type: ignore[method-assign]
+        # Main frame skips banner; burst catches single Sobel-verified 'keyboard' banner on burst call #3!
+        def _fake_ui(_bgr):
+            if calls["n"] == 3:
+                return [Detection(UIClass.BANNER_MODE_KEYBOARD.value, 0.91, BBox(320, 80, 480, 120))]
+            return []
+        eng.perception.detect_ui_verified = _fake_ui  # type: ignore[method-assign]
+        eng.perception.process = lambda **_kw: PerceptionFrame(  # type: ignore[method-assign]
+            timestamp=5.0, coords=CoordReading(880, 2671, 0.99), self_hp_ratio=0.9, mean_luma=50.0
+        )
+        import time as _t
+        orig_sleep = _t.sleep
+        _t.sleep = lambda _s: None  # type: ignore[assignment]
+        try:
+            eng.step_once(np.full((600, 800, 3), 20, dtype=np.uint8), now=5.0)
+        finally:
+            _t.sleep = orig_sleep
+        assert eng.hfsm.nav.known_interface_mode == "keyboard" and eng.hfsm.nav.mode_unverified is False
+        assert eng.hfsm.nav.is_awaiting_mode_banner is False
+    finally:
+        db.close()
+
+
 def test_tier1_smooth_mouselook_watchdog_pause_exit_route_and_hn_quota(tmp_path: Path, monkeypatch):
     import numpy as np
     from ryl_ai_bot.input import win32_direct

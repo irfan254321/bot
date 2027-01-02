@@ -554,13 +554,21 @@ class ArcherHFSM(BotHFSM):
                 return self._set_auto_loot_e(False, "archer_stop_e_mode_sync") + mode_intents
 
             # Closed-loop recovery: if clicking real mobs keeps timing out unengaged with 0 movement
-            # (classic silent Mouse -> Keyboard desync after missed banner), run 1x verified ESC probe!
+            # (or repeated lock attempts yield zero HP bars / EXP / ground-walk across 5.5-10s), run 1x verified ESC probe!
             need_uneng = 1 if self.nav.mode_unverified else 2
+            need_attempts, need_sec = (2, 5.5) if self.nav.mode_unverified else (3, 10.0)
+            stalled_attempts = (
+                self.combat.unengaged_lock_attempts >= need_attempts
+                and self.combat.first_unengaged_lock_ts is not None
+                and (now - self.combat.first_unengaged_lock_ts) >= need_sec
+            )
             if (
-                self.combat.consecutive_unengaged_timeouts >= need_uneng
+                (self.combat.consecutive_unengaged_timeouts >= need_uneng or stalled_attempts)
                 and (now - self._last_mode_reprobe_ts) >= 12.0
             ):
                 self.combat.consecutive_unengaged_timeouts = 0
+                self.combat.unengaged_lock_attempts = 0
+                self.combat.first_unengaged_lock_ts = None
                 self._last_mode_reprobe_ts = now
                 self.combat._release_lock(now, ignore_sec=0.0, clear_evade_pause=True)
                 return self._set_auto_loot_e(False, "archer_stop_e_mode_reprobe") + self.nav.start_mode_probe(now)
@@ -571,6 +579,7 @@ class ArcherHFSM(BotHFSM):
                 self.last_weather_cmd_ts = now
                 self._last_chat_cmd_ts = now
                 self._weather_pending_after_travel = False
+                self.nav.on_chat_command_sent(now)
                 w_reason = "assassin_set_day_weather_11" if self.cfg.is_assassin_mode else "archer_set_night_weather_50"
                 return self._set_auto_loot_e(False, "archer_stop_e_before_weather") + [
                     ChatCommandIntent(command=weather_cmd, reason=w_reason)
