@@ -864,7 +864,7 @@ def test_s_first_unstick_dead_enter_recovery_and_p0_chat_mode_kalman(tmp_path: P
 
 def test_archer_dead_expanded_hp_0_of_4397_and_outdoor_death_recovery(tmp_path: Path):
     import cv2
-    from ryl_ai_bot.input.intents import DoubleClickIntent
+    from ryl_ai_bot.input.intents import DoubleClickIntent, TapKeyIntent
     from ryl_ai_bot.perception.pipeline import PerceptionPipeline
 
     cfg = load_config("config/archer_800x600.yaml")
@@ -921,6 +921,61 @@ def test_archer_dead_expanded_hp_0_of_4397_and_outdoor_death_recovery(tmp_path: 
         acts_wait = hfsm2.step(f_dead_farm(16.8))
         assert not any(isinstance(a, ClickIntent) for a in acts_wait)
         assert hfsm2._wake_cooldown_until == pytest.approx(19.8)
+
+        # 3. Silent Mouse -> Keyboard recovery:
+        #    (a) wake_tap_w immediately marks mode='keyboard' & mode_unverified=True!
+        hfsm3 = ArcherHFSM(cfg, db)
+        hfsm3.transition(BotState.FARM_MOUSE, 0.5)
+        hfsm3.nav.known_interface_mode = "mouse"
+        hfsm3._wake_check_tap_pending = True
+        hfsm3._last_wake_click_ts = 1.0
+        hfsm3.nav.stuck_zero_move_wake_needed = True
+        acts_w = hfsm3.step(PerceptionFrame(timestamp=2.0, coords=CoordReading(880, 2671, 0.99), self_hp_ratio=0.9))
+        assert any(isinstance(a, TapKeyIntent) and a.key == "w" for a in acts_w)
+        assert hfsm3.nav.known_interface_mode == "keyboard" and hfsm3.nav.mode_unverified is True
+
+        #    (b) FARM_MOUSE with missed banner (mode_unverified=True) re-probes via ESC after 1 unengaged timeout!
+        hfsm4 = ArcherHFSM(cfg, db)
+        hfsm4.transition(BotState.FARM_MOUSE, 10.0)
+        hfsm4.nav.known_interface_mode = "mouse"
+        hfsm4.nav.mode_unverified = True
+        hfsm4.last_weather_cmd_ts = 10.0
+        hfsm4._weather_pending_after_travel = False
+        hfsm4.last_buff_ts = 10.0
+        f_mob = lambda t: PerceptionFrame(
+            timestamp=t, coords=CoordReading(880, 2671, 0.99), self_hp_ratio=0.9, world_detections=[mob]
+        )
+        hfsm4.step(f_mob(11.0))  # lock mob#5
+        hfsm4.step(f_mob(13.0))  # 1x reclick at 2.0s
+        hfsm4.step(f_mob(15.2))  # unengaged timeout (4.2s, 0 movement) -> consecutive_unengaged_timeouts = 1
+        assert hfsm4.combat.consecutive_unengaged_timeouts == 1
+        acts_probe = hfsm4.step(f_mob(15.4))
+        assert any(isinstance(a, TapKeyIntent) and a.key == "esc" and a.reason == "probe_mode_esc_unengaged" for a in acts_probe)
+        assert hfsm4.nav.is_awaiting_mode_banner is True
+
+        #    (c) Confirmed Mouse Mode (mode_unverified=False) requires 2 consecutive unengaged timeouts before probing!
+        hfsm5 = ArcherHFSM(cfg, db)
+        hfsm5.transition(BotState.FARM_MOUSE, 20.0)
+        hfsm5.nav.known_interface_mode = "mouse"
+        hfsm5.nav.mode_unverified = False
+        hfsm5.last_weather_cmd_ts = 20.0
+        hfsm5._weather_pending_after_travel = False
+        hfsm5.last_buff_ts = 20.0
+        mob2 = Detection("dark_knight", 0.95, BBox(510, 240, 560, 300), track_id=6)
+        f_m = lambda t, ds: PerceptionFrame(
+            timestamp=t, coords=CoordReading(880, 2671, 0.99), self_hp_ratio=0.9, world_detections=ds
+        )
+        hfsm5.step(f_m(21.0, [mob]))
+        hfsm5.step(f_m(23.0, [mob]))  # 1x reclick
+        hfsm5.step(f_m(25.2, [mob]))  # 1st timeout -> NOT probing yet!
+        assert hfsm5.combat.consecutive_unengaged_timeouts == 1
+        acts_no_probe = hfsm5.step(f_m(25.4, [mob2]))
+        assert not any(isinstance(a, TapKeyIntent) and a.key == "esc" for a in acts_no_probe)
+        hfsm5.step(f_m(27.4, [mob2]))  # 1x reclick
+        hfsm5.step(f_m(29.6, [mob2]))  # 2nd consecutive timeout -> probes via ESC!
+        assert hfsm5.combat.consecutive_unengaged_timeouts == 2
+        acts_probe2 = hfsm5.step(f_m(29.8, [mob2]))
+        assert any(isinstance(a, TapKeyIntent) and a.key == "esc" and a.reason == "probe_mode_esc_unengaged" for a in acts_probe2)
     finally:
         db.close()
 

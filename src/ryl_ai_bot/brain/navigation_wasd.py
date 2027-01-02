@@ -59,6 +59,7 @@ class NavigationController:
         self._outdoor_resync_done: bool = False
         self._last_banner_confirmed_ts: float = -999.0
         self._last_mouse_banner_confirmed_ts: float = -999.0
+        self.mode_unverified: bool = False
         self._last_real_hp: float | None = None
         self._last_real_hp_ts: float = -999.0
         self._last_real_coords: Point2D | None = None
@@ -87,6 +88,7 @@ class NavigationController:
         """Reset heading & wait out city splash after /kill or respawn; preserve mode when client keeps it."""
         if not preserve_mode:
             self.known_interface_mode = None
+            self.mode_unverified = False
         self.heading_deg = None
         self.awaiting_mode_banner_until = 0.0
         self._unsolicited_banner_mode = None
@@ -172,6 +174,7 @@ class NavigationController:
             self._esc_blind_failures = 0
             self._esc_backoff_until = 0.0
             self._last_banner_confirmed_ts = frame.timestamp
+            self.mode_unverified = False
 
         if detected_mode is not None and not (
             detected_mode == "mouse" and bool(self.cfg.navigation.get("lock_keyboard_mode", False))
@@ -186,6 +189,7 @@ class NavigationController:
                 self._esc_blind_failures = 0
                 self._esc_backoff_until = 0.0
                 self._last_banner_confirmed_ts = frame.timestamp
+                self.mode_unverified = False
                 if detected_mode == "mouse":
                     self._last_mouse_banner_confirmed_ts = frame.timestamp
             elif (
@@ -205,6 +209,7 @@ class NavigationController:
                     self._esc_blind_failures = 0
                     self._esc_backoff_until = 0.0
                     self._last_banner_confirmed_ts = frame.timestamp
+                    self.mode_unverified = False
                     if detected_mode == "mouse":
                         self._last_mouse_banner_confirmed_ts = frame.timestamp
             else:
@@ -216,8 +221,10 @@ class NavigationController:
             if self.awaiting_mode_banner_until > 0.0 and frame.timestamp >= self.awaiting_mode_banner_until:
                 alive_outdoor = self._pending_mode_after_esc is not None and self._is_alive_outdoor(frame, frame.timestamp)
                 if alive_outdoor:
-                    # Never drop _pending_mode_after_esc or freeze 15s when an alive outdoor character misses a banner!
+                    # Never drop _pending_mode_after_esc or freeze 15s when an alive outdoor character misses a banner,
+                    # but flag mode_unverified=True so FARM_MOUSE re-probes quickly if clicks stop engaging!
                     self.known_interface_mode = self._pending_mode_after_esc
+                    self.mode_unverified = True
                     self._esc_backoff_until = max(self._esc_backoff_until, frame.timestamp + 0.65)
                 else:
                     self._esc_blind_failures += 1
@@ -226,6 +233,7 @@ class NavigationController:
                     self._esc_backoff_until = max(self._esc_backoff_until, frame.timestamp + backoff)
                     if self._pending_mode_after_esc is not None and self._esc_blind_failures == 1:
                         self.known_interface_mode = self._pending_mode_after_esc
+                        self.mode_unverified = True
                 self._pending_mode_after_esc = None
                 self.awaiting_mode_banner_until = 0.0
 
@@ -311,6 +319,7 @@ class NavigationController:
 
         if self._pending_mode_after_esc is not None:
             self.known_interface_mode = self._pending_mode_after_esc
+            self.mode_unverified = True
             self._pending_mode_after_esc = None
             if self.known_interface_mode == target_mode:
                 return []
@@ -339,6 +348,17 @@ class NavigationController:
             prefix = self.release_walk("stop_walk_for_mode_switch")
             return prefix + [TapKeyIntent(key="esc", hold_ms=55, reason=reason)]
         return []
+
+    def start_mode_probe(self, now: float) -> list[ActionIntent]:
+        """Force a single verified ESC mode probe (used when FARM_MOUSE clicks fail to engage mobs)."""
+        self.known_interface_mode = None
+        self.mode_unverified = True
+        self._pending_mode_after_esc = None
+        self._last_mode_toggle_ts = now
+        self.awaiting_mode_banner_until = now + 1.50
+        return self.release_walk("stop_walk_for_mode_probe") + [
+            TapKeyIntent(key="esc", hold_ms=55, reason="probe_mode_esc_unengaged")
+        ]
 
     def is_mode_ready(
         self,

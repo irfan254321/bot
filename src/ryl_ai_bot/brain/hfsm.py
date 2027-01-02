@@ -155,6 +155,9 @@ class BotHFSM:
             return None
         if self._wake_check_tap_pending and (now - self._last_wake_click_ts) >= 0.85:
             self._wake_check_tap_pending = False
+            # Pressing W in RYL immediately switches Mouse Mode -> Keyboard Mode!
+            self.nav.known_interface_mode = "keyboard"
+            self.nav.mode_unverified = True
             return [TapKeyIntent(key="w", hold_ms=180, reason="stuck_wake_tap_w")]
         max_clicks = max(1, int(self.cfg.navigation.get("dead_wake_double_click_max", 3)))
         if (now - self._last_wake_click_ts) >= 2.0:

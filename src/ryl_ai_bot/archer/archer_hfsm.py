@@ -45,6 +45,7 @@ class ArcherHFSM(BotHFSM):
         self._last_chat_cmd_ts: float = -999.0
         self._drift_streak: int = 0
         self._coords_lost_since_ts: float | None = None
+        self._last_mode_reprobe_ts: float = -999.0
         self.total_buffs: int = 0
         self.total_heals: int = 0
 
@@ -117,6 +118,9 @@ class ArcherHFSM(BotHFSM):
         full_prefix = list(stop_prefix) + (self._set_auto_loot_e(False, f"{prefix}_stop_e_wake") if stop_e_on_wake else [])
         if self._wake_check_tap_pending and (now - self._last_wake_click_ts) >= 0.85:
             self._wake_check_tap_pending = False
+            # Pressing W in RYL immediately switches Mouse Mode -> Keyboard Mode!
+            self.nav.known_interface_mode = "keyboard"
+            self.nav.mode_unverified = True
             return full_prefix + [TapKeyIntent(key="w", hold_ms=180, reason=f"{prefix}_wake_tap_w")]
 
         max_clicks = max(1, int(self.cfg.navigation.get("dead_wake_double_click_max", 3)))
@@ -543,6 +547,18 @@ class ArcherHFSM(BotHFSM):
             mode_intents = self.nav.ensure_mode("mouse", now, frame)
             if mode_intents or not self.nav.is_mode_ready("mouse", now, frame):
                 return self._set_auto_loot_e(False, "archer_stop_e_mode_sync") + mode_intents
+
+            # Closed-loop recovery: if clicking real mobs keeps timing out unengaged with 0 movement
+            # (classic silent Mouse -> Keyboard desync after missed banner), run 1x verified ESC probe!
+            need_uneng = 1 if self.nav.mode_unverified else 2
+            if (
+                self.combat.consecutive_unengaged_timeouts >= need_uneng
+                and (now - self._last_mode_reprobe_ts) >= 12.0
+            ):
+                self.combat.consecutive_unengaged_timeouts = 0
+                self._last_mode_reprobe_ts = now
+                self.combat._release_lock(now, ignore_sec=0.0, clear_evade_pause=True)
+                return self._set_auto_loot_e(False, "archer_stop_e_mode_reprobe") + self.nav.start_mode_probe(now)
 
             # Keep configured weather locked (/setweather 50 for Archer night, /setweather 11 for SIN day)
             weather_cmd = self.should_refresh_weather(frame, now)
