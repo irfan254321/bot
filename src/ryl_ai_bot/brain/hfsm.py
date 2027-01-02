@@ -418,15 +418,19 @@ class BotHFSM:
         self.transition(BotState.TRAVEL_WASD_TO_SPOT, now, f"{reason}_walk_overland")
         if coords is not None and self.cfg.travel_waypoints:
             if self.cfg.is_archer_mode:
-                if coords.x <= 1005.0 and coords.y >= 2658.0:
+                exit_wp_name = str(self.cfg.navigation.get("city_exit_wp_name", "fence_gap_entry")).strip()
+                if exit_wp_name and coords.x <= 1005.0 and coords.y >= 2658.0:
                     # From General Items Merchant (990, 2671), exit straight west past fence_gap_entry (avoid dipping south into tower!)
-                    fg_idx = next(
-                        (i for i, wp in enumerate(self.cfg.travel_waypoints) if wp.name == "fence_gap_entry"),
+                    ex_idx = next(
+                        (i for i, wp in enumerate(self.cfg.travel_waypoints) if wp.name == exit_wp_name),
                         None,
                     )
                     self.nav.travel_wp_index = (
-                        fg_idx if fg_idx is not None else self.nav.select_forward_travel_wp_index(coords, self.cfg.travel_waypoints)
+                        ex_idx if ex_idx is not None else self.nav.select_forward_travel_wp_index(coords, self.cfg.travel_waypoints)
                     )
+                elif not exit_wp_name:
+                    # SIN NE route exits cleanly through caernarvon_north_gate (wp 0)
+                    self.nav.travel_wp_index = 0
                 else:
                     self.nav.travel_wp_index = self.nav.select_forward_travel_wp_index(coords, self.cfg.travel_waypoints)
             else:

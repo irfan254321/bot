@@ -64,6 +64,7 @@ navigation:
   lock_keyboard_mode: false
   city_radius: 105.0
   city_box: [960.0, 2450.0, 1260.0, 2840.0]
+  active_spot: "west_880"
   spot_center: [880.0, 2671.0]
   max_axis_drift: 40.0
   drift_return_arrival_radius: 6.0
@@ -72,6 +73,7 @@ navigation:
   leash_return_radius: 6.0
   travel_route_dist_threshold: 80.0
   travel_arrival_radius: 8.0
+  city_exit_wp_name: "fence_gap_entry"
   walk_pov_fix_cooldown_sec: 0.45
   travel_waypoints:
     - name: caernarvon_west_1
@@ -92,6 +94,77 @@ navigation:
     - name: archer_spot_anchor
       x: 880.0
       y: 2671.0
+  spots:
+    west_880:
+      label: "1: Barat (880)"
+      spot_center: [880.0, 2671.0]
+      max_axis_drift: 40.0
+      drift_return_arrival_radius: 6.0
+      leash_radius: 40.0
+      hard_leash_radius: 60.0
+      leash_return_radius: 6.0
+      travel_arrival_radius: 8.0
+      city_spawn: [1077.0, 2630.0]
+      city_radius: 105.0
+      city_box: [960.0, 2450.0, 1260.0, 2840.0]
+      city_exit_wp_name: "fence_gap_entry"
+      travel_waypoints:
+        - name: caernarvon_west_1
+          x: 1059.0
+          y: 2632.0
+        - name: caernarvon_meadow
+          x: 1021.0
+          y: 2644.0
+        - name: merchant_north_pass
+          x: 982.0
+          y: 2651.0
+        - name: fence_gap_entry
+          x: 947.0
+          y: 2668.0
+        - name: dirt_road_west
+          x: 910.0
+          y: 2673.0
+        - name: archer_spot_anchor
+          x: 880.0
+          y: 2671.0
+    sin_ne_1304:
+      label: "2: SIN NE (1304)"
+      spot_center: [1304.0, 2860.0]
+      max_axis_drift: 60.0
+      drift_return_arrival_radius: 10.0
+      leash_radius: 60.0
+      hard_leash_radius: 145.0
+      leash_return_radius: 10.0
+      travel_arrival_radius: 10.0
+      city_spawn: [1080.0, 2633.0]
+      city_radius: 95.0
+      city_box: [960.0, 2480.0, 1220.0, 2705.0]
+      city_exit_wp_name: ""
+      travel_waypoints:
+        - name: caernarvon_north_gate
+          x: 1053.0
+          y: 2687.0
+        - name: north_road_2722
+          x: 1032.0
+          y: 2722.0
+        - name: road_junction_2755
+          x: 1022.0
+          y: 2755.0
+        - name: east_road_2800
+          x: 1090.0
+          y: 2800.0
+        - name: east_road_2833
+          x: 1164.0
+          y: 2833.0
+        - name: east_road_2850
+          x: 1244.0
+          y: 2850.0
+        - name: east_road_2857
+          x: 1284.0
+          y: 2857.0
+        - name: assassin_spot_center
+          x: 1304.0
+          y: 2860.0
 
 farming:
   player_center: [400, 312]

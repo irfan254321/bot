@@ -36,7 +36,7 @@ AMBER = "#e0a030"
 RED = "#c0392b"
 MONO = "Consolas"
 
-MAIN_W, MAIN_H = 516, 355
+MAIN_W, MAIN_H = 516, 360
 MINI_W, MINI_H = 296, 26
 
 ALL_PROFILES: list[tuple[str, str, str, str]] = [
@@ -166,6 +166,10 @@ class StudioApp:
         if self.is_archer or self.is_assassin:
             self.cfg.raw.setdefault("archer", {})["dark_knight_only"] = init_dk_only
         self.var_dk_only = tk.BooleanVar(value=init_dk_only)
+        init_spot = self._load_active_spot_pref()
+        if init_spot:
+            self.cfg.apply_spot_preset(init_spot)
+        self.spot_btns: dict[str, tk.Button] = {}
 
         self._build_profile_bar()
         self._build_tabs()
@@ -265,6 +269,9 @@ class StudioApp:
         if self.is_archer or self.is_assassin:
             self.cfg.raw.setdefault("archer", {})["dark_knight_only"] = dk_only
         self.var_dk_only.set(dk_only)
+        saved_spot = self._load_active_spot_pref()
+        if saved_spot:
+            self.cfg.apply_spot_preset(saved_spot)
         self._apply_profile_theme()
         self.bus.push_log(f"{time.strftime('%H:%M:%S')} [INFO] Profil aktif: {PROFILE_MAP[key][0]}")
         if self.history.winfo_ismapped():
@@ -288,6 +295,7 @@ class StudioApp:
         self.banner.configure(highlightbackground=self.accent)
         self._sync_repair_controls()
         self._sync_dk_only_controls()
+        self._rebuild_spot_row()
         for b in (self.btn_start, self.btn_pause, self.btn_stop):
             b.configure(highlightbackground=self.accent)
         self.cap_top.configure(highlightbackground=self.accent)
@@ -418,9 +426,10 @@ class StudioApp:
             bd=0,
         )
 
+        self.spot_row = tk.Frame(self.deck, bg=BG)
         self.log = tk.Text(
             self.deck,
-            height=6,
+            height=4,
             bg="#0c0d11",
             fg="#b9c4b0",
             font=(MONO, 8),
@@ -741,6 +750,63 @@ class StudioApp:
         self._sync_dk_only_controls()
         mode_lbl = "Dark Knight Only" if enabled else "Dark Knight + Elepan"
         self.bus.push_log(f"{time.strftime('%H:%M:%S')} [INFO] Target: {mode_lbl}")
+
+    def _load_active_spot_pref(self) -> str:
+        presets = self.cfg.spot_presets
+        if not presets:
+            return ""
+        saved = self._ensure_hist_db().get_setting("active_spot")
+        if saved and saved in presets:
+            return saved
+        return self.cfg.active_spot_key
+
+    def _rebuild_spot_row(self) -> None:
+        for child in self.spot_row.winfo_children():
+            child.destroy()
+        self.spot_btns.clear()
+        presets = self.cfg.spot_presets
+        if not presets:
+            if self.spot_row.winfo_manager():
+                self.spot_row.pack_forget()
+            return
+        tk.Label(self.spot_row, text="SPOT", bg=BG, fg=MUTED, font=(MONO, 7, "bold")).pack(side="left", padx=(0, 6))
+        active_key = self.cfg.active_spot_key
+        for key, spec in presets.items():
+            label = str(spec.get("label", key))
+            is_active = key == active_key
+            btn = tk.Button(
+                self.spot_row,
+                text=label,
+                command=lambda k=key: self.on_select_spot(k),
+                bg=self.accent if is_active else PANEL,
+                fg="#121318" if is_active else MUTED,
+                activebackground=self.accent if is_active else "#272a35",
+                activeforeground="#121318" if is_active else TEXT,
+                relief="flat",
+                bd=0,
+                highlightthickness=1,
+                highlightbackground=self.accent if is_active else "#2d303c",
+                font=(MONO, 8, "bold"),
+                cursor="hand2",
+            )
+            btn.pack(side="left", expand=True, fill="x", padx=2, ipady=2)
+            self.spot_btns[key] = btn
+        if self.spot_row.winfo_manager() != "pack":
+            self.spot_row.pack(fill="x", pady=(2, 1), before=self.log)
+
+    def on_select_spot(self, spot_key: str) -> None:
+        if spot_key not in self.cfg.spot_presets:
+            return
+        if self.running:
+            self.bus.push_log(f"{time.strftime('%H:%M:%S')} [WARN] Stop bot dulu sebelum ganti spot.")
+            return
+        if not self.cfg.apply_spot_preset(spot_key):
+            return
+        self._ensure_hist_db().set_setting("active_spot", spot_key)
+        self._rebuild_spot_row()
+        lbl = str(self.cfg.spot_presets[spot_key].get("label", spot_key))
+        sc = self.cfg.navigation.get("spot_center", [0, 0])
+        self.bus.push_log(f"{time.strftime('%H:%M:%S')} [INFO] Spot aktif: {lbl} -> ({int(sc[0])},{int(sc[1])})")
 
     def _sync_repair_controls(self) -> None:
         maint_on = bool(self.cfg.maintenance.get("enabled", True))

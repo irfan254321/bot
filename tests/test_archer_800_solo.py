@@ -985,6 +985,72 @@ def test_tier1_smooth_mouselook_watchdog_pause_exit_route_and_hn_quota(tmp_path:
         db.close()
 
 
+def test_archer_two_spot_selector_west_880_and_sin_ne_1304(tmp_path: Path):
+    from ryl_ai_bot.runtime.engine import BotRuntimeEngine
+
+    cfg = load_config("config/archer_800x600.yaml")
+    sin_cfg = load_config("config/assassin_dk_800x600.yaml")
+    assert set(cfg.spot_presets.keys()) == {"west_880", "sin_ne_1304"}
+    assert cfg.active_spot_key == "west_880"
+
+    # 1. Spot 2 matches SIN 800 spot_center & full overland route verbatim; waypoints 1..7 are outside city_box/radius!
+    assert cfg.apply_spot_preset("sin_ne_1304") is True
+    assert cfg.navigation["spot_center"] == sin_cfg.navigation["spot_center"]
+    assert [(w.name, w.point.x, w.point.y) for w in cfg.travel_waypoints] == [
+        (w.name, w.point.x, w.point.y) for w in sin_cfg.travel_waypoints
+    ]
+    assert cfg.farming["weather_command"] == "/setweather 50"  # keep night weather for Archer ONNX model!
+
+    db = BotDatabase(tmp_path / "spot2.sqlite3")
+    try:
+        db.set_setting("active_spot", "sin_ne_1304")
+        fresh_cfg = load_config("config/archer_800x600.yaml")
+        eng = BotRuntimeEngine(cfg=fresh_cfg, db=db, live=False)
+        assert eng.cfg.active_spot_key == "sin_ne_1304"
+        assert eng.cfg.navigation["spot_center"] == [1304.0, 2860.0]
+        for wp in eng.cfg.travel_waypoints[1:]:
+            assert not eng.hfsm.nav.is_in_city(wp.point), f"{wp.name} should be outside city"
+        # Post-repair exit from Merchant (990, 2671) starts cleanly at wp=0 (caernarvon_north_gate) on Spot 2!
+        eng.hfsm._next_state_after_city_maintenance(20.0, "repair_done", coords=Point2D(990.0, 2671.0))
+        assert eng.hfsm.state == BotState.TRAVEL_WASD_TO_SPOT
+        assert eng.cfg.travel_waypoints[eng.hfsm.nav.travel_wp_index].name == "caernarvon_north_gate"
+
+        # Switching back to Spot 1 restores (880, 2671) and fence_gap_entry exit!
+        assert eng.cfg.apply_spot_preset("west_880") is True
+        eng.hfsm._next_state_after_city_maintenance(30.0, "repair_done", coords=Point2D(990.0, 2671.0))
+        assert eng.cfg.travel_waypoints[eng.hfsm.nav.travel_wp_index].name == "fence_gap_entry"
+    finally:
+        db.close()
+
+    # 2. UI shows SPOT buttons on ARCHER 800, persists selection, hides on SIN 800 & GOLD 800
+    tk = pytest.importorskip("tkinter")
+    from ryl_ai_bot.ui import studio
+
+    ui_cfg = load_config("config/archer_800x600.yaml")
+    ui_cfg.raw["database"]["path"] = str(tmp_path / "spot_ui.sqlite3")
+    try:
+        app = studio.StudioApp(ui_cfg, live=False)
+    except tk.TclError:
+        pytest.skip("no display available for Tk")
+    try:
+        assert app.spot_row.winfo_manager() == "pack"
+        assert set(app.spot_btns.keys()) == {"west_880", "sin_ne_1304"}
+        app.on_select_spot("sin_ne_1304")
+        assert app.cfg.active_spot_key == "sin_ne_1304"
+        assert app.cfg.navigation["spot_center"] == [1304.0, 2860.0]
+        assert app._ensure_hist_db().get_setting("active_spot") == "sin_ne_1304"
+        sin_ui = load_config("config/assassin_dk_800x600.yaml")
+        sin_ui.raw["database"]["path"] = str(tmp_path / "sin_spot_ui.sqlite3")
+        assert app.switch_profile("assassin", cfg_override=sin_ui) is True
+        assert app.spot_row.winfo_manager() == ""
+        gold_ui = load_config("config/bot_800x600.yaml")
+        gold_ui.raw["database"]["path"] = str(tmp_path / "gold_spot_ui.sqlite3")
+        assert app.switch_profile("gold", cfg_override=gold_ui) is True
+        assert app.spot_row.winfo_manager() == ""
+    finally:
+        app.on_close()
+
+
 def test_ui_archer_profile_teal_accent_and_capture_dir(tmp_path: Path):
     import numpy as np
 

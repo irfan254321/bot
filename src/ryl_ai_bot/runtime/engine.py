@@ -50,6 +50,10 @@ class BotRuntimeEngine:
             saved_dk_only = self.db.get_setting("dark_knight_only")
             if saved_dk_only in ("0", "1"):
                 self.cfg.raw.setdefault("archer", {})["dark_knight_only"] = saved_dk_only == "1"
+        if cfg.spot_presets:
+            saved_spot = self.db.get_setting("active_spot")
+            if saved_spot:
+                self.cfg.apply_spot_preset(saved_spot)
         self.live = live
         self.capture = FrameCapture(
             width=int(cfg.vm_display.get("width", 800)),

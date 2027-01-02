@@ -134,6 +134,31 @@ class BotConfig:
         return [Waypoint(name=str(w["name"]), point=Point2D(float(w["x"]), float(w["y"]))) for w in wps]
 
     @property
+    def spot_presets(self) -> dict[str, dict[str, Any]]:
+        raw_spots = self.navigation.get("spots")
+        return raw_spots if isinstance(raw_spots, dict) else {}
+
+    @property
+    def active_spot_key(self) -> str:
+        cur = str(self.navigation.get("active_spot", "")).strip()
+        if cur in self.spot_presets:
+            return cur
+        return next(iter(self.spot_presets.keys()), "")
+
+    def apply_spot_preset(self, spot_key: str) -> bool:
+        """Apply a named farming spot & waypoint route preset cleanly onto raw['navigation']."""
+        presets = self.spot_presets
+        if spot_key not in presets or not isinstance(presets[spot_key], dict):
+            return False
+        nav = self.raw.setdefault("navigation", {})
+        for k, v in presets[spot_key].items():
+            if k == "label":
+                continue
+            nav[k] = deepcopy(v)
+        nav["active_spot"] = spot_key
+        return True
+
+    @property
     def buy_gold_enabled(self) -> bool:
         return bool(self.maintenance.get("enable_buy_gold_1b", False))
 
