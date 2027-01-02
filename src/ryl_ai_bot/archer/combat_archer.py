@@ -39,6 +39,7 @@ class ArcherCombatController:
         self.last_obs_coords: Point2D | None = None
         self.last_player_move_ts: float = -999.0
         self.saw_hp_bar: bool = False
+        self.first_click_xy: tuple[int, int] | None = None
         self.unengaged_reclick_sent: bool = False
         self.stall_reclick_sent: bool = False
         self.recent_bar_widths: deque[float] = deque(maxlen=3)
@@ -78,6 +79,7 @@ class ArcherCombatController:
         self.last_obs_coords = None
         self.last_player_move_ts = -999.0
         self.saw_hp_bar = False
+        self.first_click_xy = None
         self.unengaged_reclick_sent = False
         self.stall_reclick_sent = False
         self.recent_bar_widths.clear()
@@ -157,14 +159,76 @@ class ArcherCombatController:
             )
         ]
 
-    def _click_point(self, mob: Detection) -> tuple[int, int]:
+    def _avoid_self_hitbox(
+        self,
+        mob: Detection,
+        tx: int,
+        ty: int,
+        alt_flank: bool = False,
+    ) -> tuple[int, int]:
+        """Keep point-blank front/back clicks off the player's own sprite/nameplate (where RYL ignores clicks)."""
         sx, sy = self.cfg.scale_x, self.cfg.scale_y
+        p = self._player_center()
+        self_hw = 20.0 * sx
+        self_top = p.y - 26.0 * sy
+        self_bot = p.y + 30.0 * sy
+        if not (abs(float(tx) - p.x) <= self_hw and self_top <= float(ty) <= self_bot):
+            return (tx, ty)
+
+        # 1. Prefer an unobstructed monster flank outside the player body (fixes wide mounted DK/Elepan overlaps)
+        flank_gap = 24.0 * sx
+        min_flank_w = 14.0 * sx
+        left_x2 = p.x - flank_gap
+        right_x1 = p.x + flank_gap
+        left_span = left_x2 - mob.bbox.x1
+        right_span = mob.bbox.x2 - right_x1
+        cands: list[tuple[float, float, float]] = []
+        if left_span >= min_flank_w:
+            lx = max(mob.bbox.x1 + 6.0 * sx, min(left_x2, mob.bbox.x1 + 0.5 * left_span))
+            cands.append((left_span, lx, float(ty)))
+        if right_span >= min_flank_w:
+            rx = min(mob.bbox.x2 - 6.0 * sx, max(right_x1, right_x1 + 0.5 * right_span))
+            cands.append((right_span, rx, float(ty)))
+        if cands:
+            cands.sort(key=lambda item: item[0], reverse=True)
+            chosen = cands[1] if (alt_flank and len(cands) >= 2) else cands[0]
+            cx, cy = int(round(chosen[1])), int(round(chosen[2]))
+            if self.cfg.is_point_clickable(float(cx), float(cy)):
+                return (cx, cy)
+
+        # 2. Narrow mob centered directly behind/in front of player: aim above head or below feet
+        if mob.bbox.y1 < (self_top - 4.0 * sy):
+            ay = max(mob.bbox.y1 + max(6.0 * sy, mob.bbox.height * 0.20), self_top - 4.0 * sy)
+            ay = min(ay, self_top - 2.0 * sy)
+            if self.cfg.is_point_clickable(float(tx), ay):
+                return (tx, int(round(ay)))
+        if mob.bbox.y2 > (self_bot + 4.0 * sy):
+            by = min(mob.bbox.y2 - 8.0 * sy, self_bot + 10.0 * sy)
+            by = max(by, self_bot + 2.0 * sy)
+            if self.cfg.is_point_clickable(float(tx), by):
+                return (tx, int(round(by)))
+
+        # 3. Last resort for small tightly overlapping bbox: nudge laterally off exact player center
+        lean_right = mob.bbox.cx >= p.x
+        if alt_flank:
+            lean_right = not lean_right
+        nx = (p.x + 22.0 * sx) if lean_right else (p.x - 22.0 * sx)
+        nx = max(mob.bbox.x1 + 3.0 * sx, min(mob.bbox.x2 - 3.0 * sx, nx))
+        if self.cfg.is_point_clickable(nx, float(ty)):
+            return (int(round(nx)), ty)
+        return (tx, ty)
+
+    def _click_point(self, mob: Detection, alt_flank: bool = False) -> tuple[int, int]:
+        sx, sy = self.cfg.scale_x, self.cfg.scale_y
+        p = self._player_center()
         y_ratio = float(self.cfg.archer.get("click_y_ratio", 0.52))
         fx = float(mob.bbox.cx)
         fy = float(mob.bbox.y1 + mob.bbox.height * y_ratio)
         lead_sec = float(self.cfg.archer.get("velocity_lead_sec", 0.0))
         is_orphan = mob.track_id is not None and mob.track_id < 0
-        if lead_sec > 0.0 and not is_orphan:
+        pb_dist = math.hypot(mob.bbox.cx - p.x, mob.bbox.cy - p.y)
+        # Skip velocity lead at point-blank (<=75px) so crit-text/swarm bbox jitter never pushes clicks onto self
+        if lead_sec > 0.0 and not is_orphan and pb_dist > 75.0 * sx:
             speed = math.hypot(mob.vx, mob.vy)
             if speed <= 180.0 * sx:
                 ldx = max(-20.0 * sx, min(20.0 * sx, mob.vx * lead_sec))
@@ -173,22 +237,40 @@ class ArcherCombatController:
                 cand_y = max(mob.bbox.y1 - 8.0 * sy, min(mob.bbox.y2 + 8.0 * sy, fy + ldy))
                 if self.cfg.is_point_clickable(cand_x, cand_y):
                     fx, fy = cand_x, cand_y
-        tx = int(round(fx))
-        ty = int(round(fy))
-        # Only raise click point when a tall point-blank body actually spans across the Archer's feet/loot pile
-        if mob.bbox.height >= 95.0 * sy:
-            p = self._player_center()
-            if (
-                abs(tx - p.x) <= 65.0 * sx
-                and mob.bbox.y1 < p.y - 16.0 * sy
-                and mob.bbox.y2 > p.y + 8.0 * sy
-                and ty > p.y - 8.0 * sy
-            ):
-                ty = int(round(max(mob.bbox.y1 + mob.bbox.height * 0.28, p.y - 12.0 * sy)))
-        return (tx, ty)
+        tx, ty = int(round(fx)), int(round(fy))
+        return self._avoid_self_hitbox(mob, tx, ty, alt_flank=alt_flank)
 
-    def _click_mob(self, mob: Detection, reason: str) -> list[ActionIntent]:
-        tx, ty = self._click_point(mob)
+    def _reclick_point(self, mob: Detection) -> tuple[int, int]:
+        """Choose an alternate safe torso point on unengaged retry so click #2 never repeats a dead pixel."""
+        sx, sy = self.cfg.scale_x, self.cfg.scale_y
+        tx, ty = self._click_point(mob, alt_flank=True)
+        if self.first_click_xy is None:
+            return (tx, ty)
+        if math.hypot(tx - self.first_click_xy[0], ty - self.first_click_xy[1]) > 6.0 * sx:
+            return (tx, ty)
+        p = self._player_center()
+        # Try left/right/upper torso offsets inside mob bbox that stay off self-hitbox
+        offsets = [
+            (mob.bbox.x1 + mob.bbox.width * 0.25, mob.bbox.y1 + mob.bbox.height * 0.45),
+            (mob.bbox.x1 + mob.bbox.width * 0.75, mob.bbox.y1 + mob.bbox.height * 0.45),
+            (mob.bbox.cx, mob.bbox.y1 + mob.bbox.height * 0.28),
+        ]
+        best: tuple[int, int] | None = None
+        best_dist = -1.0
+        for ox, oy in offsets:
+            cx, cy = self._avoid_self_hitbox(mob, int(round(ox)), int(round(oy)), alt_flank=True)
+            if not self.cfg.is_point_clickable(float(cx), float(cy)):
+                continue
+            if abs(float(cx) - p.x) <= 18.0 * sx and (p.y - 24.0 * sy) <= float(cy) <= (p.y + 28.0 * sy):
+                continue
+            d_prev = math.hypot(cx - self.first_click_xy[0], cy - self.first_click_xy[1])
+            if d_prev > best_dist:
+                best_dist = d_prev
+                best = (cx, cy)
+        return best if (best is not None and best_dist >= 6.0 * sx) else (tx, ty)
+
+    def _click_mob(self, mob: Detection, reason: str, use_alt: bool = False) -> list[ActionIntent]:
+        tx, ty = self._reclick_point(mob) if use_alt else self._click_point(mob)
         if not self.cfg.is_point_clickable(float(tx), float(ty)):
             return []
         return [
@@ -337,6 +419,8 @@ class ArcherCombatController:
                 best_key = key
                 best = d
         if best is not None and best.track_id is not None:
+            if self.locked_is_orphan and best.track_id >= 0:
+                self.locked_label = best.label
             self.locked_mob_id = best.track_id
             self.locked_is_orphan = best.track_id < 0
         return best
@@ -382,7 +466,7 @@ class ArcherCombatController:
         max_acq_dist = float(self.cfg.archer.get("max_acquire_dist_px", 230.0)) * self.cfg.scale_x
         close_prio_dist = float(self.cfg.archer.get("close_priority_dist_px", 130.0)) * self.cfg.scale_x
 
-        scored: list[tuple[int, int, int, int, float, Detection]] = []
+        scored: list[tuple[int, int, int, int, int, float, Detection]] = []
         dk_only = self._dark_knight_only()
         for mob in self._all_mobs(frame):
             is_orphan = mob.track_id is not None and mob.track_id < 0
@@ -416,15 +500,17 @@ class ArcherCombatController:
                 continue
             dist = math.hypot(cx - p.x, cy - p.y)
             has_bar = (not is_orphan) and (mob.hp_ratio_est is not None or self._find_locked_hp_bar(frame, mob) is not None)
-            # Option B: within in-range (<= max_acq_dist), Dark Knight always beats Elepan (no has_bar range bypass!).
-            # Within same species, prefer close mobs (<= 130px) over distant chipped mobs!
+            # Option B: within in-range (<= max_acq_dist), Dark Knight always beats Elepan.
+            # Close pixel-verified orphan HP bars (<= 130px, occluded mobs hitting self in swarms) match Elepan tier
+            # so Archer fights them off instead of targeting a distant Elepan; real mobs still win ties via is_orphan_prio!
             in_range = 0 if dist <= max_acq_dist else 1
-            species_prio = 0 if mob.label == "dark_knight" else (2 if is_orphan else 1)
             close_band = 0 if dist <= close_prio_dist else 1
+            species_prio = 0 if mob.label == "dark_knight" else (2 if (is_orphan and close_band == 1) else 1)
+            is_orphan_prio = 1 if is_orphan else 0
             bar_prio = 0 if has_bar else 1
-            scored.append((in_range, species_prio, close_band, bar_prio, dist - mob.confidence * 18.0, mob))
-        scored.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4]))
-        return [m for _, _, _, _, _, m in scored]
+            scored.append((in_range, species_prio, close_band, is_orphan_prio, bar_prio, dist - mob.confidence * 18.0, mob))
+        scored.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4], item[5]))
+        return [m for _, _, _, _, _, _, m in scored]
 
     def has_engageable_target(self, frame: PerceptionFrame) -> bool:
         return bool(self._valid_mobs(frame))
@@ -469,6 +555,8 @@ class ArcherCombatController:
             self.last_obs_coords = coords if is_real_coord else None
             self.last_player_move_ts = -999.0
             self.saw_hp_bar = False
+            ck = click_acts[0]
+            self.first_click_xy = (ck.x, ck.y) if isinstance(ck, ClickIntent) else None
             self.unengaged_reclick_sent = False
             self.stall_reclick_sent = False
             self.recent_bar_widths.clear()
@@ -480,7 +568,6 @@ class ArcherCombatController:
             if self.first_unengaged_lock_ts is None:
                 self.first_unengaged_lock_ts = now
             p = self._player_center()
-            ck = click_acts[0]
             dist_px = int(round(math.hypot(ck.x - p.x, ck.y - p.y))) if isinstance(ck, ClickIntent) else -1
             logger.info(
                 "Archer LOCK mob#%s label=%s click=(%d,%d) dist=%d c=%.2f pov=%s(%.2f)",
@@ -670,20 +757,30 @@ class ArcherCombatController:
             self._release_lock(now, ignore_sec=ignore)
             return self.brake_ground_walk("archer_brake_missed_ground_walk")
 
-        # 6. First click missed (never saw HP bar): 1x re-click (skip mid-sprint in melee_chase_mode), release at timeout
+        # 6. First click missed (never saw HP bar): 1x alternate-spot re-click (faster at point-blank!), release at timeout
         if not self.saw_hp_bar and mob is not None:
+            p = self._player_center()
+            dist_self = math.hypot(mob.bbox.cx - p.x, mob.bbox.cy - p.y)
+            reclick_after = float(a_cfg.get("unengaged_reclick_sec", 1.8))
+            if (not self._melee_chase_mode()) and dist_self <= 115.0 * self.cfg.scale_x:
+                reclick_after = min(reclick_after, float(a_cfg.get("point_blank_reclick_after_sec", 0.95)))
             can_reclick = (not self._melee_chase_mode()) or (not player_moving)
-            if can_reclick and not self.unengaged_reclick_sent and elapsed >= float(a_cfg.get("unengaged_reclick_sec", 1.8)):
+            if can_reclick and not self.unengaged_reclick_sent and elapsed >= reclick_after:
                 self.unengaged_reclick_sent = True
-                logger.info("Archer RECLICK unengaged mob#%s (%.1fs)", mob.track_id, elapsed)
-                return self._click_mob(mob, f"archer_reclick_unengaged_mob#{mob.track_id}")
+                logger.info("Archer RECLICK unengaged mob#%s (%.1fs, dist=%.0f)", mob.track_id, elapsed, dist_self)
+                return self._click_mob(mob, f"archer_reclick_unengaged_mob#{mob.track_id}", use_alt=True)
             if elapsed >= float(a_cfg.get("unengaged_timeout_sec", 4.0)):
-                logger.info("Archer RELEASE unengaged mob#%s (%.1fs)", mob.track_id, elapsed)
+                logger.info("Archer RELEASE unengaged mob#%s (%.1fs, dist=%.0f)", mob.track_id, elapsed, dist_self)
                 if not player_moving:
                     self.consecutive_unengaged_timeouts += 1
                 else:
                     self.consecutive_unengaged_timeouts = 0
-                self._release_lock(now, ignore_sec=retry_ignore)
+                pb_ignore = (
+                    min(retry_ignore, 1.0)
+                    if ((not self._melee_chase_mode()) and dist_self <= 100.0 * self.cfg.scale_x)
+                    else retry_ignore
+                )
+                self._release_lock(now, ignore_sec=pb_ignore)
                 if self._melee_chase_mode() and player_moving:
                     return self.brake_ground_walk("assassin_brake_unengaged_timeout")
                 return self._run_scan(frame)

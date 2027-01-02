@@ -403,7 +403,8 @@ def test_archer_qa_orphan_bar_cross_nms_tracker_range_split_hp_and_2line_exp():
     orphan_bar = Detection(WorldClass.MOB_HP_BAR.value, 0.82, BBox(364, 283, 447, 295))
     acts_o = ctrl.step(PerceptionFrame(timestamp=1.0, coords=CoordReading(880, 2671, 0.99), world_detections=[orphan_bar]))
     assert ctrl.phase == ArcherPhase.LOCKED_RANGED and ctrl.locked_is_orphan is True
-    assert any(isinstance(a, ClickIntent) and a.x == 406 and 300 <= a.y <= 345 for a in acts_o)
+    # Synthesized center mob body (380..432, 295..367) avoids player self-hitbox (380..420, 286..342) and clicks below feet!
+    assert any(isinstance(a, ClickIntent) and a.x == 406 and 344 <= a.y <= 367 for a in acts_o)
     ctrl._release_lock(1.1, ignore_sec=3.0)
     # Even if shifted to index 1 behind a new bar, the ignored orphan spot stays ignored!
     other_bar = Detection(WorldClass.MOB_HP_BAR.value, 0.85, BBox(540, 230, 595, 240))
@@ -478,19 +479,19 @@ def test_archer_qa_orphan_bar_cross_nms_tracker_range_split_hp_and_2line_exp():
     ratio = pipe.read_archer_self_hp_ratio(split_im)
     assert ratio is not None and ratio >= 0.90
 
-    # 6. Tall point-blank mob overlapping Archer aims upper torso; foreground mob below player center is NOT pushed to top edge
+    # 6. Tall point-blank mob overlapping Archer aims off player self-hitbox (flank or above head); foreground mob stays at 0.52
     tall = Detection("elepan", 0.95, BBox(365, 220, 435, 390), track_id=9)
     _, ty = ctrl._click_point(tall)
-    assert ty <= 304
+    assert ty <= 286
     fg_mob = Detection("dark_knight", 0.95, BBox(350, 335, 420, 472), track_id=10)
     _, ty_fg = ctrl._click_point(fg_mob)
     assert ty_fg == round(335 + (472 - 335) * 0.52)
-    moving_mob = Detection("dark_knight", 0.95, BBox(350, 260, 420, 340), track_id=12, vx=100.0, vy=-50.0)
+    moving_mob = Detection("dark_knight", 0.95, BBox(450, 260, 520, 340), track_id=12, vx=100.0, vy=-50.0)
     mx, my = ctrl._click_point(moving_mob)
-    assert mx == round(385 + 18.0) and my == round(260 + 80 * 0.52 - 9.0)
-    spike_mob = Detection("dark_knight", 0.95, BBox(350, 260, 420, 340), track_id=13, vx=300.0, vy=0.0)
+    assert mx == round(485 + 18.0) and my == round(260 + 80 * 0.52 - 9.0)
+    spike_mob = Detection("dark_knight", 0.95, BBox(450, 260, 520, 340), track_id=13, vx=300.0, vy=0.0)
     sx_p, _ = ctrl._click_point(spike_mob)
-    assert sx_p == 385  # outlier velocity > 180 px/s ignored
+    assert sx_p == 485  # outlier velocity > 180 px/s ignored
 
     # 7. Fast POV instant-confirm (0.95 -> 1 frame, 0.85 -> 2 frames, 0.70 -> UNKNOWN) & reset_pov_only preserves _prev_exp_green_px
     pipe.reset_pov_cache()
@@ -1104,6 +1105,74 @@ def test_deep_mode_recovery_faded_banner_4line_chat_weather_and_stalled_attempts
         assert eng.hfsm.nav.is_awaiting_mode_banner is False
     finally:
         db.close()
+
+
+def test_archer_point_blank_front_back_self_hitbox_and_swarm_fixes():
+    import numpy as np
+    from ryl_ai_bot.perception.pipeline import PerceptionPipeline
+
+    cfg = load_config("config/archer_800x600.yaml")
+    ctrl = ArcherCombatController(cfg)
+    pipe = PerceptionPipeline(cfg)
+
+    def _in_self(x: int, y: int) -> bool:
+        return 380 <= x <= 420 and 286 <= y <= 342
+
+    # 1. Wide overlapping front/back mobs (real Spot 1 & Spot 2 bboxes) click clean flank, NEVER player self-hitbox!
+    s2_raptor = Detection("elepan", 0.83, BBox(330, 248, 485, 355), track_id=1, vx=80.0, vy=30.0)
+    s1_dk_back = Detection("dark_knight", 0.97, BBox(361, 266, 451, 401), track_id=2)
+    s1_dk_tight = Detection("dark_knight", 0.36, BBox(355, 250, 428, 321), track_id=3)
+    for m in (s2_raptor, s1_dk_back, s1_dk_tight):
+        cx, cy = ctrl._click_point(m)
+        assert not _in_self(cx, cy), f"{m.label} clicked self-hitbox {(cx, cy)}"
+        assert m.bbox.x1 <= cx <= m.bbox.x2 and m.bbox.y1 <= cy <= m.bbox.y2
+    # Left/right mobs keep exact 0.52 torso ratio
+    lr_mob = Detection("elepan", 0.90, BBox(220, 240, 280, 340), track_id=4)
+    assert ctrl._click_point(lr_mob) == (250, 292)
+
+    # 2. Point-blank unengaged ranged mob re-clicks FAST (0.95s) on an OPPOSITE/DIFFERENT safe torso spot, ignores only 1.0s!
+    acts1 = ctrl.step(PerceptionFrame(timestamp=10.0, coords=CoordReading(880, 2671, 0.99), world_detections=[s2_raptor]))
+    ck1 = next(a for a in acts1 if isinstance(a, ClickIntent))
+    assert not _in_self(ck1.x, ck1.y)
+    assert ctrl.step(PerceptionFrame(timestamp=10.7, coords=CoordReading(880, 2671, 0.99), world_detections=[s2_raptor])) == []
+    acts_rc = ctrl.step(PerceptionFrame(timestamp=11.0, coords=CoordReading(880, 2671, 0.99), world_detections=[s2_raptor]))
+    ck2 = next(a for a in acts_rc if isinstance(a, ClickIntent) and "reclick_unengaged" in a.reason)
+    assert not _in_self(ck2.x, ck2.y)
+    assert (ck2.x, ck2.y) != (ck1.x, ck1.y)
+    ctrl.step(PerceptionFrame(timestamp=14.1, coords=CoordReading(880, 2671, 0.99), world_detections=[s2_raptor]))
+    assert ctrl.phase == ArcherPhase.SCAN
+    assert ctrl.ignored_mob_until[1] == pytest.approx(15.1)  # 1.0s ignore at point-blank (not 3.0s!)
+    ctrl.reset()
+
+    # 3. Swarm priority: close pixel-verified orphan HP bar (<=130px) beats FAR elepan (>130px),
+    #    while close real elepan still beats close orphan & in-range DK beats elepan!
+    close_orphan_bar = Detection(WorldClass.MOB_HP_BAR.value, 0.85, BBox(418, 300, 472, 306))
+    far_ele = Detection("elepan", 0.90, BBox(570, 220, 620, 280), track_id=21)
+    acts_sw = ctrl.step(
+        PerceptionFrame(timestamp=20.0, coords=CoordReading(880, 2671, 0.99), world_detections=[close_orphan_bar, far_ele])
+    )
+    assert ctrl.locked_is_orphan is True
+    assert any(isinstance(a, ClickIntent) and 415 <= a.x <= 475 for a in acts_sw)
+    # Upgrading orphan lock to a newly recovered real mob also refreshes locked_label!
+    rec_dk = Detection("dark_knight", 0.85, BBox(418, 300, 472, 372), track_id=31)
+    ctrl.step(PerceptionFrame(timestamp=20.2, coords=CoordReading(880, 2671, 0.99), world_detections=[rec_dk]))
+    assert ctrl.locked_mob_id == 31 and ctrl.locked_is_orphan is False and ctrl.locked_label == "dark_knight"
+    ctrl.reset()
+
+    # 4. Cross-class NMS drops low-conf nested fragment inside full mob box, preserves high-conf overlapping swarm pair!
+    nested = [
+        Detection("dark_knight", 0.83, BBox(275, 228, 500, 366)),
+        Detection("elepan", 0.44, BBox(467, 323, 502, 360)),       # nested tiny green foot (<0.65) -> DROP
+        Detection("dark_knight", 0.78, BBox(310, 232, 385, 310)),  # distinct high-conf swarm mob -> KEEP
+    ]
+    kept = pipe._cross_class_mob_nms(nested, iou_thr=0.45)
+    assert len(kept) == 2 and all(d.confidence >= 0.78 for d in kept)
+
+    # 5. South foreground green HP bar at y=461..464 (right above chat_and_skillbar y=466) is captured!
+    south_im = np.zeros((600, 800, 3), dtype=np.uint8)
+    south_im[461:465, 410:444] = (30, 220, 30)   # 34px green HP bar
+    south_im[461:465, 444:456] = (95, 45, 25)    # navy unfilled right segment
+    assert any(d.label == WorldClass.MOB_HP_BAR.value and d.bbox.cy >= 460 for d in pipe._supplement_native_hp_bars(south_im, []))
 
 
 def test_tier1_smooth_mouselook_watchdog_pause_exit_route_and_hn_quota(tmp_path: Path, monkeypatch):

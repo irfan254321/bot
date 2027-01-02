@@ -277,15 +277,28 @@ class PerceptionPipeline:
 
     @staticmethod
     def _cross_class_mob_nms(dets: list[Detection], iou_thr: float = 0.45) -> list[Detection]:
-        """Eliminate duplicate overlapping dark_knight + elepan detections on the same monster."""
+        """Eliminate duplicate overlapping dark_knight + elepan detections and low-conf nested fragments."""
         species = {"dark_knight", "elepan"}
         mobs = sorted((d for d in dets if d.label in species), key=lambda d: d.confidence, reverse=True)
         others = [d for d in dets if d.label not in species]
         kept: list[Detection] = []
         for cand in mobs:
-            if any(cand.bbox.iou(ex.bbox) >= iou_thr for ex in kept):
-                continue
-            kept.append(cand)
+            dup = False
+            for ex in kept:
+                if cand.bbox.iou(ex.bbox) >= iou_thr:
+                    dup = True
+                    break
+                if cand.confidence < 0.65 and cand.bbox.area > 0.0 and cand.bbox.area <= (ex.bbox.area * 0.85):
+                    ix1 = max(cand.bbox.x1, ex.bbox.x1)
+                    iy1 = max(cand.bbox.y1, ex.bbox.y1)
+                    ix2 = min(cand.bbox.x2, ex.bbox.x2)
+                    iy2 = min(cand.bbox.y2, ex.bbox.y2)
+                    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                    if (inter / cand.bbox.area) >= 0.72:
+                        dup = True
+                        break
+            if not dup:
+                kept.append(cand)
         return kept + others
 
     @staticmethod
@@ -329,7 +342,7 @@ class PerceptionPipeline:
                 return raw_world
             px, py = self.cfg.farming.get("player_center", [fw // 2, fh // 2])
             rx1, rx2 = 120, min(fw - 40, 760)
-            ry1, ry2 = 80, min(fh - 140, 460)
+            ry1, ry2 = 80, min(fh - 135, 465)
         else:
             if fh < 700 or fw < 1400:
                 return raw_world
