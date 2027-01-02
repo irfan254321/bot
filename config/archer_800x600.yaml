@@ -108,6 +108,14 @@ navigation:
       city_radius: 105.0
       city_box: [960.0, 2450.0, 1260.0, 2840.0]
       city_exit_wp_name: "fence_gap_entry"
+      models:
+        yolo_world:
+          path: "models/onnx_archer/yolo_world_archer.onnx"
+        pov_pitch_cnn:
+          path: "models/onnx_archer/pov_pitch_archer.onnx"
+      farming:
+        weather_command: "/setweather 50"
+        weather_mode: "night"
       travel_waypoints:
         - name: caernarvon_west_1
           x: 1059.0
@@ -130,16 +138,25 @@ navigation:
     sin_ne_1304:
       label: "2: SIN NE (1304)"
       spot_center: [1304.0, 2860.0]
-      max_axis_drift: 60.0
-      drift_return_arrival_radius: 10.0
-      leash_radius: 60.0
-      hard_leash_radius: 145.0
-      leash_return_radius: 10.0
+      max_axis_drift: 40.0
+      drift_return_arrival_radius: 6.0
+      leash_radius: 40.0
+      hard_leash_radius: 60.0
+      leash_return_radius: 6.0
       travel_arrival_radius: 10.0
       city_spawn: [1080.0, 2633.0]
       city_radius: 95.0
       city_box: [960.0, 2480.0, 1220.0, 2705.0]
       city_exit_wp_name: ""
+      models:
+        yolo_world:
+          path: "models/onnx_assassin/yolo_world_assassin.onnx"
+        pov_pitch_cnn:
+          path: "models/onnx_assassin/pov_pitch_assassin.onnx"
+      farming:
+        weather_command: "/setweather 11"
+        weather_mode: "day"
+        weather_night_luma_threshold: 42.0
       travel_waypoints:
         - name: caernarvon_north_gate
           x: 1053.0

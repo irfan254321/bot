@@ -146,7 +146,7 @@ class BotConfig:
         return next(iter(self.spot_presets.keys()), "")
 
     def apply_spot_preset(self, spot_key: str) -> bool:
-        """Apply a named farming spot & waypoint route preset cleanly onto raw['navigation']."""
+        """Apply a named farming spot, waypoint route, and optional models/farming overrides."""
         presets = self.spot_presets
         if spot_key not in presets or not isinstance(presets[spot_key], dict):
             return False
@@ -154,7 +154,11 @@ class BotConfig:
         for k, v in presets[spot_key].items():
             if k == "label":
                 continue
-            nav[k] = deepcopy(v)
+            if k in ("models", "farming") and isinstance(v, dict):
+                base = self.raw.get(k, {})
+                self.raw[k] = deep_merge_dict(base if isinstance(base, dict) else {}, v)
+            else:
+                nav[k] = deepcopy(v)
         nav["active_spot"] = spot_key
         return True
 

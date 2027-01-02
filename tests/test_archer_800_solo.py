@@ -1002,13 +1002,21 @@ def test_archer_two_spot_selector_west_880_and_sin_ne_1304(tmp_path: Path):
     assert set(cfg.spot_presets.keys()) == {"west_880", "sin_ne_1304"}
     assert cfg.active_spot_key == "west_880"
 
-    # 1. Spot 2 matches SIN 800 spot_center & full overland route verbatim; waypoints 1..7 are outside city_box/radius!
+    # 1. Spot 2 matches SIN 800 spot_center & full overland route verbatim, keeps Archer 40u drift cap,
+    #    and switches to the Spot-2-trained SIN ONNX/POV models + daytime weather!
     assert cfg.apply_spot_preset("sin_ne_1304") is True
     assert cfg.navigation["spot_center"] == sin_cfg.navigation["spot_center"]
+    assert cfg.navigation["max_axis_drift"] == 40.0
+    assert cfg.navigation["leash_radius"] == 40.0
+    assert cfg.navigation["hard_leash_radius"] == 60.0
+    assert cfg.navigation["drift_return_arrival_radius"] == 6.0
     assert [(w.name, w.point.x, w.point.y) for w in cfg.travel_waypoints] == [
         (w.name, w.point.x, w.point.y) for w in sin_cfg.travel_waypoints
     ]
-    assert cfg.farming["weather_command"] == "/setweather 50"  # keep night weather for Archer ONNX model!
+    assert cfg.models["yolo_world"]["path"] == "models/onnx_assassin/yolo_world_assassin.onnx"
+    assert cfg.models["pov_pitch_cnn"]["path"] == "models/onnx_assassin/pov_pitch_assassin.onnx"
+    assert cfg.farming["weather_command"] == "/setweather 11"
+    assert cfg.farming["min_mob_click_y"] == 175.0  # preserved by deep_merge_dict!
 
     db = BotDatabase(tmp_path / "spot2.sqlite3")
     try:
@@ -1017,6 +1025,9 @@ def test_archer_two_spot_selector_west_880_and_sin_ne_1304(tmp_path: Path):
         eng = BotRuntimeEngine(cfg=fresh_cfg, db=db, live=False)
         assert eng.cfg.active_spot_key == "sin_ne_1304"
         assert eng.cfg.navigation["spot_center"] == [1304.0, 2860.0]
+        assert eng.cfg.navigation["max_axis_drift"] == 40.0
+        assert eng.perception.yolo_world.model_path.name == "yolo_world_assassin.onnx"
+        assert eng.perception.pov_classifier.model_path.name == "pov_pitch_assassin.onnx"
         for wp in eng.cfg.travel_waypoints[1:]:
             assert not eng.hfsm.nav.is_in_city(wp.point), f"{wp.name} should be outside city"
         # Post-repair exit from Merchant (990, 2671) starts cleanly at wp=0 (caernarvon_north_gate) on Spot 2!
@@ -1024,8 +1035,11 @@ def test_archer_two_spot_selector_west_880_and_sin_ne_1304(tmp_path: Path):
         assert eng.hfsm.state == BotState.TRAVEL_WASD_TO_SPOT
         assert eng.cfg.travel_waypoints[eng.hfsm.nav.travel_wp_index].name == "caernarvon_north_gate"
 
-        # Switching back to Spot 1 restores (880, 2671) and fence_gap_entry exit!
+        # Switching back to Spot 1 restores (880, 2671), Archer ONNX/POV, night weather, and fence_gap_entry exit!
         assert eng.cfg.apply_spot_preset("west_880") is True
+        assert eng.cfg.models["yolo_world"]["path"] == "models/onnx_archer/yolo_world_archer.onnx"
+        assert eng.cfg.models["pov_pitch_cnn"]["path"] == "models/onnx_archer/pov_pitch_archer.onnx"
+        assert eng.cfg.farming["weather_command"] == "/setweather 50"
         eng.hfsm._next_state_after_city_maintenance(30.0, "repair_done", coords=Point2D(990.0, 2671.0))
         assert eng.cfg.travel_waypoints[eng.hfsm.nav.travel_wp_index].name == "fence_gap_entry"
     finally:
