@@ -40,6 +40,7 @@ class ArcherHFSM(BotHFSM):
         self._wake_cooldown_until: float = 0.0
         self._wake_ui_esc_sent: int = 0
         self._last_wake_ui_esc_ts: float = -999.0
+        self._had_outdoor_death_wake: bool = False
         self._chat_may_be_open: bool = False
         self._last_chat_cmd_ts: float = -999.0
         self._drift_streak: int = 0
@@ -62,6 +63,8 @@ class ArcherHFSM(BotHFSM):
             self.last_buff_ts = -999.0
             self._pending_emergency_heal_ts = None
             self._weather_pending_after_travel = True
+        if new_state in (BotState.TOWN_DECIDER, BotState.MAINTENANCE_WALK_MERCHANT):
+            self._had_outdoor_death_wake = False
         super().transition(new_state, now, reason)
 
     def _reset_wake_state(self) -> None:
@@ -125,8 +128,13 @@ class ArcherHFSM(BotHFSM):
                 self._wake_ui_esc_sent = 0
                 self._chat_may_be_open = False
                 self.nav.stuck_zero_move_wake_needed = False
+                if self._zero_hp_streak >= 3:
+                    self._wake_cooldown_until = now + 3.0
+                    return full_prefix
                 self._wake_cooldown_until = now + 8.0
                 return None
+            if self._zero_hp_streak >= 3:
+                self._had_outdoor_death_wake = True
             if is_real_coord and coords is not None and self._wake_origin_coords is None:
                 self._wake_origin_coords = coords
             chat_recent = self._last_chat_cmd_ts >= 0.0 and (now - self._last_chat_cmd_ts) <= 8.0
@@ -160,6 +168,29 @@ class ArcherHFSM(BotHFSM):
                 ]
             )
         return full_prefix
+
+    def _handle_outdoor_death_respawn_in_city(
+        self,
+        coords: Point2D,
+        now: float,
+        stop_prefix: list[ActionIntent],
+    ) -> list[ActionIntent]:
+        """Record death, flag pending_death_repair when enabled, and route via TOWN_DECIDER instead of wall-walking."""
+        self._had_outdoor_death_wake = False
+        self._reset_wake_state()
+        self.nav.invalidate_after_respawn(now, settle_sec=2.0, preserve_mode=True)
+        self.db.record_death(
+            session_id=self.session_id,
+            cause="OUTDOOR_DEATH",
+            timestamp=now,
+            coord_x=int(round(coords.x)),
+            coord_y=int(round(coords.y)),
+            cooldown_triggered_sec=0,
+        )
+        if bool(self.cfg.maintenance.get("enabled", True)):
+            self.pending_death_repair = True
+        self.transition(BotState.TOWN_DECIDER, now, "outdoor_death_respawned_in_city")
+        return list(stop_prefix) + self.nav.release_walk("respawned_in_city_stop_walk")
 
     def _maintenance_due(self, frame: PerceptionFrame) -> tuple[bool, str]:
         # Stage A focuses purely on kill loop; town repair route will be wired in Stage 2
@@ -376,6 +407,14 @@ class ArcherHFSM(BotHFSM):
             wake_acts = self._step_zero_move_or_dead_wakeup(frame, now, coords, is_real_coord, stop_e)
             if wake_acts is not None:
                 return wake_acts
+            if (
+                self._had_outdoor_death_wake
+                and is_real_coord
+                and coords is not None
+                and self.nav.is_in_city(coords)
+                and (frame.self_hp_ratio is None or frame.self_hp_ratio > 0.10)
+            ):
+                return self._handle_outdoor_death_respawn_in_city(coords, now, stop_e)
             em_acts = self._step_emergency_heal(frame, now, stop_e, allow_relock=False, release_walk_when_active=True)
             if em_acts is not None:
                 return em_acts
@@ -419,6 +458,13 @@ class ArcherHFSM(BotHFSM):
             wake_acts = self._step_zero_move_or_dead_wakeup(frame, now, coords, is_real_coord, stop_e)
             if wake_acts is not None:
                 return wake_acts
+            if is_real_coord and coords is not None and self.nav.is_in_city(coords):
+                if self._had_outdoor_death_wake or self._wake_clicks_sent > 0 or self._zero_hp_streak > 0:
+                    return self._handle_outdoor_death_respawn_in_city(coords, now, stop_e)
+                stop_w = self.nav.release_walk("archer_city_use_waypoints")
+                self.transition(BotState.TRAVEL_WASD_TO_SPOT, now, "archer_city_use_waypoints")
+                self.nav.travel_wp_index = self.nav.select_forward_travel_wp_index(coords, self.cfg.travel_waypoints)
+                return stop_e + stop_w
             # NEVER call self.nav.release_walk() eagerly here — wiping _holding_w / _heading_anchor_pos blinds compass & makes W run straight forever!
             em_acts = self._step_emergency_heal(frame, now, stop_e, allow_relock=False, release_walk_when_active=True)
             if em_acts is not None:
@@ -469,6 +515,13 @@ class ArcherHFSM(BotHFSM):
             )
             if wake_acts is not None:
                 return wake_acts
+            if is_real_coord and coords is not None and self.nav.is_in_city(coords):
+                stop_e = self._set_auto_loot_e(False, "archer_stop_e_in_city")
+                if self._had_outdoor_death_wake or self._wake_clicks_sent > 0 or self._zero_hp_streak > 0:
+                    return self._handle_outdoor_death_respawn_in_city(coords, now, stop_e)
+                self.transition(BotState.TRAVEL_WASD_TO_SPOT, now, "archer_city_use_waypoints")
+                self.nav.travel_wp_index = self.nav.select_forward_travel_wp_index(coords, self.cfg.travel_waypoints)
+                return stop_e
             if is_real_coord and coords is not None and self._is_drifted(coords):
                 self._drift_streak += 1
                 if self._drift_streak >= 2:

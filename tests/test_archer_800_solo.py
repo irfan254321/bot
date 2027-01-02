@@ -853,6 +853,69 @@ def test_s_first_unstick_dead_enter_recovery_and_p0_chat_mode_kalman(tmp_path: P
         db.close()
 
 
+def test_archer_dead_expanded_hp_0_of_4397_and_outdoor_death_recovery(tmp_path: Path):
+    import cv2
+    from ryl_ai_bot.input.intents import DoubleClickIntent
+    from ryl_ai_bot.perception.pipeline import PerceptionPipeline
+
+    cfg = load_config("config/archer_800x600.yaml")
+    pipe = PerceptionPipeline(cfg)
+
+    # 1. Real dead captures ('HP 0 / 4397' in both LEASH_RETURN_WASD & FARM_MOUSE) MUST read 0.0 (old detector returned None!)
+    for fp in (
+        "dataset/hard_negatives_archer/hn_1798350592602_LEASH_RETURN_WASD_coords_unread.png",
+        "dataset/hard_negatives_archer/hn_1798353267461_LEASH_RETURN_WASD_coords_unread.png",
+        "dataset/hard_negatives_archer/hn_1798358911459_FARM_MOUSE_low_conf_elepan.png",
+    ):
+        p = Path(fp)
+        if p.exists():
+            im = cv2.imread(str(p))
+            assert im is not None
+            assert pipe.read_archer_self_hp_ratio(im) == 0.0, f"missed dead 0/4397 HP on {p.name}"
+
+    # 2. Dying outside farming area (LEASH_RETURN_WASD): wakes up via DoubleClick, does NOT hold W/attack while dead,
+    #    and routes respawned town coords through TOWN_DECIDER -> pending_death_repair instead of wall-walking straight West!
+    db = BotDatabase(tmp_path / "dead_out.sqlite3")
+    try:
+        hfsm = ArcherHFSM(cfg, db)
+        hfsm.nav.known_interface_mode = "keyboard"
+        hfsm.transition(BotState.LEASH_RETURN_WASD, 1.0, "drift")
+        dead_fr = lambda t, x=940, y=2670: PerceptionFrame(
+            timestamp=t, coords=CoordReading(x, y, 0.99), self_hp_ratio=0.0
+        )
+        # Frames 1-2 build streak; frame 3 triggers DoubleClick respawn
+        hfsm.step(dead_fr(1.1))
+        hfsm.step(dead_fr(1.3))
+        acts_wake = hfsm.step(dead_fr(1.5))
+        assert any(isinstance(a, DoubleClickIntent) and a.reason == "dead_double_left_click_respawn" for a in acts_wake)
+        assert hfsm._had_outdoor_death_wake is True
+
+        # Respawn lands inside Caernarvon (1080, 2633) alive -> MUST route to TOWN_DECIDER with pending_death_repair!
+        hfsm.step(PerceptionFrame(timestamp=2.5, coords=CoordReading(1080, 2633, 0.99), self_hp_ratio=1.0))
+        assert hfsm.state == BotState.TOWN_DECIDER
+        assert hfsm.pending_death_repair is True
+
+        # Dead in FARM_MOUSE (after 3 failed DoubleClicks) waits 3.0s cleanly without clicking mobs on a corpse!
+        hfsm2 = ArcherHFSM(cfg, db)
+        hfsm2.nav.known_interface_mode = "mouse"
+        hfsm2.transition(BotState.FARM_MOUSE, 10.0)
+        mob = Detection("dark_knight", 0.95, BBox(480, 240, 530, 300), track_id=5)
+        f_dead_farm = lambda t: PerceptionFrame(
+            timestamp=t, coords=CoordReading(880, 2671, 0.99), self_hp_ratio=0.0, world_detections=[mob]
+        )
+        hfsm2.step(f_dead_farm(10.1))
+        hfsm2.step(f_dead_farm(10.3))
+        for click_t in (10.5, 12.6, 14.7):
+            acts_c = hfsm2.step(f_dead_farm(click_t))
+            assert any(isinstance(a, DoubleClickIntent) for a in acts_c)
+            hfsm2.step(f_dead_farm(click_t + 0.95))  # follow-up W check tap
+        acts_wait = hfsm2.step(f_dead_farm(16.8))
+        assert not any(isinstance(a, ClickIntent) for a in acts_wait)
+        assert hfsm2._wake_cooldown_until == pytest.approx(19.8)
+    finally:
+        db.close()
+
+
 def test_tier1_smooth_mouselook_watchdog_pause_exit_route_and_hn_quota(tmp_path: Path, monkeypatch):
     import numpy as np
     from ryl_ai_bot.input import win32_direct
