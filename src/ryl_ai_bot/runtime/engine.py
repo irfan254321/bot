@@ -46,6 +46,10 @@ class BotRuntimeEngine:
         saved_repair = self.db.get_setting("auto_repair_enabled")
         if saved_repair in ("0", "1"):
             self.cfg.raw.setdefault("maintenance", {})["enabled"] = saved_repair == "1"
+        if cfg.is_archer_mode or cfg.is_assassin_mode:
+            saved_dk_only = self.db.get_setting("dark_knight_only")
+            if saved_dk_only in ("0", "1"):
+                self.cfg.raw.setdefault("archer", {})["dark_knight_only"] = saved_dk_only == "1"
         self.live = live
         self.capture = FrameCapture(
             width=int(cfg.vm_display.get("width", 800)),
@@ -136,6 +140,17 @@ class BotRuntimeEngine:
             self.hfsm.force_maintenance_requested = False
             self.hfsm.pending_death_repair = False
         logger.info("Auto Repair = %s (UI)", "ON" if on else "OFF")
+
+    def set_dark_knight_only(self, enabled: bool) -> None:
+        if not (self.cfg.is_archer_mode or self.cfg.is_assassin_mode):
+            return
+        on = bool(enabled)
+        self.cfg.raw.setdefault("archer", {})["dark_knight_only"] = on
+        self.db.set_setting("dark_knight_only", "1" if on else "0")
+        if on and isinstance(self.hfsm, ArcherHFSM):
+            if self.hfsm.combat.locked_label is not None and self.hfsm.combat.locked_label != "dark_knight":
+                self.hfsm.combat._release_lock(self._now())
+        logger.info("Dark Knight Only = %s (UI)", "ON" if on else "OFF")
 
     def request_force_maintenance(self) -> None:
         if not bool(self.cfg.maintenance.get("enabled", True)):

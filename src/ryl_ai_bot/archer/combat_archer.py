@@ -30,6 +30,7 @@ class ArcherCombatController:
         self.cfg = cfg
         self.phase: ArcherPhase = ArcherPhase.SCAN
         self.locked_mob_id: int | None = None
+        self.locked_label: str | None = None
         self.locked_is_orphan: bool = False
         self.locked_last_pos: Point2D | None = None
         self.locked_bar_last_pos: Point2D | None = None
@@ -66,6 +67,7 @@ class ArcherCombatController:
                 self.ignored_mob_until[self.locked_mob_id] = now + ignore_sec
         self.phase = ArcherPhase.SCAN
         self.locked_mob_id = None
+        self.locked_label = None
         self.locked_is_orphan = False
         self.locked_last_pos = None
         self.locked_bar_last_pos = None
@@ -97,6 +99,9 @@ class ArcherCombatController:
 
     def _melee_chase_mode(self) -> bool:
         return bool(self.cfg.archer.get("melee_chase_mode", False))
+
+    def _dark_knight_only(self) -> bool:
+        return bool(self.cfg.archer.get("dark_knight_only", False))
 
     def _other_players_in_frame(self, frame: PerceptionFrame) -> list[Detection]:
         p = self._player_center()
@@ -368,8 +373,11 @@ class ArcherCombatController:
         close_prio_dist = float(self.cfg.archer.get("close_priority_dist_px", 130.0)) * self.cfg.scale_x
 
         scored: list[tuple[int, int, int, int, float, Detection]] = []
+        dk_only = self._dark_knight_only()
         for mob in self._all_mobs(frame):
             is_orphan = mob.track_id is not None and mob.track_id < 0
+            if dk_only and (is_orphan or mob.label != "dark_knight"):
+                continue
             if not is_orphan and mob.track_id is not None and mob.track_id in self.ignored_mob_until:
                 continue
             if anti_ks and not is_orphan and allowed_real_ids is not None and mob.track_id not in allowed_real_ids:
@@ -442,6 +450,7 @@ class ArcherCombatController:
             self.idle_sweeps = 0
             self.phase = ArcherPhase.LOCKED_RANGED
             self.locked_mob_id = target.track_id
+            self.locked_label = target.label
             self.locked_is_orphan = target.track_id is not None and target.track_id < 0
             self.locked_last_pos = Point2D(target.bbox.cx, target.bbox.cy)
             self.locked_bar_last_pos = None

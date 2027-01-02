@@ -331,6 +331,62 @@ def test_archer_dark_knight_priority_over_elepan_and_finish_current():
     assert any(isinstance(a, ClickIntent) and "mob#20" in a.reason for a in acts_next)
 
 
+def test_archer_dark_knight_only_filter_orphan_flicker_and_ui_sync(tmp_path: Path):
+    from ryl_ai_bot.runtime.engine import BotRuntimeEngine
+
+    cfg = load_config("config/archer_800x600.yaml")
+    cfg.raw["archer"]["dark_knight_only"] = True
+    ctrl = ArcherCombatController(cfg)
+
+    close_ele = Detection("elepan", 0.95, BBox(412, 246, 448, 294), track_id=10, hp_ratio_est=1.0)
+    orphan_bar = Detection(WorldClass.MOB_HP_BAR.value, 0.90, BBox(380, 280, 440, 290))
+    far_dk = Detection("dark_knight", 0.85, BBox(562, 226, 618, 286), track_id=20, hp_ratio_est=1.0)
+
+    # 1. Only Elepan + orphan HP bar visible -> MUST ignore both & sweep camera instead!
+    acts_skip = ctrl.step(
+        PerceptionFrame(timestamp=1.0, coords=CoordReading(880, 2671, 0.99), world_detections=[close_ele, orphan_bar])
+    )
+    assert ctrl.phase == ArcherPhase.SCAN
+    assert not any(isinstance(a, ClickIntent) for a in acts_skip)
+    assert any(isinstance(a, MmbYawIntent) for a in acts_skip)
+
+    # 2. Dark Knight appears -> locks Dark Knight #20 & records locked_label
+    acts_dk = ctrl.step(
+        PerceptionFrame(timestamp=2.0, coords=CoordReading(880, 2671, 0.99), world_detections=[close_ele, orphan_bar, far_dk])
+    )
+    assert ctrl.locked_mob_id == 20 and ctrl.locked_label == "dark_knight"
+    assert any(isinstance(a, ClickIntent) and "mob#20" in a.reason for a in acts_dk)
+
+    # 3. 1-frame label flicker (dark_knight -> elepan on same track_id #20 with HP bar) stays locked!
+    flicker_dk = Detection("elepan", 0.70, BBox(562, 226, 618, 286), track_id=20, hp_ratio_est=0.8)
+    bar_dk = Detection(WorldClass.MOB_HP_BAR.value, 0.90, BBox(562, 210, 618, 216))
+    assert ctrl.step(
+        PerceptionFrame(timestamp=2.3, coords=CoordReading(880, 2671, 0.99), world_detections=[flicker_dk, bar_dk])
+    ) == []
+    assert ctrl.phase == ArcherPhase.LOCKED_RANGED and ctrl.locked_mob_id == 20
+
+    # 4. Live engine toggle ON drops an active elepan lock immediately and persists to SQLite
+    db = BotDatabase(tmp_path / "dk_only.sqlite3")
+    try:
+        fresh_cfg = load_config("config/archer_800x600.yaml")
+        eng = BotRuntimeEngine(cfg=fresh_cfg, db=db, live=False)
+        assert fresh_cfg.archer["dark_knight_only"] is False
+        eng.hfsm.combat.step(PerceptionFrame(timestamp=5.0, coords=CoordReading(880, 2671, 0.99), world_detections=[close_ele]))
+        assert eng.hfsm.combat.locked_mob_id == 10 and eng.hfsm.combat.locked_label == "elepan"
+        eng.set_dark_knight_only(True)
+        assert eng.hfsm.combat.phase == ArcherPhase.SCAN and eng.hfsm.combat.locked_mob_id is None
+        assert db.get_setting("dark_knight_only") == "1"
+        # Keeping lock when already fighting dark_knight
+        eng.hfsm.combat.step(PerceptionFrame(timestamp=6.0, coords=CoordReading(880, 2671, 0.99), world_detections=[far_dk]))
+        eng.set_dark_knight_only(True)
+        assert eng.hfsm.combat.locked_mob_id == 20 and eng.hfsm.combat.locked_label == "dark_knight"
+        # Fresh engine restores persisted preference
+        eng2 = BotRuntimeEngine(cfg=load_config("config/archer_800x600.yaml"), db=db, live=False)
+        assert eng2.cfg.archer["dark_knight_only"] is True
+    finally:
+        db.close()
+
+
 def test_archer_qa_orphan_bar_cross_nms_tracker_range_split_hp_and_2line_exp():
     import numpy as np
     from ryl_ai_bot.perception.bytetrack import ByteTracker

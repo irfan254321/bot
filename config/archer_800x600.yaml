@@ -112,6 +112,7 @@ farming:
 
 archer:
   enabled: true
+  dark_knight_only: false
   outdoor_ui_check_interval_sec: 5.0
   # Auto-skill disabled (pure 1x left-click auto-arrow; prevents stalling after casting skill)
   skill_keys: []

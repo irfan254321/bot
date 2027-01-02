@@ -162,6 +162,10 @@ class StudioApp:
         init_repair = self._load_auto_repair_pref()
         self.cfg.raw.setdefault("maintenance", {})["enabled"] = init_repair
         self.var_auto_repair = tk.BooleanVar(value=init_repair)
+        init_dk_only = self._load_dk_only_pref()
+        if self.is_archer or self.is_assassin:
+            self.cfg.raw.setdefault("archer", {})["dark_knight_only"] = init_dk_only
+        self.var_dk_only = tk.BooleanVar(value=init_dk_only)
 
         self._build_profile_bar()
         self._build_tabs()
@@ -210,9 +214,9 @@ class StudioApp:
         if self.is_mobber:
             return "PULLER 0% BUFF"
         if self.is_assassin:
-            return "SIN 0% E / AKS"
+            return "SIN · DK ONLY" if bool(self.cfg.archer.get("dark_knight_only", False)) else "SIN 0% E / AKS"
         if self.is_archer:
-            return "ARCHER 0% LOOT"
+            return "ARCHER · DK ONLY" if bool(self.cfg.archer.get("dark_knight_only", False)) else "ARCHER 0% LOOT"
         return "FARM + LOOT"
 
     def switch_profile(self, key: str, cfg_override: BotConfig | None = None) -> bool:
@@ -257,6 +261,10 @@ class StudioApp:
         repair_on = self._load_auto_repair_pref()
         self.cfg.raw.setdefault("maintenance", {})["enabled"] = repair_on
         self.var_auto_repair.set(repair_on)
+        dk_only = self._load_dk_only_pref()
+        if self.is_archer or self.is_assassin:
+            self.cfg.raw.setdefault("archer", {})["dark_knight_only"] = dk_only
+        self.var_dk_only.set(dk_only)
         self._apply_profile_theme()
         self.bus.push_log(f"{time.strftime('%H:%M:%S')} [INFO] Profil aktif: {PROFILE_MAP[key][0]}")
         if self.history.winfo_ismapped():
@@ -279,6 +287,7 @@ class StudioApp:
         self.tab_rule.configure(bg=self.accent)
         self.banner.configure(highlightbackground=self.accent)
         self._sync_repair_controls()
+        self._sync_dk_only_controls()
         for b in (self.btn_start, self.btn_pause, self.btn_stop):
             b.configure(highlightbackground=self.accent)
         self.cap_top.configure(highlightbackground=self.accent)
@@ -395,6 +404,19 @@ class StudioApp:
                 font=(MONO, 8),
                 bd=0,
             ).pack(side="left", padx=(0, 10))
+        self.chk_dk_only = tk.Checkbutton(
+            opts,
+            text="DK Only",
+            variable=self.var_dk_only,
+            command=self.on_toggle_dk_only,
+            bg=BG,
+            fg=MUTED,
+            selectcolor=PANEL,
+            activebackground=BG,
+            activeforeground=TEXT,
+            font=(MONO, 8),
+            bd=0,
+        )
 
         self.log = tk.Text(
             self.deck,
@@ -689,6 +711,36 @@ class StudioApp:
         if saved in ("0", "1"):
             return saved == "1"
         return default
+
+    def _load_dk_only_pref(self) -> bool:
+        if not (self.is_archer or self.is_assassin):
+            return False
+        default = bool(self.cfg.archer.get("dark_knight_only", False))
+        saved = self._ensure_hist_db().get_setting("dark_knight_only")
+        if saved in ("0", "1"):
+            return saved == "1"
+        return default
+
+    def _sync_dk_only_controls(self) -> None:
+        if self.is_archer or self.is_assassin:
+            if self.chk_dk_only.winfo_manager() != "pack":
+                self.chk_dk_only.pack(side="left", padx=(0, 10))
+        elif self.chk_dk_only.winfo_manager():
+            self.chk_dk_only.pack_forget()
+        self.lbl_badge.configure(text=self._profile_badge(), fg=self.accent)
+
+    def on_toggle_dk_only(self) -> None:
+        if not (self.is_archer or self.is_assassin):
+            return
+        enabled = bool(self.var_dk_only.get())
+        self.cfg.raw.setdefault("archer", {})["dark_knight_only"] = enabled
+        if self.running and self.engine is not None:
+            self.engine.set_dark_knight_only(enabled)
+        else:
+            self._ensure_hist_db().set_setting("dark_knight_only", "1" if enabled else "0")
+        self._sync_dk_only_controls()
+        mode_lbl = "Dark Knight Only" if enabled else "Dark Knight + Elepan"
+        self.bus.push_log(f"{time.strftime('%H:%M:%S')} [INFO] Target: {mode_lbl}")
 
     def _sync_repair_controls(self) -> None:
         maint_on = bool(self.cfg.maintenance.get("enabled", True))

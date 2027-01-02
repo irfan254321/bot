@@ -723,5 +723,32 @@ def test_ui_assassin_profile_tab_violet_accent(tmp_path: Path):
         assert eng_on.cfg.maintenance["enabled"] is True
         eng_on.request_force_maintenance()
         assert eng_on.hfsm.force_maintenance_requested is True
+
+        # DK Only checkbox visible on SIN 800, persists to SQLite, updates badge, and hidden on GOLD 800
+        assert app.chk_dk_only.winfo_manager() == "pack"
+        assert bool(app.var_dk_only.get()) is False
+        app.var_dk_only.set(True)
+        app.on_toggle_dk_only()
+        assert cfg.archer["dark_knight_only"] is True
+        assert app._profile_badge() == "SIN · DK ONLY"
+        assert app._ensure_hist_db().get_setting("dark_knight_only") == "1"
+        fresh_sin = load_config("config/assassin_dk_800x600.yaml")
+        eng_dk = BotRuntimeEngine(cfg=fresh_sin, db=app._ensure_hist_db(), live=False)
+        assert eng_dk.cfg.archer["dark_knight_only"] is True
+        ele = Detection("elepan", 0.95, BBox(412, 246, 448, 294), track_id=10)
+        assert eng_dk.hfsm.combat.has_engageable_target(
+            PerceptionFrame(timestamp=1.0, coords=CoordReading(1304, 2860, 0.99), world_detections=[ele])
+        ) is False
+        # Switching to ARCHER 800 keeps checkbox visible; switching to GOLD 800 hides it
+        archer_cfg = load_config("config/archer_800x600.yaml")
+        archer_cfg.raw["database"]["path"] = str(tmp_path / "archer_ui_sw.sqlite3")
+        assert app.switch_profile("archer", cfg_override=archer_cfg) is True
+        assert app.chk_dk_only.winfo_manager() == "pack"
+        assert bool(app.var_dk_only.get()) is False
+        assert app._profile_badge() == "ARCHER 0% LOOT"
+        gold_cfg = load_config("config/bot_800x600.yaml")
+        gold_cfg.raw["database"]["path"] = str(tmp_path / "gold_ui_sw.sqlite3")
+        assert app.switch_profile("gold", cfg_override=gold_cfg) is True
+        assert app.chk_dk_only.winfo_manager() == ""
     finally:
         app.on_close()

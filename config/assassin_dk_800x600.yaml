@@ -133,6 +133,7 @@ farming:
 # plus melee_chase_mode + anti_ks_enabled, 0% Auto-E, x->6,7,8->z 2m pots, x->2,3,4->z emergency heal < 50%)
 archer:
   enabled: true
+  dark_knight_only: false
   outdoor_ui_check_interval_sec: 5.0
   auto_press_e: false
   skill_keys: []
