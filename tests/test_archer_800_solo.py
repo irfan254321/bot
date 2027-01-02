@@ -976,6 +976,29 @@ def test_archer_dead_expanded_hp_0_of_4397_and_outdoor_death_recovery(tmp_path: 
         assert hfsm5.combat.consecutive_unengaged_timeouts == 2
         acts_probe2 = hfsm5.step(f_m(29.8, [mob2]))
         assert any(isinstance(a, TapKeyIntent) and a.key == "esc" and a.reason == "probe_mode_esc_unengaged" for a in acts_probe2)
+
+        # 4. Screenshot regression (2027-01-02 16:05 at 1317,2855 on Spot 2): mode=unknown hitting esc_reprobe_max=2 while alive
+        #    MUST promote to 'mouse' (mode_unverified=True) instead of freezing forever, AND emergency heal runs even during mode=unknown!
+        cfg_s2 = load_config("config/archer_800x600.yaml")
+        assert cfg_s2.apply_spot_preset("sin_ne_1304") is True
+        hfsm6 = ArcherHFSM(cfg_s2, db)
+        hfsm6.transition(BotState.FARM_MOUSE, 50.0)
+        hfsm6.nav.known_interface_mode = None
+        hfsm6.nav._esc_reprobe_count = 2
+        f_alive_unk = PerceptionFrame(
+            timestamp=55.0, coords=CoordReading(1317, 2855, 0.99), self_hp_ratio=0.52, world_detections=[mob]
+        )
+        acts_rec = hfsm6.step(f_alive_unk)
+        assert hfsm6.nav.known_interface_mode == "mouse" and hfsm6.nav.mode_unverified is True
+        assert any(isinstance(a, ClickIntent) or a.reason.startswith("archer_") for a in acts_rec)
+        # Low HP (0.38) while mode=unknown still triggers emergency heal sequence without freezing!
+        hfsm7 = ArcherHFSM(cfg_s2, db)
+        hfsm7.transition(BotState.FARM_MOUSE, 60.0)
+        hfsm7.nav.known_interface_mode = None
+        hfsm7.nav._esc_backoff_until = 90.0
+        for dt in (60.2, 60.4, 60.6):
+            acts_h = hfsm7.step(PerceptionFrame(timestamp=dt, coords=CoordReading(1317, 2855, 0.99), self_hp_ratio=0.38))
+        assert any(a.reason == "archer_emergency_heal" for a in acts_h)
     finally:
         db.close()
 

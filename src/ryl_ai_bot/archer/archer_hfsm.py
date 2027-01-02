@@ -544,6 +544,11 @@ class ArcherHFSM(BotHFSM):
             else:
                 self._drift_streak = 0
 
+            # Always run emergency heal (<50% HP) BEFORE mode_sync so a stalled/unknown mode can never starve healing & cause death!
+            em_acts = self._step_emergency_heal(frame, now, [], allow_relock=True)
+            if em_acts is not None:
+                return em_acts
+
             mode_intents = self.nav.ensure_mode("mouse", now, frame)
             if mode_intents or not self.nav.is_mode_ready("mouse", now, frame):
                 return self._set_auto_loot_e(False, "archer_stop_e_mode_sync") + mode_intents
@@ -574,10 +579,6 @@ class ArcherHFSM(BotHFSM):
             # Wait briefly after closing chat weather command before firing X -> 6,7,8 / 3 -> Z or clicking mobs
             if self.last_weather_cmd_ts >= 0.0 and (now - self.last_weather_cmd_ts) < 0.75:
                 return self._set_auto_loot_e(False, "archer_stop_e_weather_wait")
-
-            em_acts = self._step_emergency_heal(frame, now, [], allow_relock=True)
-            if em_acts is not None:
-                return em_acts
 
             # Defer scheduled 2m buff up to 12s if mid-kill on an active HP bar so buffs never interrupt & switch targets!
             buff_cd = float(self.cfg.archer.get("buff_interval_sec", 120.0))

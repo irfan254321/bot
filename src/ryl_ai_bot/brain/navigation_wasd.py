@@ -219,13 +219,16 @@ class NavigationController:
             self._unsolicited_banner_mode = None
             self._unsolicited_banner_streak = 0
             if self.awaiting_mode_banner_until > 0.0 and frame.timestamp >= self.awaiting_mode_banner_until:
-                alive_outdoor = self._pending_mode_after_esc is not None and self._is_alive_outdoor(frame, frame.timestamp)
-                if alive_outdoor:
+                alive_outdoor = self._is_alive_outdoor(frame, frame.timestamp)
+                if self._pending_mode_after_esc is not None and alive_outdoor:
                     # Never drop _pending_mode_after_esc or freeze 15s when an alive outdoor character misses a banner,
                     # but flag mode_unverified=True so FARM_MOUSE re-probes quickly if clicks stop engaging!
                     self.known_interface_mode = self._pending_mode_after_esc
                     self.mode_unverified = True
                     self._esc_backoff_until = max(self._esc_backoff_until, frame.timestamp + 0.65)
+                elif alive_outdoor:
+                    # probe_mode_esc missed banner on an alive outdoor character: short 0.9s retry (never 15s freeze!)
+                    self._esc_backoff_until = max(self._esc_backoff_until, frame.timestamp + 0.90)
                 else:
                     self._esc_blind_failures += 1
                     max_backoff = float(self.cfg.navigation.get("esc_reprobe_backoff_sec", 15.0))
@@ -336,6 +339,15 @@ class NavigationController:
             if self.known_interface_mode is None:
                 self._esc_reprobe_count += 1
                 if self._esc_reprobe_count > max_reprobe:
+                    if target_mode == "mouse" and self._is_alive_outdoor(frame, now):
+                        # Never permanently deadlock an alive outdoor character at mode=unknown!
+                        # Resume Mouse Mode (unverified) so healing & combat run; closed-loop probe backs it up.
+                        self._esc_reprobe_count = 0
+                        self.known_interface_mode = "mouse"
+                        self.mode_unverified = True
+                        self._pending_mode_after_esc = None
+                        self._esc_backoff_until = 0.0
+                        return []
                     self._esc_backoff_until = now + backoff_sec
                     return []
                 self._pending_mode_after_esc = None
@@ -351,9 +363,12 @@ class NavigationController:
 
     def start_mode_probe(self, now: float) -> list[ActionIntent]:
         """Force a single verified ESC mode probe (used when FARM_MOUSE clicks fail to engage mobs)."""
+        max_reprobe = max(1, int(self.cfg.navigation.get("esc_reprobe_max", 2)))
         self.known_interface_mode = None
         self.mode_unverified = True
         self._pending_mode_after_esc = None
+        # Ensure if this single probe misses the banner, ensure_mode promotes back to 'mouse' instead of spamming extra ESCs!
+        self._esc_reprobe_count = max_reprobe
         self._last_mode_toggle_ts = now
         self.awaiting_mode_banner_until = now + 1.50
         return self.release_walk("stop_walk_for_mode_probe") + [
